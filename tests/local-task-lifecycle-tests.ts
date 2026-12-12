@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import vm from "node:vm";
+import { createTranscriptionConfigurationFingerprint } from "../src/transcript/transcript-checkpoint";
 import { formatLocalProgress, mergeLocalCheckpoint, parseLocalTask } from "../src/providers/local-task-lifecycle";
 import { TaskCenterStore, createTaskCenterState, createTaskId, markInterruptedTasks, normalizeTaskCenterState } from "../src/task-center/task-center-store";
 import { normalizeEchoNotesSettings, type EchoNotesSettings } from "../src/settings/settings";
@@ -27,6 +28,7 @@ interface TestPlugin {
 	loadSettings(): Promise<void>;
 	getApiKey(provider: "local-openai-compatible" | "lm-studio"): string;
 	onunload(): void;
+	processAudioToTranscript(audio: unknown, source: unknown, options: Record<string, unknown>): Promise<unknown>;
 	performAudioToTranscript(audio: unknown, source: unknown, options: Record<string, unknown>): Promise<{ analysisEligible: boolean } | null>;
 	cancelTaskCenterLocalTask(id: string): Promise<boolean>;
 	cleanupLocalTranscriptionResult(id: string): Promise<void>;
@@ -217,6 +219,34 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 		return { plugin, audio, events, snapshots, provider, run: (resume?: LocalTranscriptionTaskResume) => plugin.performAudioToTranscript(audio, undefined, { resumeLocalTask: resume }) };
 	}
 
+	{
+		const { plugin, audio, events } = fixture({ generic: true });
+		const prior = plugin.taskCenter.upsertTask({ id: taskId, kind: "transcription", title: "meeting", targetPath: audio.path,
+			status: "failed", stage: "结果未知", resultUnknown: true, provider: "local-openai-compatible" });
+		assert.equal(await plugin.processAudioToTranscript(audio, undefined, {
+			forceTranscription: true, checkBeforeStart: async () => true
+		}), null, "A stale completion list cannot authorize resending an uncertain POST");
+		assert.equal(plugin.taskCenter.getTask(taskId), prior);
+		assert.deepEqual(events, []);
+	}
+	{
+		const { plugin, audio, events } = fixture();
+		const entered = deferred();
+		const confirmed = deferred();
+		const queuedToken = { fingerprint: createTranscriptionConfigurationFingerprint(plugin.settings.offlineTranscription),
+			size: audio.stat.size, mtime: audio.stat.mtime, force: true };
+		plugin.settings.confirmBeforeTranscription = true;
+		Object.assign(plugin, { confirmTranscriptionUpload: async () => { entered.resolve(); await confirmed.promise; return true; } });
+		plugin.taskCenter.upsertTask({ id: taskId, kind: "transcription", title: "meeting", targetPath: audio.path,
+			status: "running", stage: "排队", queuedLocal: queuedToken, provider: "local-openai-compatible" });
+		const pending = plugin.performAudioToTranscript(audio, undefined, { queuedToken });
+		await Promise.race([entered.promise, pending.then(() => assert.fail("Upload confirmation skipped"))]);
+		assert.equal(await plugin.cancelTaskCenterLocalTask(taskId), true);
+		confirmed.resolve();
+		assert.equal(await pending, null);
+		assert.equal(plugin.taskCenter.getTask(taskId)?.status, "cancelled");
+		assert.equal(events.includes("transcribe"), false, "Late confirmation must not revive a cancelled job");
+	}
 	const successful = fixture();
 	const outcome = await successful.run();
 	assert.equal(outcome?.analysisEligible, true);

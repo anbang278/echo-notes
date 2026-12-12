@@ -3435,7 +3435,9 @@ export default class EchoNotesPlugin extends Plugin {
 		const process = async (row: RecordingRow) => {
 			const plan = planCompletion(row, mode);
 			const verify = async () => current() && await verifyReferences(this.scanServices(), row) && current();
-			if (!plan.actionable || !await verify()) { skipped++; return; }
+			// The list may stay open while another attempt finishes, fails, or is cancelled.
+			if (!plan.actionable || !await verify() ||
+				this.taskCenter.getTask(createTaskId("transcription", row.path)) !== row.task) { skipped++; return; }
 			const { file, anchors } = row;
 			const check = async () => {
 				if (!await verify()) return false;
@@ -4216,7 +4218,7 @@ export default class EchoNotesPlugin extends Plugin {
 		}
 
 		const previous = this.taskCenter.getTask(createTaskId("transcription", audioFile.path));
-		if (previous?.resultUnknown && !options.forceTranscription) {
+		if (previous?.resultUnknown && (!options.forceTranscription || options.checkBeforeStart)) {
 			if (options.allowUploadConfirmation !== false) new Notice("上次服务端结果未知，请先核对，再从任务中心手动重新上传。");
 			return null;
 		}
