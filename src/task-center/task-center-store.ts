@@ -37,6 +37,14 @@ export interface TranscriptBacklinkSummary {
 	reason?: string;
 }
 
+export interface LocalQueueEntry {
+	fingerprint: string;
+	size: number;
+	mtime: number;
+	force: boolean;
+	missingOnly?: boolean;
+}
+
 export interface EchoNotesTask {
 	id: string;
 	kind: EchoNotesTaskKind;
@@ -49,6 +57,12 @@ export interface EchoNotesTask {
 	sourcePath?: string;
 	outputPath?: string;
 	bytes?: number;
+	queuedLocal?: LocalQueueEntry;
+	resultUnknown?: boolean;
+	auxiliaryPending?: string;
+	templateIds?: string[];
+	processedSeconds?: number;
+	totalSeconds?: number;
 	currentSegment?: number;
 	totalSegments?: number;
 	error?: string;
@@ -182,7 +196,7 @@ export class TaskCenterStore {
 
 	clearFinishedTasks(): void {
 		for (const [id, task] of this.tasks) {
-			if (task.status !== "running" && task.status !== "paused" && (!task.localTask || task.localTask.phase === "canceled")) {
+			if (!task.resultUnknown && task.status !== "running" && task.status !== "paused" && (!task.localTask || task.localTask.phase === "canceled")) {
 				this.tasks.delete(id);
 			}
 		}
@@ -201,7 +215,7 @@ export function createTaskCenterState(tasks: readonly EchoNotesTask[]): TaskCent
 		schemaVersion: 2,
 		tasks: [...tasks]
 			.sort((left, right) => right.updatedAt - left.updatedAt)
-			.filter((task, index) => index < MAX_PERSISTED_TASKS || Boolean(task.localTask && task.localTask.phase !== "canceled"))
+			.filter((task, index) => index < MAX_PERSISTED_TASKS || task.resultUnknown || task.status === "running" || task.status === "paused" || Boolean(task.localTask && task.localTask.phase !== "canceled"))
 			.map(({ retry: _retry, ...task }) => {
 				const persisted: PersistedEchoNotesTask = { ...task };
 				if (task.error) {
@@ -230,7 +244,7 @@ export function normalizeTaskCenterState(value: unknown): TaskCenterState {
 		.map(parsePersistedTask)
 		.filter((task): task is PersistedEchoNotesTask => Boolean(task))
 		.sort((left, right) => right.updatedAt - left.updatedAt)
-		.filter((task, index) => index < MAX_PERSISTED_TASKS || Boolean(task.localTask && task.localTask.phase !== "canceled"));
+		.filter((task, index) => index < MAX_PERSISTED_TASKS || task.resultUnknown || task.status === "running" || task.status === "paused" || Boolean(task.localTask && task.localTask.phase !== "canceled"));
 	return { schemaVersion: 2, tasks };
 }
 
@@ -239,12 +253,18 @@ export function markInterruptedTasks(
 	now = Date.now()
 ): PersistedEchoNotesTask[] {
 	return tasks.map((task) => {
-		if (task.status !== "running" || task.remoteTask || task.localTask) {
+		if (task.status === "running" && task.auxiliaryPending) return { ...task, status: "paused", stage: "主稿已保存，等待继续辅助稿" };
+		if (task.status === "running" && task.localTask && ["failed", "paused", "canceled"].includes(task.localTask.phase)) {
+			return { ...task, status: task.localTask.phase === "failed" ? "failed" : task.localTask.phase === "paused" ? "paused" : "cancelled",
+				stage: task.localTask.phase === "failed" ? "转写失败，可重试" : task.localTask.phase === "paused" ? "已暂停" : "已取消" };
+		}
+		if (task.status !== "running" || task.remoteTask || task.localTask || task.queuedLocal) {
 			return task;
 		}
 		return {
 			...task,
 			status: "failed",
+			resultUnknown: task.provider === "local-openai-compatible" || undefined,
 			stage: task.provider === "local-openai-compatible" ? "连接已中断，服务端结果未知" : "插件重启前任务已中断",
 			error: task.provider === "local-openai-compatible" ? "标准接口无法恢复或确认服务端是否继续执行；请先核对服务端，再手动重新上传。" : "任务在 Echo Notes 插件停止或 Obsidian 重启时仍未完成，请确认已有输出后重试。",
 			updatedAt: now,
@@ -341,6 +361,16 @@ function parsePersistedTask(value: unknown): PersistedEchoNotesTask | null {
 	assignOptionalString(task, "error", value.error, MAX_PERSISTED_ERROR_LENGTH);
 	assignOptionalNumber(task, "bytes", value.bytes);
 	assignOptionalNumber(task, "currentSegment", value.currentSegment);
+	assignOptionalNumber(task, "processedSeconds", value.processedSeconds);
+	assignOptionalNumber(task, "totalSeconds", value.totalSeconds);
+	if (value.resultUnknown === true) task.resultUnknown = true;
+	if (typeof value.auxiliaryPending === "string") task.auxiliaryPending = value.auxiliaryPending.slice(0, 200);
+	if (Array.isArray(value.templateIds)) task.templateIds = value.templateIds.filter((id): id is string => typeof id === "string");
+	const entry = value.queuedLocal;
+	if (task.provider === "local-openai-compatible" && isRecord(entry) && typeof entry.fingerprint === "string"
+		&& typeof entry.size === "number" && Number.isSafeInteger(entry.size) && typeof entry.mtime === "number" && Number.isFinite(entry.mtime)) {
+		task.queuedLocal = { fingerprint: entry.fingerprint, size: entry.size, mtime: entry.mtime, force: entry.force === true, missingOnly: entry.missingOnly === true };
+	}
 	assignOptionalNumber(task, "totalSegments", value.totalSegments);
 	assignOptionalNumber(task, "completedAt", value.completedAt);
 	const recovery = parseRecovery(value.recovery);
@@ -452,7 +482,7 @@ function assignOptionalString(
 
 function assignOptionalNumber(
 	task: PersistedEchoNotesTask,
-	key: "bytes" | "currentSegment" | "totalSegments" | "completedAt",
+	key: "bytes" | "currentSegment" | "totalSegments" | "completedAt" | "processedSeconds" | "totalSeconds",
 	value: unknown
 ): void {
 	const parsed = readTimestamp(value);

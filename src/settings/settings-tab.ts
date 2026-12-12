@@ -21,6 +21,10 @@ import {
 	formatSiliconFlowModelDisplayLabel,
 	getSiliconFlowModelOption
 } from "../providers/siliconflow-model-catalog";
+import { renderSiliconFlowPrices } from "../providers/siliconflow-billing-modal";
+import { siliconFlowRate, siliconFlowPriceLabel, UNKNOWN_ASR_PRICE, SILICONFLOW_PAID_AT, SILICONFLOW_GSR_REVIEW_AT } from "../providers/siliconflow-pricing";
+import { isEligibleLocalMlxEndpoint, LocalMlxCapabilityCache, normalizeLoopbackOrigin } from "../providers/local-mlx-jobs";
+import { createLoopbackHttpAdapter } from "../network/loopback-http-adapter";
 import { DUAL_MODEL_PROOFREADING_MODELS, validateDualModelConfiguration } from "../proofreading/proofreading";
 import { validateRecordingStorage } from "../audio/recording-storage-path";
 import {
@@ -60,6 +64,7 @@ import {
 	ALIYUN_TRANSCRIPTION_MODELS,
 	MEMORY_PROVIDER_LABELS,
 	LOCAL_OPENAI_DIARIZATION_MODEL,
+	LOCAL_OPENAI_MOSS_MODEL,
 	LOCAL_OPENAI_MODEL_OPTIONS,
 	OPENCODE_GO_ANALYSIS_MODELS,
 	ANALYSIS_TEMPLATE_CATEGORIES,
@@ -197,6 +202,10 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	private localAsrDiscoveryDrafts = new Map<string, AsrDiscoveryDraft>();
 	private localAsrDiscoveryHandle?: AsrDiscoveryHandle;
 	private siliconFlowModelWriteGeneration = 0;
+	private priceTimer?: number;
+	private localProbe?: AbortController;
+	private refreshModelInfo?: () => void;
+	private refreshFusionPrice?: () => void;
 	private plugin: EchoNotesPlugin;
 	private settingsContainerEl: HTMLElement | null = null;
 	private activeSettingsStage: SettingsStage = "transcription";
@@ -243,6 +252,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					this.renderSettings(hostEl);
 					return () => {
 						if (this.settingsContainerEl === hostEl) {
+							this.stopModelUpdates();
 							this.settingsSpotlight.close();
 							this.settingsContainerEl = null;
 						}
@@ -267,6 +277,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	}
 
 	hide(): void {
+		this.stopModelUpdates();
 		this.localAsrDiscoveryHandle?.dispose();
 		this.closeSettingsGuide(true);
 		this.stopActiveHotkeyCapture?.();
@@ -341,7 +352,29 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		}
 	}
 
+	private stopModelUpdates(): void {
+		if (this.priceTimer !== undefined) window.clearTimeout(this.priceTimer);
+		this.priceTimer = undefined;
+		this.localProbe?.abort();
+		this.localProbe = undefined;
+		this.refreshModelInfo = undefined;
+		this.refreshFusionPrice = undefined;
+	}
+
+	private schedulePriceChange(): void {
+		const now = Date.now();
+		const next = [SILICONFLOW_PAID_AT, SILICONFLOW_GSR_REVIEW_AT].find((at) => at > now);
+		if (!next || this.plugin.settings.offlineTranscription.provider !== "siliconflow") return;
+		this.priceTimer = window.setTimeout(() => {
+			if (!this.settingsContainerEl?.isConnected) return;
+			this.refreshModelInfo?.();
+			this.refreshFusionPrice?.();
+			this.schedulePriceChange();
+		}, Math.min(2_147_483_647, next - now + 1));
+	}
+
 	private renderSettings(containerEl: HTMLElement): void {
+		this.stopModelUpdates();
 		this.localAsrDiscoveryHandle?.dispose();
 		this.localAsrDiscoveryHandle = undefined;
 		this.stopActiveHotkeyCapture?.();
@@ -362,6 +395,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			`echo-notes-settings-step-${renderId}-transcription`
 		);
 		this.renderTranscriptionSettings(transcriptionPanelEl, renderId);
+		this.schedulePriceChange();
 		this.markUniformSettingsFields(transcriptionPanelEl);
 
 		const analysisPanelEl = shellEl.createDiv({ cls: "echo-notes-settings-panel" });
@@ -1104,12 +1138,6 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		} else if (!isRealtime && config.provider === "siliconflow") {
 			const isOfficialModel = SILICONFLOW_TRANSCRIPTION_MODELS.some((model) => model === config.model);
 			const isChoosingCustomModel = !isOfficialModel || this.customTranscriptionModelProvider === config.provider;
-			const selectedModelOption = getSiliconFlowModelOption(config.model);
-			const modelDescription = selectedModelOption?.description ??
-				(config.model === SILICONFLOW_LEGACY_TELESPEECH_MODEL_ID
-					? "当前为旧版保留的模型 ID，已按自定义模型继续保留；可用性以服务商实际服务为准。"
-					: SILICONFLOW_CUSTOM_MODEL_DESCRIPTION);
-			const modelNote = selectedModelOption?.note ?? `当前生效模型：${config.model}`;
 			const modelSetting = new Setting(containerEl)
 				.setName("转写模型")
 				.setDesc("按录音场景选择模型，括号内为主要特点。离线转写处理已有音频，仍需联网调用硅基流动。");
@@ -1117,15 +1145,36 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				cls: "echo-notes-siliconflow-model-description",
 				attr: { role: "note" }
 			});
-			modelDescriptionEl.createDiv({ text: modelDescription });
-			modelDescriptionEl.createDiv({ cls: "echo-notes-siliconflow-model-note", text: modelNote });
+			const description = modelDescriptionEl.createDiv();
+			const note = modelDescriptionEl.createDiv({ cls: "echo-notes-siliconflow-model-note" });
+			const cost = modelDescriptionEl.createDiv({ cls: "echo-notes-asr-current-price", attr: { "aria-live": "polite" } });
+			const details = containerEl.createEl("details", { cls: "echo-notes-asr-price-details" });
+			details.createEl("summary", { text: "查看七款转写模型与计费" });
+			const prices = details.createDiv();
 			modelDescriptionEl.id = `echo-notes-siliconflow-model-description-${this.settingsRenderSequence}`;
 			modelSetting.addDropdown((dropdown) => {
 				for (const option of SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS) {
-					dropdown.addOption(option.id, formatSiliconFlowModelDisplayLabel(option));
+					dropdown.addOption(option.id, formatSiliconFlowModelDisplayLabel(option, config.baseUrl));
 				}
 				dropdown.addOption("__custom__", "自定义模型");
 				dropdown.selectEl.dataset.siliconflowModelSelect = "true";
+				this.refreshModelInfo = () => {
+					const current = this.plugin.settings.offlineTranscription;
+					const option = getSiliconFlowModelOption(current.model);
+					const rate = siliconFlowRate(current.model, current.baseUrl);
+					description.setText(option?.description ?? (current.model === SILICONFLOW_LEGACY_TELESPEECH_MODEL_ID
+						? "当前为旧版保留的模型 ID，已按自定义模型继续保留；可用性以服务商实际服务为准。"
+						: SILICONFLOW_CUSTOM_MODEL_DESCRIPTION));
+					note.setText(option?.note ?? `当前生效模型：${current.model}`);
+					cost.setText(rate?.detail ?? UNKNOWN_ASR_PRICE);
+					for (const entry of Array.from(dropdown.selectEl.options)) {
+						const preset = getSiliconFlowModelOption(entry.value);
+						if (preset) entry.text = formatSiliconFlowModelDisplayLabel(preset, current.baseUrl);
+					}
+					prices.empty();
+					renderSiliconFlowPrices(prices);
+				};
+				this.refreshModelInfo();
 				dropdown.selectEl.setAttribute("aria-describedby", modelDescriptionEl.id);
 				return dropdown
 					.setValue(isChoosingCustomModel ? "__custom__" : config.model)
@@ -1178,6 +1227,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 						this.customTranscriptionModelProvider = "siliconflow";
 						if (!text.inputEl.isConnected) return;
 						await this.saveSiliconFlowModel(value);
+						this.refreshModelInfo?.();
+						this.refreshFusionPrice?.();
 					}, (value) => value ? undefined : "模型 ID 不能为空。");
 					return text;
 				});
@@ -1238,6 +1289,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					async (value) => {
 						this.plugin.settings.offlineTranscription.baseUrl = value;
 						await this.plugin.saveSettings();
+						this.refreshModelInfo?.();
+						this.refreshFusionPrice?.();
 						if (isLocalOpenAI && containerEl.isConnected) {
 							// Refresh the destination without detaching the source field or jump button on blur.
 							const panel = this.settingsContainerEl?.querySelector<HTMLElement>('.echo-notes-settings-section-panel[id$="-transcription-advanced"]');
@@ -1332,7 +1385,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		const custom = !isPreset || this.customTranscriptionModelProvider === "local-openai-compatible";
 		new Setting(containerEl)
 			.setName("转写模型")
-			.setDesc("选择本机已部署的模型。分说话人模式最多区分 4 位匿名说话人；也可填写其他兼容服务的模型 ID。")
+			.setDesc("选择本机已部署的模型。更换模型后请核对服务地址和对应密钥，失败不会自动转至云端。")
 			.addDropdown((dropdown) => {
 				for (const option of LOCAL_OPENAI_MODEL_OPTIONS) dropdown.addOption(option.id, option.label);
 				dropdown.addOption("__custom__", "自定义模型");
@@ -1360,11 +1413,56 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			setting.addText((text) => {
 				text.setPlaceholder("例如本地服务返回的模型 ID").setValue(isPreset ? "" : config.model);
 				this.bindDeferredTextSave(setting, "transcription-local-custom-model", text.inputEl,
-					(value) => this.saveLocalOpenAIModel(value),
+					async (value) => { await this.saveLocalOpenAIModel(value); this.refreshModelInfo?.(); },
 					(value) => value ? undefined : "模型 ID 不能为空。");
 				return text;
 			});
 		}
+		const capabilities = new Setting(containerEl).setName("本地模型能力");
+		const status = capabilities.descEl.createDiv({ attr: { role: "status", "aria-live": "polite" } });
+		capabilities.addButton((button) => {
+			this.refreshModelInfo = () => {
+				this.localProbe?.abort();
+				const current = this.plugin.settings.offlineTranscription;
+				const eligible = isEligibleLocalMlxEndpoint(current.baseUrl);
+				const moss = current.model === LOCAL_OPENAI_MOSS_MODEL;
+				const port = !validateLocalOpenAIBaseUrl(current.baseUrl) ? new URL(current.baseUrl).port : "";
+				const canCheck = !Platform.isMobile && eligible && (moss ? port === "18083" : port !== "18083");
+				button.setDisabled(!canCheck);
+				const speakers = current.model === LOCAL_OPENAI_DIARIZATION_MODEL ? "最多 4 位匿名说话人。" :
+					moss ? "支持说话人分离，人数上限未声明。" : "说话人能力以服务声明为准。";
+				const limits = moss && port === "18082" ? "旧版 MOSS 单次最多 30 分钟、256 MiB，无分段断点。"
+					: moss && !canCheck ? "配套服务使用 http://127.0.0.1:18083/v1，请核对高级配置和独立密钥。"
+					: moss ? "配套 MOSS 单次推理最多 30 分钟，能力核验后可自动分段和断点续转。"
+					: "文件大小、时长及断点能力由服务声明。";
+				status.setText(Platform.isMobile ? "本地转写和自动启停仅支持桌面端。" :
+					`本地处理。 ${speakers}${limits} 自动启停需单独配置。检查仅访问已配置的本机服务，不启动服务或上传音频。`);
+			};
+			this.refreshModelInfo();
+			button.setButtonText("核对服务能力").onClick(async () => {
+				const { baseUrl, model, provider } = this.plugin.settings.offlineTranscription;
+				if (Platform.isMobile || provider !== "local-openai-compatible" || !isEligibleLocalMlxEndpoint(baseUrl)) return;
+				const http = createLoopbackHttpAdapter();
+				if (!http) { status.setText("当前设备无法核对本地服务，请在桌面版检查。"); return; }
+				this.localProbe?.abort();
+				const controller = this.localProbe = new AbortController();
+				status.setText("正在核对本机服务声明…");
+				button.setDisabled(true);
+				try {
+					const info = await new LocalMlxCapabilityCache().probe(http, normalizeLoopbackOrigin(baseUrl), model,
+						controller.signal, this.plugin.getApiKey(provider));
+					if (controller.signal.aborted || !status.isConnected) return;
+					const speaker = model === LOCAL_OPENAI_DIARIZATION_MODEL ? "最多 4 位匿名说话人。" :
+						model === LOCAL_OPENAI_MOSS_MODEL ? "说话人人数上限未声明。" : "";
+					status.setText(info ? `本地服务已核验。单文件最多 ${Number((info.maxFileBytes / 1048576).toFixed(2))} MiB、${Number((info.maxDurationSeconds / 60).toFixed(2))} 分钟。 ${info.autoSegment ? "自动分段，单段至多 30 分钟，可暂停和断点续转。" : "支持分块上传和同实例任务恢复。"}${speaker} 自动启停需单独配置。`
+						: "未收到可验证的模型能力。请检查服务是否已启动，以及地址和模型是否匹配。");
+				} catch (error) {
+					if (!controller.signal.aborted) status.setText(getSanitizedErrorMessage(error));
+				} finally {
+					if (!controller.signal.aborted) button.setDisabled(false);
+				}
+			});
+		});
 	}
 
 	/** Device-local form: drafts never replace an enabled, valid profile until committed. */
@@ -1838,15 +1936,22 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			this.renderTranscriptionCapabilityEmptyState(containerEl, validation, "前往转写服务", () => this.navigateToTranscriptionService());
 			return;
 		}
-		new Setting(containerEl).setName("辅助模型").setDesc("主辅模型必须不同；不会自动修改当前主模型。")
-			.addDropdown((dropdown) => {
-				for (const model of DUAL_MODEL_PROOFREADING_MODELS) dropdown.addOption(model, model);
-				dropdown.setValue(feature.auxiliaryModel).onChange(async (value) => {
-					const error = validateDualModelConfiguration(config.model, value);
-					if (error) { new Notice(error); dropdown.setValue(feature.auxiliaryModel); return; }
-					feature.auxiliaryModel = value; await this.plugin.saveSettings();
-				});
+		const auxiliary = new Setting(containerEl).setName("辅助模型");
+		auxiliary.addDropdown((dropdown) => {
+			for (const model of DUAL_MODEL_PROOFREADING_MODELS) dropdown.addOption(model, model);
+			this.refreshFusionPrice = () => {
+				const { baseUrl, model } = this.plugin.settings.offlineTranscription;
+				const selected = this.plugin.settings.dualModelProofreading.auxiliaryModel;
+				auxiliary.setDesc(`主辅模型必须不同，分别计费。主模型 ${siliconFlowRate(model, baseUrl)?.detail ?? UNKNOWN_ASR_PRICE} 辅助模型 ${siliconFlowRate(selected, baseUrl)?.detail ?? UNKNOWN_ASR_PRICE}`);
+				for (const entry of Array.from(dropdown.selectEl.options)) entry.text = siliconFlowPriceLabel(entry.value, baseUrl) + entry.value;
+			};
+			this.refreshFusionPrice();
+			dropdown.setValue(feature.auxiliaryModel).onChange(async (value) => {
+				const error = validateDualModelConfiguration(config.model, value);
+				if (error) { new Notice(error); dropdown.setValue(feature.auxiliaryModel); return; }
+				feature.auxiliaryModel = value; await this.plugin.saveSettings(); this.refreshFusionPrice?.();
 			});
+		});
 		new Setting(containerEl).setName("转写时提示常用词").setDesc("仅发送作用域匹配且已批准的人工词；不使用易错写法作为热词。")
 			.addToggle((toggle) => toggle.setValue(feature.useGlossaryForTranscription).onChange(async (value) => { feature.useGlossaryForTranscription = value; await this.plugin.saveSettings(); }));
 		new Setting(containerEl).setName("校对时使用常用词").setDesc("将相关常用词随文本发送给已配置的 AI 分析连接；不要求开启分析或 memory。")
@@ -2186,7 +2291,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		const filetrans = isAliyunFiletrans ? config.aliyunFiletrans : undefined;
 		const enhancementFlags = config.provider === "local-openai-compatible" ? config.localEnhancement : filetrans;
 		const speakerEnabled = config.provider === "volcengine-agentplan" ||
-			(config.provider === "local-openai-compatible" && config.model === LOCAL_OPENAI_DIARIZATION_MODEL) ||
+			(config.provider === "local-openai-compatible" && (config.model === LOCAL_OPENAI_DIARIZATION_MODEL || config.model === LOCAL_OPENAI_MOSS_MODEL)) ||
 			(config.provider === "mosi" && this.plugin.settings.mosiSpeakerDiarizationEnabled) ||
 			Boolean(filetrans?.diarizationEnabled);
 		const featureView = (

@@ -1,5 +1,6 @@
 import { extractTranscriptAnalyses } from "../analysis/analysis-output";
-import { readTranscriptRecordingSummary } from "../analysis/analysis-technical";
+import { matchesAnalysisBody } from "../transcript/analysis-freshness";
+import { readTranscriptRecordingSummary, readTranscriptTechnicalItem } from "../analysis/analysis-technical";
 import { normalizeCatalogPath, buildCatalogPaths } from "./catalog-paths";
 import { catalogDocumentTitle, catalogSha256, createCatalogId, meetingTimeProperties, parseCatalogDocument, replaceCatalogManagedBlock, readMeetingTime, stringListProperty, stringProperty, updateCatalogDocument } from "./catalog-document";
 import type { CatalogIssue, CatalogMigrationPlan, CatalogMigrationResult, CatalogPaths, CatalogQuery, CatalogRepositoryOptions, CatalogSnapshot, CatalogSourceRecord, CatalogStorage, MeetingRecord, MeetingRegistration, MeetingStages, MeetingTime, ProjectRecord, RecordingRecord, RecordingRegistration, TranscriptRegistration } from "./catalog-types";
@@ -146,7 +147,13 @@ export class CatalogRepository {
 			else if ((failed || previous === "failed" || previous === "partial_failed") && (done || previous === "done" || previous === "partial_failed")) meeting.stages.analysis = "partial_failed";
 			else if (failed || previous === "failed") meeting.stages.analysis = "failed";
 			else if (done || previous === "done") meeting.stages.analysis = "done";
-			for (const analysis of extractTranscriptAnalyses(content)) meeting.summary ??= readTranscriptRecordingSummary(content, analysis.templateId);
+			// Keep earlier failures visible in the catalog, but don't promote drafts or stale summaries.
+			if (properties.status !== undefined && properties.status !== "done") continue;
+			for (const analysis of extractTranscriptAnalyses(content)) {
+				const technical = readTranscriptTechnicalItem(content, analysis.templateId);
+				if (technical?.includes("<!-- echo-notes-analysis-revision ") && !await matchesAnalysisBody(content,technical)) continue;
+				meeting.summary ??= readTranscriptRecordingSummary(content, analysis.templateId);
+			}
 		}
 		return { schemaVersion: 1, meetings: validMeetings, projects: validProjects, sources: validSources, recordings: Object.values(registry.recordings), issues: [...issues, ...this.projectionIssues] };
 	}
@@ -257,7 +264,9 @@ export class CatalogRepository {
 			const sourceId = properties.echo_source_id !== undefined ? this.requireId(properties.echo_source_id, "src") : this.createId("src");
 			const snapshot = await this.snapshot();
 			if (snapshot.issues.some((issue) => issue.code === "IDENTITY_CONFLICT" && issue.path === path) || snapshot.sources.some((source) => source.id === sourceId && source.path !== path)) throw new Error("转写来源身份重复，请先处理复制冲突。");
-			await this.changeProperties(path, { echo_schema: 1, echo_source_id: sourceId, echo_meeting_id: meeting.id });
+			if (properties.echo_schema !== 1 || properties.echo_source_id !== sourceId || properties.echo_meeting_id !== meeting.id) {
+				await this.changeProperties(path, { echo_schema: 1, echo_source_id: sourceId, echo_meeting_id: meeting.id });
+			}
 			state.value.sourcePaths[sourceId] = path;
 			state.value.legacyMeetings[path] = meeting.id;
 			await this.saveRegistry(state);

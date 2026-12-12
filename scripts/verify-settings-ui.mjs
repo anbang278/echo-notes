@@ -2529,7 +2529,8 @@ async function verifySiliconFlowMockChain(page, mock) {
 			return {
 				task: task && { status: task.status, provider: task.provider, model: task.model, traceId: task.traceId, error: task.error },
 				transcriptPath: result?.transcriptFile?.path ?? null,
-				text: result?.transcriptFile ? await window.app.vault.read(result.transcriptFile) : null
+				text: result?.transcriptFile ? await window.app.vault.read(result.transcriptFile) : null,
+				drafts: result?.transcriptFile ? (await plugin.transcriptService.journal.list(result.transcriptFile.path, ["draft"])).entries.length : null
 			};
 		}, { pluginId: PLUGIN_ID, audioPath: path });
 		mock.hold();
@@ -2541,10 +2542,14 @@ async function verifySiliconFlowMockChain(page, mock) {
 			window.__echoNotesMockFollower = plugin.processAudioToTranscript(file, undefined);
 			const transcript = plugin.transcriptService.getTranscriptFile(file);
 			const task = plugin.taskCenter.getTasks().find((entry) => entry.targetPath === file.path);
-			return { status: task?.status, model: task?.model, text: transcript ? await window.app.vault.read(transcript) : null };
+			const drafts = transcript ? (await plugin.transcriptService.journal.list(transcript.path, ["draft"])).entries : [];
+			return { status: task?.status, model: task?.model, text: transcript ? await window.app.vault.read(transcript) : null,
+				checkpoint: drafts.length === 1 ? drafts[0].content : null };
 		}, PLUGIN_ID);
 		assert(waiting.status === "running" && waiting.model === models[0] &&
-			transcriptUsesModel(waiting.text, models[0]) && waiting.text.includes("%% echo-notes-checkpoint:start"),
+			transcriptUsesModel(waiting.text, models[0]) && /^status: pending/m.test(waiting.text) &&
+			!waiting.text.includes("%% echo-notes-checkpoint:start") && transcriptUsesModel(waiting.checkpoint, models[0]) &&
+			waiting.checkpoint.includes("%% echo-notes-checkpoint:start"),
 			"请求等待期间 running 任务、配置技术信息与检查点须使用启动模型");
 		assert(mock.calls.length === 1, "同音频在途第二次调用不能重复上传");
 		await page.evaluate((pluginId) => {
@@ -2560,7 +2565,7 @@ async function verifySiliconFlowMockChain(page, mock) {
 		assert(outcome.task?.status === "success" && outcome.task.model === models[0] &&
 			transcriptUsesModel(outcome.text, models[0]) && outcome.text.includes("Speaker 1: 本地 Mock 转写正文。"),
 			"运行中修改设置不能改变 Qwen 任务的模型、输出正文和状态");
-		assert(!outcome.text.includes("不应额外解析") && !outcome.text.includes("%% echo-notes-checkpoint:start"),
+		assert(!outcome.text.includes("不应额外解析") && outcome.drafts === 0 && !outcome.text.includes("%% echo-notes-checkpoint:start"),
 			"额外响应结构不得进入插件正文，成功后应清理检查点");
 		await page.evaluate((pluginId) => { window.app.plugins.plugins[pluginId].getApiKey = () => "isolated-mock-key"; }, PLUGIN_ID);
 		for (let index = 1; index < models.length; index++) {
@@ -2580,7 +2585,7 @@ async function verifySiliconFlowMockChain(page, mock) {
 		assert(longAudioCalls.length === 2 && longAudioCalls.every((call) => call.model === models[4]),
 			"超过 10 分钟的 WAV 应切为两个请求，且所有分段使用同一任务模型");
 		assert(outcome.task?.status === "success" && outcome.task.model === models[4] &&
-			transcriptUsesModel(outcome.text, models[4]) && !outcome.text.includes("%% echo-notes-checkpoint:start"),
+			transcriptUsesModel(outcome.text, models[4]) && outcome.drafts === 0 && !outcome.text.includes("%% echo-notes-checkpoint:start"),
 			"长音频最终任务、稿件技术信息与检查点清理必须使用同一模型");
 
 		const gsrLongAudioCallCount = mock.calls.length;
@@ -2590,7 +2595,7 @@ async function verifySiliconFlowMockChain(page, mock) {
 		assert(gsrLongAudioCalls.length === 4 && gsrLongAudioCalls.every((call) => call.model === models[3]),
 			"GSR 超过 10 分钟的 WAV 应切为约 3 分钟共四个请求，且所有分段使用同一任务模型");
 		assert(gsrOutcome.task?.status === "success" && gsrOutcome.task.model === models[3] &&
-			transcriptUsesModel(gsrOutcome.text, models[3]) && !gsrOutcome.text.includes("%% echo-notes-checkpoint:start"),
+			transcriptUsesModel(gsrOutcome.text, models[3]) && gsrOutcome.drafts === 0 && !gsrOutcome.text.includes("%% echo-notes-checkpoint:start"),
 			"GSR 长音频最终任务、稿件技术信息与检查点清理必须使用同一模型");
 
 		const oldFilePath = await createFileAndStart(models[4], 7);
@@ -2747,7 +2752,17 @@ async function verifySiliconFlowMockChain(page, mock) {
 	}
 }
 
+function expectedSiliconFlowRates(now = Date.now()) {
+	const retired = now >= Date.parse("2026-12-25T00:00:00+08:00");
+	return {
+		retired,
+		changed: now < Date.parse("2026-12-14T00:00:00+08:00") ? "【限免 · 12/14 起 ¥0.6048/小时】" : "【¥0.6048/小时】",
+		gsr: retired ? "【已到计划下线日】" : "【¥0 · 12/25 计划下线】"
+	};
+}
+
 async function verifySiliconFlowUpgradeModal(page) {
+	const rates = expectedSiliconFlowRates();
 	const selector = ".echo-notes-siliconflow-upgrade-modal";
 	const open = () => page.evaluate((pluginId) => {
 		const plugin = window.app.plugins.plugins[pluginId];
@@ -2771,23 +2786,25 @@ async function verifySiliconFlowUpgradeModal(page) {
 		"模型提醒缺少冻结原型副标题");
 	assert(await page.locator(selector).getByText("FunAudioLLM/SenseVoiceSmall", { exact: true }).count() === 1,
 		"模型提醒缺少当前 SenseVoiceSmall 完整 ID");
-	assert(await page.locator(selector).locator('input[type="radio"]').count() === 4,
-		"模型提醒应提供四个升级候选");
+	assert(await page.locator(selector).locator('input[type="radio"]').count() === (rates.retired ? 3 : 4),
+		"模型提醒应只提供仍在推荐期的升级候选");
+	assert(await page.locator(selector).getByText("【¥0/千字符】", { exact: true }).count() === 1,
+		"默认模型价格必须保留千字符单位");
 	for (const copy of [
 		"支持 52 种语言和方言识别，适合日常录音与多语言内容。",
 		"针对多人会议优化，结合语音识别与说话人分离，适应复杂交流场景。",
 		"当前插件使用服务返回的文本；结构化说话人展示尚未接入。",
 		"支持中英与 60 种方言混合识别，可将粤语、上海话转为普通话文本。",
-		"融合上下文理解，在语音识别的同时优化语义，让转写更符合自然表达。"
+		...(rates.retired ? [] : ["融合上下文理解，在语音识别的同时优化语义，让转写更符合自然表达。"])
 	]) {
 		assert(await page.locator(selector).getByText(copy, { exact: true }).count() === 1,
 			`模型提醒缺少冻结描述文案：${copy}`);
 	}
 	for (const expectedTitle of [
-		"【0.8元/h】综合且快速",
-		"【免费】说话人分离",
-		"【免费】方言优化",
-		"【免费】语义理解矫正"
+		"【¥0.792/小时】综合且快速",
+		rates.changed + "说话人分离",
+		rates.changed + "方言优化",
+		...(rates.retired ? [] : [rates.gsr + "语义理解矫正"])
 	]) {
 		assert(await page.locator(selector).getByText(expectedTitle, { exact: true }).count() === 1,
 			`模型提醒缺少带价格的标题文案：${expectedTitle}`);
@@ -2843,7 +2860,7 @@ async function verifySiliconFlowUpgradeModal(page) {
 
 	await open();
 	await page.locator(selector).waitFor();
-	await page.locator(selector).locator('input[value="XingChenAGI/XingChenGSR-V1.0"]').check();
+	await page.locator(selector).locator('input[value="XingChenAGI/XingChenASR-Diarize-V3.0"]').check();
 	await page.locator(selector).getByRole("button", { name: "本次关闭" }).click();
 	assert((await result())?.kind === "close", "本次关闭不应修改配置");
 	assert(
@@ -2855,7 +2872,7 @@ async function verifySiliconFlowUpgradeModal(page) {
 	for (const modelId of [
 		"XingChenAGI/XingChenASR-Diarize-V3.0",
 		"XingChenAGI/XingChenASR-V3.2-Ultra",
-		"XingChenAGI/XingChenGSR-V1.0"
+		...(rates.retired ? [] : ["XingChenAGI/XingChenGSR-V1.0"])
 	]) {
 		await open();
 		await page.locator(selector).waitFor();
@@ -3263,7 +3280,7 @@ async function verifyLocalOpenAISettings(page) {
 			localDefaults.model === "mlx-community/Qwen3-ASR-0.6B-8bit" && localDefaults.language === "auto" && localDefaults.keyEmpty,
 			"本地模型默认值或独立空 Key 不正确");
 		assert(JSON.stringify(await getSettingOptionValues(page, "转写模型")) === JSON.stringify([
-			"mlx-community/Qwen3-ASR-0.6B-8bit", "local/qwen3-asr-0.6b-sortformer-4spk", "__custom__"
+			"mlx-community/Qwen3-ASR-0.6B-8bit", "local/qwen3-asr-0.6b-sortformer-4spk", "OpenMOSS-Team/MOSS-Transcribe-Diarize", "__custom__"
 		]), "本地模型缺少普通、分说话人与自定义选项");
 		assert(await (await getActiveSetting(page, "API Key（可选）")).isVisible(), "本地模型未说明 Key 可选");
 		await (await getActiveSetting(page, "转写配置自检")).getByRole("button", { name: "检查转写配置", exact: true }).click();
@@ -3274,6 +3291,9 @@ async function verifyLocalOpenAISettings(page) {
 		await page.keyboard.press("Escape");
 		await diagnosticModal.waitFor({ state: "hidden" });
 
+		await selectSettingOption(page, "转写模型", "OpenMOSS-Team/MOSS-Transcribe-Diarize");
+		const mossInfo = await (await getActiveSetting(page, "本地模型能力")).textContent();
+		assert(mossInfo.includes("18083") && mossInfo.includes("人数上限未声明"), "MOSS 不应沿用 Qwen 四人限制或声称探测成功");
 		await selectSettingOption(page, "转写模型", "local/qwen3-asr-0.6b-sortformer-4spk");
 		await getActivePanel(page).getByRole("tab", { name: "能力增强", exact: true }).click();
 		await getActivePanel(page).locator('[data-capability-tab="speaker"]').click();
@@ -3624,14 +3644,21 @@ async function verifyTabs(page) {
 			]),
 		"SiliconFlow 转写模型选项不完整"
 	);
+	const sf = expectedSiliconFlowRates();
+	const priceDetails = activePanel.locator(".echo-notes-asr-price-details");
+	await priceDetails.locator("summary").click();
+	assert(await priceDetails.locator(".echo-notes-asr-rate").count() === 7, "价目表应包含七个已核对的中国站 ASR ID");
+	const priceText = await priceDetails.textContent();
+	assert(priceText.includes("仅支持英文") && priceText.includes("¥0.000220/秒") && priceText.includes("¥0/千字符"), "七款模型的适用语言或计费单位不完整");
+	await priceDetails.locator("summary").click();
 	assert(
 		JSON.stringify(await getSettingOptionLabels(page, "转写模型")) ===
 			JSON.stringify([
-				"【0.8元/h】Qwen/Qwen3-ASR-1.7B（综合且快速）",
-				"【免费】XingChenAGI/XingChenASR-Diarize-V3.0（说话人分离）",
-				"【免费】XingChenAGI/XingChenASR-V3.2-Ultra（方言优化）",
-				"【免费】XingChenAGI/XingChenGSR-V1.0（语义理解矫正）",
-				"FunAudioLLM/SenseVoiceSmall",
+				"【¥0.792/小时】Qwen/Qwen3-ASR-1.7B（综合且快速）",
+				sf.changed + "XingChenAGI/XingChenASR-Diarize-V3.0（说话人分离）",
+				sf.changed + "XingChenAGI/XingChenASR-V3.2-Ultra（方言优化）",
+				sf.gsr + "XingChenAGI/XingChenGSR-V1.0（语义理解矫正）",
+				"【¥0/千字符】FunAudioLLM/SenseVoiceSmall",
 				"自定义模型"
 			]),
 		"SiliconFlow 转写模型展示名称与价格标签不符合要求"
@@ -3713,6 +3740,9 @@ async function verifyTabs(page) {
 		)) === officialTranscriptionModel,
 		"无效自定义模型不应写入设置"
 	);
+	await customModelInput.fill("XingChenAGI/Xing-Audio4.0-ASR-Preview");
+	await customModelInput.blur();
+	await activePanel.locator(".echo-notes-asr-current-price").filter({ hasText: "仅支持英文" }).waitFor();
 	await customModelInput.fill("custom/test-asr");
 	await customModelInput.blur();
 	await customModelSetting.getByText("已保存", { exact: true }).waitFor({ state: "visible" });

@@ -272,6 +272,7 @@ export async function runLocalAsrManagerTests(): Promise<void> {
 		assert.equal(harness.manager.getState(BASE_SPEC.baseUrl), "in-use");
 		await lease.release("safe-terminal");
 		// 空闲倒计时 → 关闭
+		harness.probes.push({ kind: "ready", instanceId: "inst-9" });
 		await harness.timers.runUntilIdleOr(60_000);
 		assert.equal(harness.commands.length, 2, "空闲超时触发关闭命令");
 		harness.commands[1].handle.exit(0);
@@ -300,6 +301,26 @@ export async function runLocalAsrManagerTests(): Promise<void> {
 		assert.equal(fulfilled.length, 9, "其余等待者全部成功");
 		for (const entry of fulfilled) await entry.value.release("safe-terminal");
 	}
+	for (const idleTimeoutSeconds of [0, 30]) {
+		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready", instanceId: "ours" }, { kind: "ready", instanceId: "ours" }]);
+		const first = harness.manager.reserveQueue(BASE_SPEC.baseUrl);
+		const second = harness.manager.reserveQueue(BASE_SPEC.baseUrl);
+		assert.equal(harness.commands.length, 0, "排队不启动服务");
+		const lease = await acquireStarted(harness, { ...BASE_SPEC, idleTimeoutSeconds });
+		await lease.release("safe-terminal");
+		first?.();
+		first?.();
+		await harness.timers.runUntilIdleOr(60_000);
+		assert.equal(harness.commands.length, 1, "下一条还在等确认，不停机");
+		second?.();
+		await harness.timers.runUntilIdleOr(idleTimeoutSeconds * 1000);
+		await flushMicrotasks();
+		await flushMicrotasks();
+		assert.equal(harness.commands.length, 2, "队列清空后按空闲设置关闭");
+		harness.probes.push({ kind: "connection-refused" });
+		harness.commands[1].handle.exit(0);
+		await flushMicrotasks();
+	}
 	// T09: 29秒不关闭、30秒关闭；新 acquire 取消倒计时；0秒立即关闭。
 	{
 		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready" }]);
@@ -325,7 +346,7 @@ export async function runLocalAsrManagerTests(): Promise<void> {
 		assert.ok(harness.commands.length >= 1);
 	}
 	{
-		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready" }]);
+		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready", instanceId: "mine" }, { kind: "ready", instanceId: "mine" }]);
 		const spec = { ...BASE_SPEC, idleTimeoutSeconds: 0 };
 		const lease = await acquireStarted(harness, spec);
 		await lease.release("safe-terminal");
@@ -347,9 +368,35 @@ export async function runLocalAsrManagerTests(): Promise<void> {
 		await harness.timers.runUntilIdleOr(120_000);
 		assert.equal(harness.commands.length, 1, "阻塞状态不执行停止命令");
 	}
+	// 五场串行调用中一项未决，后续成功也不得释放该项。
+	{
+		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready", instanceId: "own" }]);
+		const first = await acquireStarted(harness);
+		await first.release("server-work-pending", "pending");
+		for (let i = 1; i < 5; i++) {
+			const lease = await harness.manager.acquire(BASE_SPEC);
+			await lease.release("safe-terminal", String(i));
+		}
+		await harness.timers.runUntilIdleOr(60_000);
+		assert.equal(harness.commands.length, 1);
+		assert.equal(harness.manager.getState(BASE_SPEC.baseUrl), "blocked");
+		harness.manager.resolveTask(BASE_SPEC.baseUrl, "pending");
+		harness.probes.push({ kind: "ready", instanceId: "own" });
+		await harness.timers.runUntilIdleOr(29_000);
+		assert.equal(harness.commands.length, 1);
+		await harness.timers.runUntilIdleOr(1_000);
+		assert.equal(harness.commands.length, 2);
+	}
+	for (const pre of [{ kind: "responding", status: 503 }, { kind: "connection-refused" }] as const) {
+		const harness = createHarness([pre, { kind: "ready", instanceId: "id" }, { kind: "network-error" }]);
+		const lease = await acquireStarted(harness);
+		await lease.release("safe-terminal");
+		await harness.timers.runUntilIdleOr(60_000);
+		assert.equal(harness.commands.filter(({ spec }) => spec.command === "stop.sh").length, 0);
+	}
 	// T14: stop 退出0但仍响应 → stop-failed；stop 非零 → stop-failed。
 	{
-		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready" }]);
+		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready", instanceId: "mine" }, { kind: "ready", instanceId: "mine" }]);
 		const lease = await acquireStarted(harness);
 		await lease.release("safe-terminal");
 		await harness.timers.runUntilIdleOr(60_000);
@@ -360,7 +407,7 @@ export async function runLocalAsrManagerTests(): Promise<void> {
 		assert.equal(harness.manager.getState(BASE_SPEC.baseUrl), "stop-failed");
 	}
 	{
-		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready" }]);
+		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready", instanceId: "mine" }, { kind: "ready", instanceId: "mine" }]);
 		const lease = await acquireStarted(harness);
 		await lease.release("safe-terminal");
 		await harness.timers.runUntilIdleOr(60_000);
@@ -371,7 +418,7 @@ export async function runLocalAsrManagerTests(): Promise<void> {
 	}
 	// T10: stop-failed 后新任务可以重新 acquire（重新探测启动）。
 	{
-		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready" }]);
+		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready", instanceId: "mine" }, { kind: "ready", instanceId: "mine" }]);
 		const lease = await acquireStarted(harness);
 		await lease.release("safe-terminal");
 		await harness.timers.runUntilIdleOr(60_000);
@@ -426,7 +473,7 @@ export async function runLocalAsrManagerTests(): Promise<void> {
 	}
 	// T16: dispose 时空闲且有所有权 → 尽力停止。
 	{
-		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready" }]);
+		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready", instanceId: "mine" }, { kind: "ready", instanceId: "mine" }]);
 		const lease = await acquireStarted(harness);
 		await lease.release("safe-terminal");
 		const stopping = harness.manager.dispose({ forceStop: true });
@@ -471,7 +518,7 @@ export async function runLocalAsrManagerTests(): Promise<void> {
 	}
 	// T10: 重复 release 幂等；晚到的空闲 timer 不重复触发关闭。
 	{
-		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready" }]);
+		const harness = createHarness([{ kind: "connection-refused" }, { kind: "ready", instanceId: "mine" }, { kind: "ready", instanceId: "mine" }]);
 		const lease = await acquireStarted(harness);
 		await lease.release("safe-terminal");
 		await lease.release("safe-terminal");

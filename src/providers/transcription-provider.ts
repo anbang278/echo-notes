@@ -68,7 +68,7 @@ export interface RemoteTranscriptionTaskResume {
 
 export type LocalTranscriptionPhase =
 	| "creating" | "uploading" | "waiting" | "decoding" | "diarizing"
-	| "transcribing" | "aligning" | "saving" | "canceling" | "canceled" | "cleanup-pending";
+	| "transcribing" | "aligning" | "saving" | "canceling" | "canceled" | "cleanup-pending" | "pausing" | "paused" | "failed";
 
 /** Safe recovery metadata only; never persist audio, credentials or raw responses. */
 export interface LocalTranscriptionTaskResume {
@@ -87,6 +87,12 @@ export interface LocalTranscriptionTaskResume {
 	confirmedOffset: number;
 	phase: LocalTranscriptionPhase;
 	cancelRequested?: boolean;
+	/** Only present on a negotiated, durable MOSS service. */
+	recoveryId?: string;
+	completedSegments?: number;
+	totalSegments?: number;
+	processedSeconds?: number;
+	totalSeconds?: number;
 }
 
 export interface LocalTaskControlResult {
@@ -113,6 +119,8 @@ export type TranscriptionProgress =
 			phase: LocalTranscriptionPhase;
 			uploadedBytes?: number;
 			totalBytes?: number;
+			completedSegments?: number;
+			totalSegments?: number;
 			processedSeconds?: number;
 			totalSeconds?: number;
 	  }
@@ -192,6 +200,8 @@ export type TranscriptionProgress =
 	  };
 
 export interface TranscriptionInput {
+	/** Per-batch consent remains in memory and is rechecked immediately before every POST. */
+	siliconFlowBilling?: import("./siliconflow-billing").SiliconFlowUploadGuard;
 	audioFile: TFile;
 	/** 同一会话双路识别共享已读取的音频字节；不得持久化。 */
 	preparedAudio?: ArrayBuffer;
@@ -210,6 +220,7 @@ export interface TranscriptionInput {
 }
 
 export interface TranscriptionResult {
+	qualityWarnings?: string[];
 	localTask?: LocalTranscriptionTaskResume;
 	text: string;
 	provider: string;
@@ -225,6 +236,7 @@ export interface TranscriptionProvider {
 	id: string;
 	name: string;
 	transcribe(input: TranscriptionInput): Promise<TranscriptionResult>;
+	pauseLocalTask?(task: LocalTranscriptionTaskResume): Promise<LocalTaskControlResult>;
 	cancelLocalTask?(task: LocalTranscriptionTaskResume): Promise<LocalTaskControlResult>;
 	/** Call only after the successful transcript has been durably saved. */
 	acknowledgeLocalResult?(task: LocalTranscriptionTaskResume): Promise<LocalTaskControlResult>;
@@ -232,6 +244,7 @@ export interface TranscriptionProvider {
 
 export type TranscriptionErrorCode =
 	| "cancelled"
+	| "local_paused"
 	| "local_task_expired"
 	| "local_configuration_changed"
 	| "source_changed"

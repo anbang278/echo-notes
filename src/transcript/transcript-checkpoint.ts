@@ -218,7 +218,8 @@ function matchesIdentity(
 
 function isContinuousSegmentPrefix(segments: readonly TranscriptionSegment[]): boolean {
 	let expectedStart = 0;
-	for (const segment of segments) {
+	for (const [index, segment] of segments.entries()) {
+		if (segment.index !== index + 1 || segment.total < segment.index) return false;
 		if (Math.abs(segment.startSeconds - expectedStart) > RANGE_TOLERANCE_SECONDS) {
 			return false;
 		}

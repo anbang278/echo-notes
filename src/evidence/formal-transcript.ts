@@ -1,5 +1,6 @@
 import { TRANSCRIPT_MANAGED_END, TRANSCRIPT_MANAGED_START } from "../transcript/transcript-content";
 import { PROOFREADING_READING_END, PROOFREADING_READING_START } from "../proofreading/proofreading-document";
+import { hasUnfinishedStatus } from "../transcript/transcript-validation";
 import type { FormalParagraph, FormalTranscript, SourceRange } from "./evidence-types";
 
 const ANALYSIS_START = "<!-- echo-notes-analysis:start -->";
@@ -16,6 +17,7 @@ export function parseFormalTranscript(content: string): FormalTranscript {
 		parserVersion: 1, status: "ok", kind: "transcript", normalizedDocument: document,
 		ranges: [], paragraphs: [], errors: []
 	};
+	if (hasUnfinishedStatus(document)) return unsupported(result, "尚无完整转写稿，不能作为正式证据。");
 	let range: SourceRange | null;
 	if (document.includes("<!-- echo-notes-proofreading-")) {
 		result.kind = "revised_transcript";
@@ -42,6 +44,7 @@ export function parseAnalysisSections(content: string): FormalTranscript {
 		parserVersion: 1, status: "ok", kind: "transcript", normalizedDocument: document,
 		ranges: [], paragraphs: [], errors: []
 	};
+	if (hasUnfinishedStatus(document)) return unsupported(result, "尚无完整转写稿，不能作为正式证据。");
 	const range = ownedRange(document, ANALYSIS_START, ANALYSIS_END);
 	if (!range) return unsupported(result, "AI 分析区不存在或标记不完整。");
 	result.ranges = removeTechnicalRanges(document, range, true);

@@ -19,7 +19,7 @@ export function readTranscriptSourceReferences(content: string): {
 	sourceAudioLinkPath?: string;
 	sourceAudioPath?: string;
 } {
-	const fields = parseFrontmatter(content);
+	const fields = readTranscriptFields(content);
 	const linkPath = (value: string | undefined): string | undefined => {
 		if (!value) return undefined;
 		const wiki = /^!?\[\[([^\]]+)\]\]$/.exec(value);
@@ -51,7 +51,7 @@ export function renderSourceAudioMetadata(metadata: SourceAudioMetadata): string
 }
 
 export function isReusableTranscriptForAudio(content: string, criteria: TranscriptReuseCriteria): boolean {
-	const frontmatter = parseFrontmatter(content);
+	const frontmatter = readTranscriptFields(content);
 	if (!frontmatter) {
 		return false;
 	}
@@ -68,7 +68,7 @@ export function isReusableTranscriptForAudio(content: string, criteria: Transcri
 	);
 }
 
-function parseFrontmatter(content: string): Record<string, string> | null {
+export function readTranscriptFields(content: string): Record<string, string> | null {
 	const normalizedContent = content.replace(/\r\n/g, "\n");
 	if (!normalizedContent.startsWith("---\n")) {
 		return null;
@@ -79,16 +79,17 @@ function parseFrontmatter(content: string): Record<string, string> | null {
 		return null;
 	}
 
-	const frontmatter: Record<string, string> = {};
+	const frontmatter: Record<string, string> = Object.create(null) as Record<string, string>;
 	const lines = normalizedContent.slice(4, endIndex).split("\n");
 	for (const line of lines) {
 		const separatorIndex = line.indexOf(":");
-		if (separatorIndex === -1) {
+		if (separatorIndex === -1 || !/^[a-zA-Z0-9_-]+:/.test(line)) {
 			continue;
 		}
 
 		const key = line.slice(0, separatorIndex).trim();
 		const value = line.slice(separatorIndex + 1).trim();
+		if (Object.hasOwn(frontmatter, key) && /^(status|source_audio.*|model|provider|echo_notes_.*)$/.test(key)) return null;
 		frontmatter[key] = unquoteYamlScalar(value);
 	}
 
@@ -96,6 +97,7 @@ function parseFrontmatter(content: string): Record<string, string> | null {
 }
 
 function unquoteYamlScalar(value: string): string {
+	if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
 	if (value.startsWith('"') && value.endsWith('"')) {
 		return value.slice(1, -1).replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
 	}

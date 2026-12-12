@@ -1,4 +1,5 @@
 import { App, requestUrl } from "obsidian";
+import { checkSiliconFlowUpload, type UploadWindow } from "./siliconflow-billing";
 import { runAdaptiveAudioChunkPipeline } from "../audio/audio-chunk-pipeline";
 import { probeAudioDurationSeconds } from "../audio/audio-duration";
 import { getAudioMimeType, isSupportedAudioFile } from "../audio/audio-detector";
@@ -59,7 +60,7 @@ export class SiliconFlowTeleSpeechProvider implements TranscriptionProvider {
 		dependencies: SiliconFlowProviderDependencies = {}
 	) {
 		this.app = app;
-		this.settings = settings;
+		this.settings = { ...settings };
 		this.apiKey = apiKey;
 		this.probeDuration = dependencies.probeDuration ?? probeAudioDurationSeconds;
 		this.sleep =
@@ -68,6 +69,12 @@ export class SiliconFlowTeleSpeechProvider implements TranscriptionProvider {
 	}
 
 	async transcribe(input: TranscriptionInput): Promise<TranscriptionResult> {
+		const result = await this.runTranscription(input);
+		input.siliconFlowBilling?.complete(input.audioFile);
+		return result;
+	}
+
+	private async runTranscription(input: TranscriptionInput): Promise<TranscriptionResult> {
 		const apiKey = this.apiKey.trim();
 		if (!apiKey) {
 			throw new TranscriptionError("missing_api_key", "请先在 Echo Notes 设置中配置 API Key。");
@@ -139,6 +146,7 @@ export class SiliconFlowTeleSpeechProvider implements TranscriptionProvider {
 		policy: ProviderTranscriptionPolicy,
 		forceInitialSplit = false
 	): Promise<TranscriptionResult> {
+		let totalSeconds: number | undefined;
 		const pipelineResult = await runAdaptiveAudioChunkPipeline<
 			WavAudioSegment,
 			SiliconFlowTranscriptionResponse
@@ -147,6 +155,7 @@ export class SiliconFlowTeleSpeechProvider implements TranscriptionProvider {
 			initialSegments: input.resumeSegments,
 			createChunks: async () => {
 				const chunks = await this.createLongAudioChunks(audioBuffer, policy);
+				totalSeconds = chunks.at(-1)?.endSeconds;
 				if (
 					forceInitialSplit &&
 					chunks.length === 1 &&
@@ -165,7 +174,7 @@ export class SiliconFlowTeleSpeechProvider implements TranscriptionProvider {
 						chunk.audioBuffer,
 						chunk.mimeType,
 						buildSegmentFileName(input.audioFile.name, chunk),
-						input
+						input, totalSeconds, chunk.startSeconds
 					);
 					return {
 						text: result.text,
@@ -246,7 +255,7 @@ export class SiliconFlowTeleSpeechProvider implements TranscriptionProvider {
 	): Promise<SiliconFlowSegmentResult> {
 		for (let attempt = 0; ; attempt += 1) {
 			try {
-				return await this.transcribeAudioBuffer(audioBuffer, mimeType, fileName, input);
+				return await this.transcribeAudioBuffer(audioBuffer, mimeType, fileName, input, durationSeconds);
 			} catch (error) {
 				const delayMs = policy.retryDelaysMs[attempt];
 				if (delayMs === undefined || !isRetryableSiliconFlowError(policy, error)) {
@@ -279,7 +288,9 @@ export class SiliconFlowTeleSpeechProvider implements TranscriptionProvider {
 		audioBuffer: ArrayBuffer,
 		mimeType: string,
 		fileName: string,
-		input: TranscriptionInput
+		input: TranscriptionInput,
+		totalSeconds: number | undefined,
+		startSeconds = 0
 	): Promise<SiliconFlowSegmentResult> {
 		const apiKey = this.apiKey.trim();
 		const boundary = `----EchoNotesBoundary${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
@@ -298,6 +309,11 @@ export class SiliconFlowTeleSpeechProvider implements TranscriptionProvider {
 
 		const baseUrl = this.settings.baseUrl.replace(/\/+$/, "");
 		const url = `${baseUrl}/v1/audio/transcriptions`;
+		const upload: UploadWindow = {
+			file: input.audioFile, baseUrl, model: this.settings.model, startSeconds, totalSeconds, signal: input.signal
+		};
+		await input.siliconFlowBilling?.authorize(upload);
+		checkSiliconFlowUpload(upload, input.siliconFlowBilling);
 
 		try {
 			const requestStartedAt = Date.now();
@@ -329,7 +345,7 @@ export class SiliconFlowTeleSpeechProvider implements TranscriptionProvider {
 			}
 
 			const data = response.json as SiliconFlowTranscriptionResponse;
-			if (!data || typeof data.text !== "string") {
+			if (!data || typeof data.text !== "string" || !data.text.trim()) {
 				throw new TranscriptionError("invalid_response", "SiliconFlow API 响应中缺少 text 字段。", traceId);
 			}
 

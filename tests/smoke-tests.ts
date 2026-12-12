@@ -3806,7 +3806,7 @@ assert.equal(normalizeEchoNotesSettings({
 assert.equal(normalizeEchoNotesSettings({ aliyunFiletrans31UpgradeNoticeDismissed: true }).aliyunFiletrans31UpgradeNoticeDismissed, true);
 assert.equal(normalizeEchoNotesSettings({ aliyunFiletrans31UpgradeNoticeDismissed: "true" }).aliyunFiletrans31UpgradeNoticeDismissed, false);
 assert.equal(PROVIDER_DEFAULTS["aliyun-bailian"].language, "zh");
-assert.equal(PROVIDER_LABELS.siliconflow, "【免费】硅基流动（SiliconFlow）");
+assert.equal(PROVIDER_LABELS.siliconflow, "硅基流动（SiliconFlow）");
 assert.equal(PROVIDER_DEFAULTS.siliconflow.model, "FunAudioLLM/SenseVoiceSmall");
 assert.equal(PROVIDER_DEFAULTS.siliconflow.language, "auto");
 assert.deepEqual(PROVIDER_DEFAULTS.mosi, {
@@ -4026,30 +4026,26 @@ for (const value of [undefined, null, "true", 1, false]) {
 }
 
 assert.equal(SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS.length, 5);
+const asrSnapshotDate = Date.parse("2026-12-12T00:00:00+08:00");
 const qwenOption = getSiliconFlowModelOption("Qwen/Qwen3-ASR-1.7B");
 assert.ok(qwenOption);
-assert.equal(qwenOption?.priceLabel, "【0.8元/h】");
-assert.equal(formatSiliconFlowModelDisplayLabel(qwenOption!), "【0.8元/h】Qwen/Qwen3-ASR-1.7B（综合且快速）");
+assert.equal(formatSiliconFlowModelDisplayLabel(qwenOption!, undefined, asrSnapshotDate), "【¥0.792/小时】Qwen/Qwen3-ASR-1.7B（综合且快速）");
 
 const diarizeOption = getSiliconFlowModelOption("XingChenAGI/XingChenASR-Diarize-V3.0");
 assert.ok(diarizeOption);
-assert.equal(diarizeOption?.priceLabel, "【免费】");
-assert.equal(formatSiliconFlowModelDisplayLabel(diarizeOption!), "【免费】XingChenAGI/XingChenASR-Diarize-V3.0（说话人分离）");
+assert.equal(formatSiliconFlowModelDisplayLabel(diarizeOption!, undefined, asrSnapshotDate), "【限免 · 12/14 起 ¥0.6048/小时】XingChenAGI/XingChenASR-Diarize-V3.0（说话人分离）");
 
 const dialectOption = getSiliconFlowModelOption("XingChenAGI/XingChenASR-V3.2-Ultra");
 assert.ok(dialectOption);
-assert.equal(dialectOption?.priceLabel, "【免费】");
-assert.equal(formatSiliconFlowModelDisplayLabel(dialectOption!), "【免费】XingChenAGI/XingChenASR-V3.2-Ultra（方言优化）");
+assert.equal(formatSiliconFlowModelDisplayLabel(dialectOption!, undefined, asrSnapshotDate), "【限免 · 12/14 起 ¥0.6048/小时】XingChenAGI/XingChenASR-V3.2-Ultra（方言优化）");
 
 const gsrOption = getSiliconFlowModelOption("XingChenAGI/XingChenGSR-V1.0");
 assert.ok(gsrOption);
-assert.equal(gsrOption?.priceLabel, "【免费】");
-assert.equal(formatSiliconFlowModelDisplayLabel(gsrOption!), "【免费】XingChenAGI/XingChenGSR-V1.0（语义理解矫正）");
+assert.equal(formatSiliconFlowModelDisplayLabel(gsrOption!, undefined, asrSnapshotDate), "【¥0 · 12/25 计划下线】XingChenAGI/XingChenGSR-V1.0（语义理解矫正）");
 
 const senseVoiceOption = getSiliconFlowModelOption(SILICONFLOW_DEFAULT_TRANSCRIPTION_MODEL_ID);
 assert.ok(senseVoiceOption);
-assert.equal(senseVoiceOption?.priceLabel, undefined);
-assert.equal(formatSiliconFlowModelDisplayLabel(senseVoiceOption!), "FunAudioLLM/SenseVoiceSmall");
+assert.equal(formatSiliconFlowModelDisplayLabel(senseVoiceOption!, undefined, asrSnapshotDate), "【¥0/千字符】FunAudioLLM/SenseVoiceSmall");
 
 assert.equal(DEFAULT_SETTINGS.redactTranscriptBeforeAnalysis, false);
 
@@ -4079,7 +4075,7 @@ assert.deepEqual(getTranscriptionProviderCapability("siliconflow").recommendedMo
 	"Qwen/Qwen3-ASR-1.7B",
 	"XingChenAGI/XingChenASR-Diarize-V3.0",
 	"XingChenAGI/XingChenASR-V3.2-Ultra",
-	"XingChenAGI/XingChenGSR-V1.0",
+	...(Date.now() < Date.parse("2026-12-25T00:00:00+08:00") ? ["XingChenAGI/XingChenGSR-V1.0"] : []),
 	"FunAudioLLM/SenseVoiceSmall"
 ]);
 assert.deepEqual([...SILICONFLOW_TRANSCRIPTION_MODELS], [

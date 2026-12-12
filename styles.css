@@ -7008,3 +7008,259 @@ button.echo-notes-memory-tool:hover {
 		padding-inline: 6px;
 	}
 }
+
+/* Offline ASR rates remain legible in narrow settings panes and billing dialogs. */
+.echo-notes-asr-prices,
+.echo-notes-asr-current-price,
+.echo-notes-asr-billing,
+.echo-notes-siliconflow-model-card-heading strong {
+	overflow-wrap: anywhere;
+}
+
+.echo-notes-asr-price-details {
+	margin-block: 4px 12px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+
+.echo-notes-asr-billing label {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-height: 44px;
+	cursor: pointer;
+}
+
+.echo-notes-asr-price-details summary {
+	display: list-item;
+	cursor: pointer;
+	line-height: 44px;
+	color: var(--link-color);
+}
+
+.echo-notes-asr-rate {
+	padding-block: 8px;
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.echo-notes-asr-rate code {
+	white-space: normal;
+	font-family: var(--font-monospace);
+}
+
+.echo-notes-asr-current-price,
+.echo-notes-asr-prices a {
+	margin-top: 6px;
+	color: var(--text-normal);
+}
+
+.echo-notes-asr-prices a {
+	display: inline-block;
+	margin-right: 16px;
+	color: var(--link-color);
+	line-height: 44px;
+}
+
+.modal.echo-notes-asr-billing-dialog {
+	width: min(96vw, 560px);
+	max-height: 94vh;
+}
+
+.echo-notes-asr-billing {
+	font-size: var(--font-ui-medium);
+	line-height: 1.5;
+}
+
+.echo-notes-asr-billing p,
+.echo-notes-asr-billing ul {
+	margin-block: 8px;
+}
+
+.echo-notes-asr-billing ul {
+	max-height: 15vh;
+	overflow-y: auto;
+}
+
+.echo-notes-asr-billing button {
+	min-height: 44px;
+}
+
+.echo-notes-asr-billing :focus-visible,
+.echo-notes-asr-price-details :focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: 2px;
+}
+
+@media (width <= 620px) {
+	.modal.echo-notes-asr-billing-dialog {
+		padding: 16px;
+	}
+
+	.echo-notes-asr-billing .modal-button-container {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 8px;
+	}
+
+	.echo-notes-asr-billing button.mod-cta {
+		grid-column: 1 / -1;
+	}
+}
+
+/* Recording completion uses the native modal surface and the current Obsidian theme. */
+.modal.echo-notes-recording-check {
+	width: min(920px, 96vw);
+	max-height: 90vh;
+}
+
+.echo-notes-recording-check .modal-content,
+.echo-notes-transcript-status {
+	container-type: inline-size;
+	overflow-wrap: anywhere;
+}
+
+.echo-notes-recording-check .modal-content {
+	overflow-y: auto;
+}
+
+.echo-notes-check-bar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--size-4-2);
+}
+
+.echo-notes-check-bar > :first-child {
+	margin-inline-end: auto;
+}
+
+.echo-notes-check-summary {
+	margin-block: var(--size-4-3);
+	color: var(--text-normal);
+	font-weight: var(--font-semibold);
+}
+
+.echo-notes-check-list {
+	margin-block: var(--size-4-3);
+}
+
+.echo-notes-check-head,
+.echo-notes-check-row {
+	display: grid;
+	grid-template-columns: minmax(0, 1.4fr) 1fr 1.25fr 1.25fr 1.15fr;
+	align-items: center;
+	gap: var(--size-4-2);
+	padding: var(--size-4-2) var(--size-4-1);
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.echo-notes-check-head,
+.echo-notes-check-row small,
+.echo-notes-transcript-status small {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+
+.echo-notes-check-row > small {
+	grid-column: 1 / -1;
+	color: var(--text-warning);
+}
+
+.echo-notes-check-row label {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--size-4-1);
+}
+
+.echo-notes-check-row label small {
+	flex-basis: 100%;
+}
+
+.echo-notes-check-row:hover {
+	background: var(--background-modifier-hover);
+}
+
+.echo-notes-check-actions {
+	justify-content: flex-end;
+	padding-top: var(--size-4-3);
+	margin-top: var(--size-4-3);
+	border-top: 1px solid var(--background-modifier-border);
+}
+
+.echo-notes-recording-check pre,
+.echo-notes-recording-check p {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.echo-notes-recording-check pre {
+	max-height: 32vh;
+	overflow-y: auto;
+	padding: var(--size-4-3);
+	background: var(--background-secondary);
+}
+
+.echo-notes-recording-check details {
+	padding-block: var(--size-4-2);
+}
+
+.echo-notes-recording-check summary {
+	cursor: pointer;
+	margin-bottom: var(--size-4-2);
+}
+
+.echo-notes-recording-check button,
+.echo-notes-transcript-status button {
+	height: auto;
+	min-height: var(--input-height);
+	white-space: normal;
+	max-width: 100%;
+	padding-block: var(--size-4-1);
+}
+
+.echo-notes-recording-check :focus-visible,
+.echo-notes-transcript-status :focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: 2px;
+}
+
+.echo-notes-transcript-status {
+	flex: 0 0 auto;
+	padding: var(--size-4-2) var(--size-4-4);
+	border-bottom: 1px solid var(--background-modifier-border);
+	background: var(--background-secondary);
+	font-size: var(--font-ui-small);
+	max-height: 28vh;
+	overflow-y: auto;
+}
+
+.echo-notes-transcript-status .echo-notes-check-bar + .echo-notes-check-bar {
+	margin-top: var(--size-4-1);
+}
+
+@container (max-width: 620px) {
+	.echo-notes-check-head {
+		display: none;
+	}
+
+	.echo-notes-check-row {
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+	}
+
+	.echo-notes-check-row button {
+		grid-column: 1 / -1;
+	}
+
+	.echo-notes-check-row label,
+	.echo-notes-recording-check button,
+	.echo-notes-check-bar select,
+	.echo-notes-check-bar input,
+	.echo-notes-transcript-status button {
+		min-height: 44px;
+	}
+
+	.echo-notes-check-bar > * {
+		max-width: 100%;
+	}
+}

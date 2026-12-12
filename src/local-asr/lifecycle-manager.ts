@@ -21,7 +21,7 @@ export interface LocalAsrLease {
 	readonly origin: string;
 	readonly generation: number;
 	/** 幂等：重复 release 只记一次。 */
-	release(outcome: LocalAsrLeaseOutcome): Promise<void>;
+	release(outcome: LocalAsrLeaseOutcome, taskId?: string): Promise<void>;
 }
 
 export type LocalAsrAcquireErrorKind =
@@ -70,6 +70,7 @@ export interface LocalAsrManagerDependencies {
  */
 export class LocalAsrLifecycleManager {
 	private readonly services = new Map<string, ServiceRuntime>();
+	private readonly queued = new Map<string, number>();
 	private readonly acquisitions = new Map<string, number>();
 	private disposed = false;
 
@@ -77,6 +78,27 @@ export class LocalAsrLifecycleManager {
 
 	getState(origin: string): LocalAsrServiceState {
 		return this.services.get(normalizeLocalAsrOrigin(origin))?.state ?? "unmanaged";
+	}
+
+	/** 排队只取消空闲倒计时。权限和音频检查完成前，不探测或启动模型。 */
+	reserveQueue(baseUrl: string): (() => void) | undefined {
+		if (this.disposed) return;
+		let origin: string;
+		try { origin = normalizeLocalAsrOrigin(baseUrl); } catch { return; }
+		this.queued.set(origin, (this.queued.get(origin) ?? 0) + 1);
+		this.clearIdle(origin);
+		const service = this.services.get(origin);
+		if (service?.state === "idle") service.state = "in-use";
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			const count = (this.queued.get(origin) ?? 1) - 1;
+			if (count) { this.queued.set(origin, count); return; }
+			this.queued.delete(origin);
+			const current = this.services.get(origin);
+			if (current?.state === "in-use") this.recheckIdle(current);
+		};
 	}
 
 	/** 规则1：真实转写前的 acquire。signal 中止抛 aborted。 */
@@ -90,11 +112,17 @@ export class LocalAsrLifecycleManager {
 			await this.waitForStop(runtime);
 			runtime = this.services.get(origin);
 		}
+		if (runtime?.state === "stop-failed" || runtime?.session?.external && !runtime.leases.size && !runtime.waiters.length && !runtime.startPromise) runtime = undefined;
 		if (!runtime) {
 			runtime = this.createRuntime(origin, spec);
 			this.services.set(origin, runtime);
 		}
 		return this.joinRuntime(runtime, spec, signal, progress);
+	}
+
+	resolveTask(origin: string, taskId: string): void {
+		const runtime = this.services.get(normalizeLocalAsrOrigin(origin));
+		if (runtime?.blocked.delete(taskId)) this.recheckIdle(runtime);
 	}
 
 	/** 规则6：空闲倒计时开始前复核 generation/租约/阻塞/所有权。 */
@@ -137,6 +165,7 @@ export class LocalAsrLifecycleManager {
 			state: "unmanaged",
 			generation: 0,
 			leases: new Set<LeaseToken>(),
+			blocked: new Set(),
 			waiters: [],
 			session: undefined,
 			idleTimer: undefined,
@@ -227,7 +256,7 @@ export class LocalAsrLifecycleManager {
 		return {
 			origin: runtime.origin,
 			generation: token.generation,
-			async release(outcome) {
+			async release(outcome, taskId) {
 				if (token.released) return;
 				token.released = true;
 				const current = services.get(runtime.origin);
@@ -235,12 +264,14 @@ export class LocalAsrLifecycleManager {
 				current.leases.delete(token);
 				acquisitions.set(current.origin, current.leases.size);
 				if (outcome !== "safe-terminal") {
+					current.blocked.add(taskId ?? token);
 					// server-work-pending / result-unknown：保持阻塞，不进入空闲计时。
 					current.state = current.session?.external ? "external"
 						: current.waiters.length > 0 ? "in-use" : "blocked";
 					notify?.notify(current.state === "blocked" ? "blocked" : current.state === "in-use" ? "in-use" : "external-service");
 					return;
 				}
+				if (taskId) current.blocked.delete(taskId);
 				recheckIdle(current);
 			}
 		};
@@ -252,6 +283,8 @@ export class LocalAsrLifecycleManager {
 		if (runtime.leases.size > 0 || runtime.waiters.length > 0) return;
 		if (!runtime.session) { runtime.state = "unmanaged"; return; }
 		if (runtime.session.external) { runtime.state = "external"; return; }
+		if (runtime.blocked.size) { runtime.state = "blocked"; return; }
+		if (this.queued.has(runtime.origin)) { runtime.state = "in-use"; return; }
 		const idleMs = runtime.session.spec.idleTimeoutSeconds * 1000;
 		runtime.state = "idle";
 		this.deps.notify?.notify("idle-countdown");
@@ -260,6 +293,7 @@ export class LocalAsrLifecycleManager {
 
 	private async startService(runtime: ServiceRuntime, spec: LocalAsrCommandSpec, progress: ((stage: string) => void) | undefined): Promise<void> {
 		const attempt = (async () => {
+			runtime.startExitFailure = undefined;
 			runtime.state = "probing";
 			this.deps.notify?.notify("probing");
 			progress?.("正在检查本地服务状态");
@@ -277,9 +311,8 @@ export class LocalAsrLifecycleManager {
 				if (pre.kind === "invalid-config") throw new LocalAsrAcquireError("invalid-config", "就绪检查地址返回配置错误（鉴权/路径或重定向），请检查地址。");
 				runtime.session = { origin: runtime.origin, generation: runtime.generation, spec, startedAt: this.deps.clock.now(), external: true };
 				const ready = await this.waitForReadiness(runtime, spec, progress);
-				runtime.session.external = false;
+				runtime.session.external = true;
 				runtime.session.instanceId = ready.instanceId;
-				void ready;
 				return;
 			}
 			// 仅 connection-refused 走启动。
@@ -290,10 +323,12 @@ export class LocalAsrLifecycleManager {
 			const handle = await this.launchCommand(spec, deadline).catch((error: unknown) => {
 				throw error instanceof LocalAsrAcquireError ? error : new LocalAsrAcquireError("start-failed", "无法创建本地服务启动命令执行环境。");
 			});
+			const generation = runtime.generation;
 			void handle.exited.then((exit) => {
+				if (generation !== runtime.generation) return;
 				// 非零退出不能被健康就绪竞态掩盖（规则：adapter）。
-				if (exit.code !== null && exit.code !== 0 && runtime.session && !runtime.session.external) {
-					runtime.startExitFailure = { code: exit.code };
+				if (exit.code !== 0 && runtime.session && !runtime.session.external) {
+					runtime.startExitFailure = { code: exit.code ?? -1 };
 				}
 				return exit;
 			}).catch(() => undefined);
@@ -405,20 +440,20 @@ export class LocalAsrLifecycleManager {
 
 	/** 规则7：关闭前复核服务实例；实例变化即解除托管并提示。 */
 	private async confirmInstanceOrRelease(runtime: ServiceRuntime, previousInstance: string | undefined): Promise<void> {
-		if (previousInstance === undefined) return;
-		const current = await this.probeOnce(runtime.session!.spec.readinessUrl).catch(() => undefined);
-		if (current?.kind === "ready" && current.instanceId && current.instanceId !== previousInstance) {
+		if (!runtime.session) return;
+		const current = await this.probeOnce(runtime.session.spec.readinessUrl).catch(() => undefined);
+		if (!previousInstance || runtime.startExitFailure || current?.kind !== "ready" || current.instanceId !== previousInstance) {
 			runtime.session = undefined;
 			runtime.state = "external";
 			this.deps.notify?.notify("external-service");
 			return;
 		}
-		if (current?.kind === "ready" && current.instanceId) runtime.session!.instanceId = current.instanceId;
+		if (current?.kind === "ready" && current.instanceId) runtime.session.instanceId = current.instanceId;
 	}
 
 	/** 规则8：关闭命令退出0后继续探测，直到连接明确拒绝才确认停止。 */
 	private async stopService(runtime: ServiceRuntime): Promise<void> {
-		if (!runtime.session || runtime.session.external) return;
+		if (this.queued.has(runtime.origin) || !runtime.session || runtime.session.external || runtime.blocked.size || runtime.leases.size || runtime.waiters.length) return;
 		const session = runtime.session;
 		const attempt = (async () => {
 			runtime.state = "stopping";
@@ -427,6 +462,7 @@ export class LocalAsrLifecycleManager {
 			const instanceBefore = session.instanceId;
 			await this.confirmInstanceOrRelease(runtime, instanceBefore);
 			if (!runtime.session) return;
+			if (this.queued.has(runtime.origin)) { runtime.state = "in-use"; return; }
 			const deadline = this.deps.clock.now() + spec.shutdownTimeoutSeconds * 1000;
 			const handle = await this.deps.runCommand({
 				command: spec.stopCommand, workingDirectory: spec.workingDirectory,
@@ -483,6 +519,7 @@ interface ServiceRuntime {
 	state: LocalAsrServiceState;
 	generation: number;
 	leases: Set<LeaseToken>;
+	blocked: Set<LeaseToken | string>;
 	waiters: PendingAcquire[];
 	session?: ManagedSession;
 	idleTimer?: unknown;

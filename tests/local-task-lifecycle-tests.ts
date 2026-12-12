@@ -180,6 +180,8 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 			log: () => undefined,
 			persistPersistentState: async () => { events.push("persist"); snapshots.push(createTaskCenterState(plugin.taskCenter.getTasks())); },
 			transcriptService: {
+				beginAttempt: async () => { events.push("freeze"); }, endAttempt: () => { events.push("release"); },
+				expectDuration: () => undefined, writeFailedTranscript: async () => { events.push("failure-state"); return transcript; },
 				getTranscriptFile: () => undefined, getResumableTranscriptionSegments: async () => [],
 				writeTranscribingTranscript: async () => transcript,
 				writeSuccessTranscript: async () => {

@@ -341,6 +341,9 @@ export class EchoNotesTaskCenterView extends ItemView {
 				void this.plugin.reviewMemoryCandidatePath(task.outputPath!);
 			});
 		}
+		if (task.status === "running" && task.localTask?.recoveryId && task.localTask.phase === "transcribing") {
+			this.createTextAction(actionsEl, "pause", "暂停", () => { void this.plugin.pauseTaskCenterLocalTask(task.id); });
+		}
 		if (task.provider === "local-openai-compatible" && (task.status === "running" || task.status === "paused" || (task.status === "failed" && task.localTask)) && !(task.status === "running" && (task.localTask?.phase === "saving" || task.stage === LOCAL_TRANSCRIPT_SAVE_STAGE))) {
 			this.createTextAction(actionsEl, "square", task.localTask ? "取消本地任务" : "停止本地连接", () => {
 				void this.plugin.cancelTaskCenterLocalTask(task.id).catch(() => new Notice("本地取消状态保存失败，请在任务中心重试。"));

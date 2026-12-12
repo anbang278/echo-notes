@@ -1,6 +1,9 @@
 import { App, normalizePath, parseYaml, stringifyYaml, TFile, TFolder } from "obsidian";
 import { parseCatalogDocument, catalogSha256 } from "../catalog/catalog-document";
-import { extractTranscriptAnalyses, extractTranscriptText } from "../analysis/analysis-output";
+import { formalBody, hasPendingEdits } from "../transcript/transcript-validation";
+import { matchesAnalysisBody } from "../transcript/analysis-freshness";
+import { readTranscriptTechnicalItem } from "../analysis/analysis-technical";
+import { extractTranscriptAnalyses } from "../analysis/analysis-output";
 import { splitAnalysisText, type AnalysisTextChunk } from "../analysis/analysis-chunking";
 import { FileService } from "../obsidian/file-service";
 import type { DiagnosticSink } from "../diagnostics/diagnostic-types";
@@ -338,6 +341,11 @@ export class MemoryService {
 		options: ExtractMemoryOptions
 	): Promise<MemoryExtractionResult> {
 		throwIfMemoryTaskAborted(options.signal);
+		const before = await this.app.vault.read(transcriptFile);
+		const transcriptText = formalBody(before);
+		if (!transcriptText || hasPendingEdits(this.app,transcriptFile,before)) {
+			throw new Error("请先完成转写并保存正文，再提取记忆。");
+		}
 		const manifest = await this.readManifest(settings);
 		const preparedMeetingPath = this.resolveMeeting
 			? await this.resolveMeeting({ transcriptPath: transcriptFile.path, legacyMeetingPath: normalizePath(`${manifest.paths.meetingsDir}/${sanitizeMemoryFileName(transcriptFile.basename)} ${createStableFingerprint(transcriptFile.path).slice(0, 8)}.md`), title: transcriptFile.basename })
@@ -347,12 +355,14 @@ export class MemoryService {
 		const sourceId = typeof sourceProperties.echo_source_id === "string" ? sourceProperties.echo_source_id : undefined;
 		const sourceRevision = sourceId ? await catalogSha256(transcriptContent.replace(/\r\n/g, "\n")) : undefined;
 		throwIfMemoryTaskAborted(options.signal);
-		const transcriptText = extractTranscriptText(transcriptContent);
-		if (!transcriptText.trim()) {
-			throw new Error("转写稿正文为空，无法提取记忆。");
-		}
+		if (transcriptText !== formalBody(transcriptContent)) throw new Error("转写正文已变化，请核对后重新提取记忆。");
 
-		const analyses = extractTranscriptAnalyses(transcriptContent, options.analysisTemplateIds);
+		const analyses = [];
+		for (const item of extractTranscriptAnalyses(transcriptContent, options.analysisTemplateIds)) {
+			const technical = readTranscriptTechnicalItem(transcriptContent,item.templateId);
+			if (technical?.includes("<!-- echo-notes-analysis-revision ") && !await matchesAnalysisBody(transcriptContent,technical)) continue;
+			analyses.push(item);
+		}
 		const sourceText = buildMemorySourceText(transcriptText, analyses);
 		options.diagnostics?.event("configuration", "memory-configuration", {
 			provider: settings.memoryProvider,
@@ -464,6 +474,11 @@ export class MemoryService {
 			prepareResult: (result, chunk) =>
 				prepareMemoryExtractionCheckpointResult(result, chunk.text, checkpointIdentity),
 			extractChunk: async (chunk) => {
+				const current = await this.app.vault.read(transcriptFile);
+				if (this.app.vault.getAbstractFileByPath(transcriptFile.path) !== transcriptFile ||
+					current !== transcriptContent || hasPendingEdits(this.app,transcriptFile,current)) {
+					throw new Error("提取期间来源稿发生变化，请核对后重试。");
+				}
 				options.diagnostics?.event("progress", "memory-chunk-started", { chunkIndex: chunk.index, totalChunks: chunk.total });
 				const result = await provider.extract({
 					transcriptTitle: transcriptFile.basename,

@@ -1,5 +1,6 @@
 import { isProviderId, type TranscriptionMode, type TranscriptionProviderId } from "../settings/settings";
-import { ALIYUN_TRANSCRIPTION_MODELS, isAliyunFiletransModel, LOCAL_OPENAI_TRANSCRIPTION_MODEL, LOCAL_OPENAI_DIARIZATION_MODEL } from "../settings/settings";
+import { ALIYUN_TRANSCRIPTION_MODELS, isAliyunFiletransModel, LOCAL_OPENAI_TRANSCRIPTION_MODEL, LOCAL_OPENAI_DIARIZATION_MODEL, LOCAL_OPENAI_MOSS_MODEL } from "../settings/settings";
+import { siliconFlowRate } from "./siliconflow-pricing";
 import { SILICONFLOW_TRANSCRIPTION_MODELS } from "./siliconflow-model-catalog";
 
 export type ProviderUploadMode =
@@ -99,7 +100,7 @@ export const TRANSCRIPTION_PROVIDER_CAPABILITIES: Record<TranscriptionProviderId
 		supportsStreaming: false,
 		uploadMode: "multipart",
 		endpointShape: "custom",
-		recommendedModels: [...SILICONFLOW_TRANSCRIPTION_MODELS],
+		get recommendedModels() { return SILICONFLOW_TRANSCRIPTION_MODELS.filter((id) => !siliconFlowRate(id)?.retirementReview); },
 		transcriptionPolicy: {
 			targetSegmentSeconds: 10 * 60,
 			minSegmentSeconds: 60,
@@ -166,7 +167,7 @@ export const TRANSCRIPTION_PROVIDER_CAPABILITIES: Record<TranscriptionProviderId
 		supportsStreamingUpload: true,
 		uploadMode: "streaming-multipart",
 		endpointShape: "openai-audio",
-		recommendedModels: [LOCAL_OPENAI_TRANSCRIPTION_MODEL, LOCAL_OPENAI_DIARIZATION_MODEL],
+		recommendedModels: [LOCAL_OPENAI_TRANSCRIPTION_MODEL, LOCAL_OPENAI_DIARIZATION_MODEL, LOCAL_OPENAI_MOSS_MODEL],
 		notes: [
 			"桌面本机服务通过流式上传处理已有长音频；不设固定 25 MiB 客户端限制，实际容量由服务决定。",
 			"当前 MLX 服务能力核验通过后使用分块上传与可恢复任务，支持单文件 1 GiB、解码时长 8 小时；上传分块不会拆成独立转写。",
@@ -186,6 +187,10 @@ export function getTranscriptionProviderCapability(
 		return createAliyunLegacyCapability();
 	}
 	const capability = TRANSCRIPTION_PROVIDER_CAPABILITIES[normalizedProviderId];
+	if (normalizedProviderId === "local-openai-compatible" && model === LOCAL_OPENAI_MOSS_MODEL) {
+		return { ...capability, supportsTimestamp: true, supportsSpeakerDiarization: true,
+			notes: ["MOSS 单次推理最多 30 分钟。标准同步端点上限 256 MiB，配套异步服务在能力检查通过后支持自动分段、暂停和断点续转。"] };
+	}
 	if (normalizedProviderId === "local-openai-compatible" && (model === LOCAL_OPENAI_TRANSCRIPTION_MODEL || model === LOCAL_OPENAI_DIARIZATION_MODEL)) {
 		return { ...capability, supportsNativeHotwords: true, supportsContextEnhancement: true,
 			supportsTimestamp: model === LOCAL_OPENAI_DIARIZATION_MODEL, supportsSpeakerDiarization: model === LOCAL_OPENAI_DIARIZATION_MODEL };

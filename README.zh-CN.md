@@ -84,7 +84,7 @@ Echo Notes 不只是一个录音转写插件，也不只是一个会议纪要工
 - 在设置页“能力增强”中展示当前转写 Provider 与模型，并按“识别与结构、术语增强、上下文增强、快捷录音”组织能力；整组不支持时显示紧凑说明和可执行入口。
 - 可在设置页本地自检转写 Provider 配置，检查 API Key、Base URL、模型、HTTP 风险、接口形态和能力限制，不上传音频。
 - 标准化转写 Provider 错误，并在展示或写入失败信息前脱敏 API Key、Authorization header、Base64 音频载荷和过长响应。
-- 使用共享 AudioChunkPipeline 核心处理长音频准备、分段进度事件、逐段转写、文本合并、trace id 汇总、raw segment 收集，并释放已完成分段的音频 buffer。旧版阿里百炼 `qwen3-asr-flash`、SiliconFlow 和 MOSI 的成功分段会在 transcript 托管区块内建立检查点；失败或重启后，源音频与 Provider 配置仍匹配时只处理剩余分段。
+- 使用共享 AudioChunkPipeline 核心处理长音频准备、分段进度事件、逐段转写、文本合并、trace id 汇总、raw segment 收集，并释放已完成分段的音频 buffer。旧版阿里百炼 `qwen3-asr-flash`、SiliconFlow 和 MOSI 的成功分段会单独保存草稿检查点。失败或重启后，源音频与 Provider 配置仍匹配时只处理剩余分段。
 - 可从 Ribbon 或命令面板打开任务中心，查看转写、AI 分析和记忆任务的状态、失败原因、耗时、Provider、模型与输出。最多 100 条安全任务摘要会跨重启保留；普通运行中任务在重启后恢复重试入口，已提交的百炼异步任务则自动使用原 `task_id` 继续轮询。任务摘要不保存正文、临时上传凭证、签名结果地址或 API Key。
 - 任务中心每张任务卡可导出同一链路的诊断 ZIP；设置页“自动化与日志”和命令 `Echo Notes: 导出诊断日志包` 可导出近期记录。诊断默认开启，最多保留最近 20 次、最长 7 天，始终只在本地保存。
 - 可选开启手动上传前确认：上传前预览 Provider、Base URL、模型、文件大小和 HTTP 风险；开启后自动化会跳过需要确认的上传。
@@ -117,7 +117,7 @@ Echo Notes 不只是一个录音转写插件，也不只是一个会议纪要工
 离线转写 Provider：
 
 - 阿里百炼（Alibaba Bailian）：新安装默认 `qwen-audio-3.1-asr-flash-filetrans`。升级保留已有模型，也可在下拉框切换到 3.0 长录音版或 `qwen3-asr-flash`
-- 【免费】硅基流动（SiliconFlow）：内置模型依次为 `Qwen/Qwen3-ASR-1.7B`、`XingChenAGI/XingChenASR-Diarize-V3.0`、`XingChenAGI/XingChenASR-V3.2-Ultra`、`XingChenAGI/XingChenGSR-V1.0`、`FunAudioLLM/SenseVoiceSmall`，也可填写自定义模型 ID
+- 硅基流动（SiliconFlow）：内置模型依次为 `Qwen/Qwen3-ASR-1.7B`、`XingChenAGI/XingChenASR-Diarize-V3.0`、`XingChenAGI/XingChenASR-V3.2-Ultra`、`XingChenAGI/XingChenGSR-V1.0`、`FunAudioLLM/SenseVoiceSmall`，也可填写自定义模型 ID
 - MOSI（可选说话人分离）：可在普通转写 `moss-transcribe` 与多说话人转写 `moss-transcribe-diarize` 之间切换
 - Ollama：通过本地 OpenAI-compatible `/audio/transcriptions` 端点转写
 - LM Studio：通过本地 OpenAI-compatible `/audio/transcriptions` 端点转写
@@ -130,7 +130,19 @@ AgentPlan 实时转写的官方 `bigmodel_async` Base URL 和模型保持只读�
 
 设置页“转写服务”仍提供“检查转写配置”操作，会本地检查 API Key 是否存在、Base URL 格式、示例地址、非本地 HTTP 风险、模型提示、接口形态和已知能力限制。该检查不会上传音频，也不会真实调用服务商接口。
 
-当硅基流动仍使用默认模型 `FunAudioLLM/SenseVoiceSmall` 时，每个符合条件的离线转写动作会在创建 running 任务、空转写稿、上传或 Provider 请求前显示一次模型选择提醒；同一批次或并发等待者共享这一次提醒。提醒提供上面四个新模型 ID；本次关闭会保持旧模型，不会强制迁移，下次符合条件的动作仍会提醒。用户可以保存所选模型或“不再提醒”。提醒等待期间若外部修改了 Provider、Base URL 或模型，旧选择不会覆盖新配置，需重新发起转写。历史 `TeleAI/TeleSpeechASR` 值仍作为自定义兼容模型保留，不会被强制替换，也不宣称已下线。
+**硅基流动中国站在线 ASR 计费**（2026-12-12 核对，时间按 UTC+8）
+
+| 模型 | 计费与变更 |
+| --- | --- |
+| `XingChenAGI/XingChenASR-Diarize-V3.0`、`XingChenAGI/XingChenASR-V3.2-Ultra`、`XingChenAGI/XingChenASR-V3.2`（自定义 ID） | 限免至 2026-12-14 00:00，之后 ¥0.000168/秒，约 ¥0.6048/小时 |
+| `XingChenAGI/Xing-Audio4.0-ASR-Preview`（自定义 ID，仅英文） | ¥0.000168/秒，约 ¥0.6048/小时 |
+| `Qwen/Qwen3-ASR-1.7B` | ¥0.000220/秒，约 ¥0.792/小时 |
+| `XingChenAGI/XingChenGSR-V1.0` | 核价时 ¥0/秒。平台计划于 2026-12-25 下线，届时请更换模型 |
+| `FunAudioLLM/SenseVoiceSmall` | 核价时 ¥0/千字符（UTF-8） |
+
+调价后，首次上传受影响的音频前会要求确认。可仅同意本次，也可在本机记住对应模型、用途和单价。跨过调价时间的后续分段会重新核对，未确认的自动任务等待手动处理。主模型和辅助模型分别计费，重试与重叠分段可能增加费用，AI 纪要另计。仅对中国站官方地址和精确匹配的模型 ID 估价。价格来自[模型广场](https://cloud.siliconflow.cn/me/models?types=speech)和[平台公告](https://docs.siliconflow.cn/docs/release-notes/overview)，实际费用以平台账单为准。
+
+当硅基流动仍使用默认模型 `FunAudioLLM/SenseVoiceSmall` 时，每个符合条件的离线转写动作会在创建 running 任务、空转写稿、上传或 Provider 请求前显示一次模型选择提醒；同一批次或并发等待者共享这一次提醒。提醒仅推荐仍适用的内置模型；本次关闭会保持旧模型，不会强制迁移，下次符合条件的动作仍会提醒。用户可以保存所选模型或“不再提醒”。提醒等待期间若外部修改了 Provider、Base URL 或模型，旧选择不会覆盖新配置，需重新发起转写。历史 `TeleAI/TeleSpeechASR` 值仍作为自定义兼容模型保留，不会被强制替换，也不宣称已下线。
 
 AI 纪要分析按顺序支持硅基流动、**OpenCode Go**、阿里百炼、DeepSeek、OpenAI 官方、火山引擎 AgentPlan、Ollama、LM Studio 和自定义兼容接口。全局默认仍是阿里百炼 `deepseek-v4-pro`；切换到 OpenCode Go 时默认使用 `deepseek-v4-flash`，硅基流动默认模型为 `Qwen/Qwen3.5-4B`。OpenCode Go 仅用于 AI 分析，固定使用官方 Base URL `https://opencode.ai/zen/go/v1`，模型选择器采用当前对接文档快照：Grok 4.5、GLM-5.2/5.1、GPT 5.6 Luna、Kimi K3/K2.7 Code/K2.6、MiMo-V2.5/Pro、MiniMax M3/M2.7、Qwen3.8 Max/Qwen3.7 Max/Plus/Qwen3.6 Plus、DeepSeek V4 Pro/Flash、Hy3。插件会按模型自动路由到文档规定的 Chat Completions、Responses 或 Messages 接口。可用模型、订阅额度和数据留存政策可能变化，发送内容前请查阅 [OpenCode Go 对接文档](https://opencode.ai/docs/zh-cn/go)。选择 AgentPlan 后固定使用套餐专属 Base URL `https://ark.cn-beijing.volces.com/api/plan/v3`，并可从套餐当前支持的文本模型中选择豆包 Seed 2.0 Mini/Lite/Pro、豆包 Seed Evolving、DeepSeek V4、MiniMax M2.7/M3、GLM-5.2、Kimi K2.6/K2.7 Code/K3 等型号。Kimi K3 需要 Medium 及以上套餐，尝鲜模型在高峰期可能出现限流。AgentPlan 分析与 AgentPlan ASR 的配置和密钥仍按用途隔离。
 
@@ -191,7 +203,7 @@ Echo Notes 只在触发转写、AI 纪要分析或 Echo Memory 记忆提取时�
 服务商限制：
 
 - 火山引擎 AgentPlan `doubao-seed-asr-2.0`：实时模式固定使用 `bigmodel_async`，要求 Obsidian 桌面端和本地文件系统 Vault，并始终开启说话人聚类与 utterance 时间范围；普通方舟 API Key 不可混用。
-- 硅基流动：单次音频必须同时不超过 50 MB 和 1 小时；超过任一限制时，会先在本地解码并转换为约 10 分钟一段的 16 kHz mono WAV，再按顺序逐段转写。读取不到媒体时长时仍会先按文件大小判断并尝试正常请求。
+- 硅基流动通常按 50 MB 和 1 小时预检，Diarize 的时长预检阈值为 10 分钟；超过任一限制时，会先在本地解码并转换为约 10 分钟一段的 16 kHz mono WAV，再按顺序逐段转写。读取不到媒体时长时仍会先按文件大小判断并尝试正常请求。
 - 小音频遇到 HTTP `500/502/503/504` 时会按 1 秒、3 秒退避重试；仍失败则自动进入分段。单个分段持续失败时只二分该段，`413` 会直接触发二分，最短 60 秒、最多四层；鉴权、额度、限流和模型错误不会拆分。
 - 自动重试和缩段会产生额外 Provider 请求，但不会自动切换 Provider、API Key 或模型。已经成功的分段不会重传，失败时会保留已写入正文、Trace ID 和失败时间范围。
 - 限制与模型列表以[硅基流动转写接口文档](https://docs.siliconflow.cn/cn/api-reference/audio/create-audio-transcriptions)为准。
@@ -208,7 +220,7 @@ Echo Notes 只在触发转写、AI 纪要分析或 Echo Memory 记忆提取时�
 | 火山引擎 AgentPlan 实时 `doubao-seed-asr-2.0` | 麦克风 PCM 鉴权优化双流 WebSocket | `/api/v3/plan/sauc/bigmodel_async` | 仅桌面端、本地文件系统 Vault | 不分段，单实时会话 | 中文或 auto | utterance 级支持 | 支持 |
 | 阿里百炼 3.1 和 3.0 Filetrans | 百炼临时 OSS | `/api/v1/services/audio/asr/transcription` + Task API | 临时上传 1 GB；模型最长 12 小时 | 不分段，整段异步任务 | 支持 | 句子与词级支持 | 默认开启 |
 | 阿里百炼 `qwen3-asr-flash` | Base64 Data URL | `/chat/completions` + `input_audio` | 编码输入 10 MB | 支持 | 支持 | 暂不支持 | 暂不支持 |
-| 硅基流动 `Qwen/Qwen3-ASR-1.7B` / `XingChenAGI/XingChenASR-Diarize-V3.0` / `XingChenAGI/XingChenASR-V3.2-Ultra` / `XingChenAGI/XingChenGSR-V1.0` / `FunAudioLLM/SenseVoiceSmall` / 自定义模型 | multipart | SiliconFlow 专用端点 | 单次 50 MB 且 1 小时 | 支持；约 10 分钟切分并可缩段恢复 | 暂不支持 | 暂不支持 | 暂不支持 |
+| 硅基流动 `Qwen/Qwen3-ASR-1.7B` / `XingChenAGI/XingChenASR-Diarize-V3.0` / `XingChenAGI/XingChenASR-V3.2-Ultra` / `XingChenAGI/XingChenGSR-V1.0` / `FunAudioLLM/SenseVoiceSmall` / 自定义模型 | multipart | SiliconFlow 专用端点 | 通常 50 MB、1 小时，Diarize 预检 10 分钟 | 支持；约 10 分钟切分并可缩段恢复 | 暂不支持 | 暂不支持 | 暂不支持 |
 | MOSI `moss-transcribe` / `moss-transcribe-diarize` | multipart | `/v1/audio/transcriptions` | 由 MOSI 服务端决定 | 支持；约 3 分钟切分并可缩段恢复 | 暂不支持 | 仅分离模式支持 segment 级时间 | 可选 |
 | Ollama 和 LM Studio | multipart | `/audio/transcriptions` | 音频文件 25 MB | 暂不支持 | 支持 | 暂不支持 | 暂不支持 |
 
@@ -246,7 +258,7 @@ AgentPlan 与开启说话人分离后的 MOSI 转写稿会显示说话人标签�
 | --- | --- | --- | --- |
 | 火山引擎 AgentPlan（实时） | `wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async` | `doubao-seed-asr-2.0` | `zh` |
 | 阿里百炼（Alibaba Bailian） | `https://dashscope.aliyuncs.com` | `qwen-audio-3.1-asr-flash-filetrans` | `zh` |
-| 【免费】硅基流动（SiliconFlow） | `https://api.siliconflow.cn` | 默认 `FunAudioLLM/SenseVoiceSmall`；另有四个内置模型与自定义 ID | `auto` |
+| 硅基流动（SiliconFlow） | `https://api.siliconflow.cn` | 默认 `FunAudioLLM/SenseVoiceSmall`；另有四个内置模型与自定义 ID | `auto` |
 | MOSI（可选说话人分离） | `https://api.mosi.cn/v1` | 默认 `moss-transcribe-diarize`；关闭后 `moss-transcribe` | `auto` |
 | Ollama | `http://localhost:11434/v1` | `whisper-1` | `zh` |
 | LM Studio | `http://localhost:1234/v1` | `whisper-1` | `zh` |
@@ -383,6 +395,14 @@ Echo Memory/
 当前 MVP 不包含外部 Agent CLI、语义检索、向量数据库、跨 Vault 同步、自动执行日历/笔记动作、自动批准记忆、自动关系发现或完整的工作记忆过期生命周期；上下文包只提供本地、可预览的 Markdown。
 
 ## 使用方式
+
+### 检查并补全会议录音
+
+在日记或普通笔记的编辑器中右键选择「Echo Notes · 检查并补全本篇录音」，也可从命令面板打开。先查看每场录音的转写、纪要和建议动作，再选「一键补全」「仅补转写」或「仅补纪要」。检查本身不会发送音频。可以切到当前文件夹、指定日期或勾选录音，范围限当前文件夹内笔记直接引用的录音。重复引用按文件合并，已完成内容默认跳过。服务端结果未知时，先在任务中心核对，避免重复收费。
+
+打开转写稿查看进度、失败原因和历史版本。重转时原稿保持可用，新稿通过校验才替换。正文有人工修改或版本冲突时，请对照候选稿后决定是否采用。恢复旧稿也会留存当前有效版本。正文改变后可单独更新纪要。历史、候选稿及断点可能含敏感全文，保存在库配置目录的 `plugins/echo-notes/transcript-versions/`，以明文存储，历史版本不会自动过期。请按需限制同步与备份范围。
+
+本地转写按队列执行。若要在 MOSS 上分段和断点续转，请按 [MOSS 作业服务说明](integrations/moss-mlx/README.md) 单独配置回环服务。旧的同步接口仍受单次时长限制。跨段说话人编号和质量提示需要人工核对。插件不会因本地转写失败自动改用云端，AI 纪要仍按单独的模型配置运行。
 
 ### 转写选中的音频
 

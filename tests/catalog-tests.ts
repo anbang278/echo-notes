@@ -67,7 +67,9 @@ export async function runCatalogTests(): Promise<void> {
 	await storage.create("Transcripts/会议 A.transcript.md", catalogTestDocument({ type: "audio-transcript", status: "failed", custom: { keep: ["a", "b"] } }, "# 转写\n\n## 转写正文\n原文。\n"));
 	const source = await repository.registerTranscript({ transcriptPath: "Transcripts/会议 A.transcript.md", audioPath: "Audio/会议 A.webm" });
 	assert.equal(source.meetingId, recording.meetingId);
+	const sourceWrites = storage.writes.filter(path => path === source.path).length;
 	assert.equal((await repository.registerTranscript({ transcriptPath: source.path, audioPath: "Audio/会议 A.webm" })).id, source.id);
+	assert.equal(storage.writes.filter(path => path === source.path).length,sourceWrites,"repeat registration must not rewrite an existing manuscript");
 	assert.equal((await repository.snapshot()).meetings[0].stages.transcription, "failed");
 	assert.ok((await storage.read((await repository.snapshot()).meetings[0].path))!.includes(`[[${source.path}]]`), "meeting Markdown must expose registered transcript resources");
 	await storage.process(source.path, (current) => updateCatalogDocument(current, { analysis_status: "analysis_failed", analysis_failed_template_ids: ["new-template"] }, catalogTestYaml));

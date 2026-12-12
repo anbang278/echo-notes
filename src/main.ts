@@ -1,3 +1,13 @@
+import { RecordingCheckModal, TranscriptVersionsModal } from "./task-center/recording-check-modal";
+import { currentMarkdown, scanRecordings, verifyReferences, type RecordingRow } from "./task-center/recording-scan";
+import { formalBody, hasPendingEdits, qualityWarnings } from "./transcript/transcript-validation";
+import { LOCAL_OPENAI_MOSS_MODEL } from "./settings/settings";
+import { isEligibleLocalMlxEndpoint, normalizeLoopbackOrigin } from "./providers/local-mlx-jobs";
+import { LocalRecordingQueue, readableFailure, savedProgress, planCompletion, type RunMode } from "./task-center/recording-completion";
+import { readAudioDurationSeconds } from "./audio/bounded-duration";
+import { createSiliconFlowBilling, describeSiliconFlowCost, SiliconFlowBillingError } from "./providers/siliconflow-billing-modal";
+import { createTranscriptionConfigurationFingerprint } from "./transcript/transcript-checkpoint";
+import { readTranscriptSourceReferences } from "./transcript/transcript-source-metadata";
 import { MeetingWorkspaceService } from "./workspace/meeting-workspace-service";
 import { ECHO_NOTES_MEETING_VIEW_TYPE, MeetingWorkspaceView } from "./workspace/meeting-workspace-view";
 import {
@@ -169,9 +179,11 @@ import { requestIndependentProofreading } from "./proofreading/proofreading-prov
 import { ProofreadingReviewModal } from "./proofreading/proofreading-review-modal";
 import {
 	SILICONFLOW_SENSEVOICE_MODEL_ID,
+	isSiliconFlowUpgradeModel,
 	SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS,
 	SILICONFLOW_UPGRADE_RECOMMENDED_MODEL_ID
 } from "./providers/siliconflow-model-catalog";
+import { siliconFlowPriceLabel } from "./providers/siliconflow-pricing";
 import {
 	shouldPromptSiliconFlowUpgrade,
 	type SiliconFlowUpgradeDecision
@@ -287,6 +299,7 @@ const ECHO_NOTES_COMMAND_IDS = [
 	"stop-official-audio-recorder",
 	"open-task-center",
 	"open-getting-started",
+	"check-recordings-in-current-note",
 	"transcribe-selected-audio",
 	"transcribe-all-audio-files-in-current-note",
 	"start-realtime-transcription",
@@ -316,12 +329,17 @@ interface ProcessAudioResult {
 }
 
 interface TranscriptionUpgradeContext {
+	billing?: ReturnType<typeof createSiliconFlowBilling>;
 	decided?: boolean;
 	config?: EchoNotesSettings["offlineTranscription"];
 	cancelled?: boolean;
 }
 
 interface ProcessAudioOptions {
+	auxiliaryOnly?: string;
+	queuedToken?: EchoNotesTask["queuedLocal"];
+	templateIds?: string[];
+	checkBeforeStart?: () => Promise<boolean>;
 	onTranscriptFileReady?: (transcriptFile: TFile, final: boolean) => Promise<TranscriptLinkResult | void> | TranscriptLinkResult | void;
 	allowUploadConfirmation?: boolean;
 	audioLinkPath?: string;
@@ -437,6 +455,7 @@ export default class EchoNotesPlugin extends Plugin {
 	private diagnostics = new DiagnosticStore();
 	private diagnosticFiles: FileService;
 	private taskCenter = new TaskCenterStore();
+	private readonly localQueue = new LocalRecordingQueue();
 	private editorService = new EditorService();
 	private processingAudio = new Map<string, Promise<ProcessAudioResult | null>>();
 	private siliconFlowUpgradePending: Promise<SiliconFlowUpgradeDecision | null> | null = null;
@@ -544,6 +563,7 @@ export default class EchoNotesPlugin extends Plugin {
 		this.updateRealtimeUi();
 		this.registerCommands();
 		this.registerEditorContextMenu();
+		this.registerTranscriptStatus();
 		this.registerAutomation();
 		this.app.workspace.onLayoutReady(() => {
 			this.meetingWorkspace.start();
@@ -1049,6 +1069,11 @@ export default class EchoNotesPlugin extends Plugin {
 	}
 
 	private createLocalTaskProvider(task: LocalTranscriptionTaskResume) {
+		const config = this.settings.offlineTranscription;
+		if (config.provider !== "local-openai-compatible" || !isEligibleLocalMlxEndpoint(config.baseUrl)
+			|| normalizeLoopbackOrigin(config.baseUrl) !== task.origin) {
+			throw new Error("请恢复原本地服务地址后再操作，未向旧地址发送当前凭据。");
+		}
 		return createTranscriptionProvider(this.app, {
 			provider: "local-openai-compatible", baseUrl: `${task.origin}/v1`, model: task.model, language: task.language
 		}, this.getApiKey("local-openai-compatible"));
@@ -1057,6 +1082,22 @@ export default class EchoNotesPlugin extends Plugin {
 	private isCurrentLocalTask(taskId: string, task: LocalTranscriptionTaskResume): boolean {
 		const current = this.taskCenter.getTask(taskId)?.localTask;
 		return current?.clientRequestId === task.clientRequestId && current.instanceId === task.instanceId;
+	}
+
+	async pauseTaskCenterLocalTask(taskId: string): Promise<void> {
+		const current = this.taskCenter.getTask(taskId);
+		const task = current?.localTask;
+		if (!task?.recoveryId || task.cancelRequested || current?.status !== "running" || task.phase === "saving") return;
+		try {
+			const provider = this.createLocalTaskProvider(task);
+			if (!provider.pauseLocalTask) return;
+			const result = await provider.pauseLocalTask(task);
+			const active = this.taskCenter.getTask(taskId);
+			if (this.isCurrentLocalTask(taskId, task) && active?.status === "running" && !active.localTask?.cancelRequested && active.localTask?.phase !== "saving") {
+				this.taskCenter.updateTask(taskId, { localTask: result.task, stage: "本段完成后暂停" });
+				await this.persistPersistentState();
+			}
+		} catch { new Notice("暂停请求未确认，请查看任务进度后重试。"); }
 	}
 
 	async cancelTaskCenterLocalTask(taskId: string): Promise<boolean> {
@@ -1150,8 +1191,13 @@ export default class EchoNotesPlugin extends Plugin {
 	private async performLocalTaskCancellation(taskId: string, automatic: boolean): Promise<boolean> {
 		const current = this.taskCenter.getTask(taskId);
 		if (!current || current.provider !== "local-openai-compatible" || current.status === "success" || current.status === "cancelled" || (current.status === "running" && (current.localTask?.phase === "saving" || current.stage === LOCAL_TRANSCRIPT_SAVE_STAGE))) return false;
+		if (current.queuedLocal) {
+			this.taskCenter.updateTask(taskId, { status: "cancelled", stage: "已从队列取消", queuedLocal: undefined, completedAt: Date.now() });
+			await this.persistPersistentState();
+			return true;
+		}
 		if (!current.localTask) {
-			this.taskCenter.updateTask(taskId, { status: "failed", stage: "连接已停止，服务端结果未知", error: "标准接口不能确认服务端取消；核对服务端后可手动重新上传。", completedAt: Date.now() });
+			this.taskCenter.updateTask(taskId, { status: "failed", resultUnknown: true, stage: "连接已停止，服务端结果未知", error: "标准接口不能确认服务端取消；核对服务端后可手动重新上传。", completedAt: Date.now() });
 			this.activeTranscriptionControllers.get(taskId)?.abort(new TranscriptionSuspendedError("paused", "已停止本地连接，服务端结果未知。"));
 			await this.persistPersistentState();
 			return true;
@@ -1170,6 +1216,7 @@ export default class EchoNotesPlugin extends Plugin {
 		try {
 			const result = await this.createLocalTaskProvider(task).cancelLocalTask!(task);
 			if (this.unloading || !this.isCurrentLocalTask(taskId, task)) return false;
+			if (result.confirmed) this.localAsrLifecycle?.resolveTask(task.origin, taskId);
 			const updated = this.taskCenter.updateTask(taskId, {
 				localTask: result.task, status: result.confirmed ? "cancelled" : "paused",
 				stage: result.expired ? "原本地任务已失效（服务重启）" : result.confirmed ? "本地任务已取消" : "正在取消，等待服务确认",
@@ -1205,7 +1252,10 @@ export default class EchoNotesPlugin extends Plugin {
 		let localTask: LocalTranscriptionTaskResume | undefined = { ...current.localTask, phase: "cleanup-pending" };
 		try {
 			const result = await this.createLocalTaskProvider(current.localTask).acknowledgeLocalResult!(current.localTask);
-			if (result.confirmed) localTask = undefined;
+			if (result.confirmed) {
+				this.localAsrLifecycle?.resolveTask(current.localTask.origin, taskId);
+				localTask = undefined;
+			}
 		} catch (error) {
 			this.log("转写稿已保存，服务端结果清理失败", error);
 		}
@@ -1228,6 +1278,7 @@ export default class EchoNotesPlugin extends Plugin {
 			return;
 		}
 		await this.processingAudio.get(current.recovery.audioPath)?.catch(() => null);
+		if (!this.isCurrentLocalTask(taskId, current.localTask) || this.taskCenter.getTask(taskId)?.localTask?.cancelRequested) return;
 		await this.retryTranscriptionTask(current.recovery.audioPath, current.recovery.sourcePath, current.recovery.audioLinkPath,
 			current.diagnosticChainId, current.diagnosticSessionId, undefined, current.localTask);
 	}
@@ -1328,8 +1379,22 @@ export default class EchoNotesPlugin extends Plugin {
 	}
 
 	private async resumeRestoredRemoteTranscriptionTasks(): Promise<void> {
-		for (const task of this.taskCenter.getTasks()) {
-			if (task.localTask && (task.status === "running" || task.localTask.cancelRequested || task.localTask.phase === "cleanup-pending")) {
+		for (const task of this.taskCenter.getTasks().reverse()) {
+			if (task.queuedLocal && task.status === "running" && task.recovery?.kind === "transcription") {
+				const audio = this.app.vault.getAbstractFileByPath(task.targetPath);
+				const config = this.settings.offlineTranscription;
+				const queued = task.queuedLocal;
+				if (!(audio instanceof TFile) || audio.stat.size !== queued.size || audio.stat.mtime !== queued.mtime
+					|| config.provider !== "local-openai-compatible" || queued.fingerprint !== createTranscriptionConfigurationFingerprint(config)
+					|| this.settings.confirmBeforeTranscription) {
+					this.taskCenter.updateTask(task.id, { status: "paused", stage: "录音、配置或确认条件已变化，请核对后继续" });
+					continue;
+				}
+				void this.retryTranscriptionTask(task.targetPath, task.sourcePath, task.recovery.audioLinkPath)
+					.catch(error => this.log("恢复排队任务失败", error));
+				continue;
+			}
+			if (task.localTask && task.localTask.phase !== "canceled" && ((task.status === "running" && !["paused", "failed", "canceled"].includes(task.localTask.phase)) || task.localTask.cancelRequested || task.localTask.phase === "cleanup-pending")) {
 				void this.resumeLocalTranscriptionTask(task.id).catch(error => this.log("恢复本地任务失败", error));
 				continue;
 			}
@@ -3038,7 +3103,7 @@ export default class EchoNotesPlugin extends Plugin {
 		transcriptionConfig: EchoNotesSettings["offlineTranscription"],
 		signal: AbortSignal,
 		onStage?: (stage: string) => void
-	): Promise<{ release: (outcome: LocalAsrLeaseOutcome) => Promise<void> } | null> {
+	): Promise<{ release: (outcome: LocalAsrLeaseOutcome, taskId?: string) => Promise<void> } | null> {
 		const manager = this.localAsrLifecycle;
 		if (!manager || Platform.isMobile || this.unloading) return null;
 		if (transcriptionConfig.provider !== "local-openai-compatible") return null;
@@ -3065,7 +3130,7 @@ export default class EchoNotesPlugin extends Plugin {
 		};
 		try {
 			const lease = await manager.acquire(spec, signal, onStage);
-			return { release: (outcome) => lease.release(outcome) };
+			return { release: (outcome, taskId) => lease.release(outcome, taskId) };
 		} catch (error) {
 			if (error instanceof LocalAsrAcquireError && error.kind === "aborted") throw error;
 			// 启动失败/超时/配置冲突：不吞掉转写流程，按无服务继续（provider 会给出网络错误）。
@@ -3096,6 +3161,11 @@ export default class EchoNotesPlugin extends Plugin {
 			}
 		});
 
+		this.addCommand({
+			id: "check-recordings-in-current-note",
+			name: "检查并补全本篇录音",
+			editorCallback: (_editor, view) => this.openRecordingCheck(view.file)
+		});
 		this.addCommand({
 			id: "transcribe-selected-audio",
 			name: "转写选中音频",
@@ -3272,9 +3342,257 @@ export default class EchoNotesPlugin extends Plugin {
 
 	}
 
+	private currentNoteText(file: TFile): Promise<string> {
+		return currentMarkdown(this.app, file);
+	}
+
+	private scanServices() {
+		return { app: this.app, settings: this.settings, audio: this.audioFileService, links: this.transcriptLinkService,
+			transcripts: this.transcriptService, tasks: this.taskCenter.getTasks() };
+	}
+
+	private completionConfig(): string {
+		return JSON.stringify([createTranscriptionConfigurationFingerprint(this.settings.offlineTranscription),
+			this.settings.dualModelProofreading, this.settings.analysisEnabled, this.settings.analysisProvider,
+			this.settings.analysisModel, this.settings.analysisBaseUrl, this.settings.analysisTemplates]);
+	}
+
+	private completionCost(rows: RecordingRow[]): string {
+		const config = this.settings.offlineTranscription;
+		const dual = this.settings.dualModelProofreading;
+		const seconds = rows.length && rows.every(row => row.seconds) ?
+			rows.reduce((sum, row) => sum + Math.max(0, (row.seconds ?? 0) - (row.task?.localTask?.processedSeconds ?? 0)), 0) : undefined;
+		const local = config.provider === "local-openai-compatible";
+		const capability = local ? (config.model === LOCAL_OPENAI_MOSS_MODEL && /:18082\/v1\/?$/.test(config.baseUrl)
+			? "本地 MOSS · 单次 30 分钟、256 MiB，长会议请切换到支持分段的服务。"
+			: isEligibleLocalMlxEndpoint(config.baseUrl) ? "在本机处理，执行前核验服务的分段和断点能力。" : "在本机处理，标准接口未声明分段和断点能力。")
+			: "音频将上传到 " + config.provider + "。";
+		return [config.model, seconds ? Math.ceil(seconds / 60) + " 分钟待转写" : "", capability,
+			describeSiliconFlowCost(config, dual.enabled && !validateDualModelConfiguration(config.model, dual.auxiliaryModel) ? dual.auxiliaryModel : undefined, seconds)
+		].filter(Boolean).join("\n");
+	}
+
+	private openRecordingCheck(note: TFile | null): void {
+		if (!note || !this.isScannableMarkdown(note)) { new Notice("请在包含录音链接的原笔记中检查。"); return; }
+		new RecordingCheckModal(this.app, note, {
+			scan: scope => scanRecordings(this.scanServices(), note, scope),
+			run: (rows, mode, config) => this.runCompletion(rows, mode, config),
+			config: () => this.completionConfig(),
+			cost: rows => this.completionCost(rows),
+			model: () => this.settings.offlineTranscription.model,
+			changeModel: () => { void this.openSettingsDestination("transcription-service"); },
+			history: (file, done) => { void this.showVersions(file, done); },
+			tasks: () => { void this.activateTaskCenterView(); }
+		}).open();
+	}
+
+	private async showVersions(audio: TFile, done?: () => void): Promise<void> {
+		const service = this.transcriptService;
+		const inspection = await service.inspect(audio);
+		if (this.unloading) return;
+		new TranscriptVersionsModal(this.app, inspection, async (id, keep) => {
+			if (this.unloading || this.processingAudio.has(audio.path) || this.app.vault.getAbstractFileByPath(audio.path) !== audio)
+				throw new Error("录音已变化或仍在处理，请稍后重新核对。");
+			if (keep) {
+				await service.keepCurrentVersion(audio, id);
+				new Notice("已保留当前稿，可在历史中查看新稿。");
+			} else {
+				const file = await service.restoreVersion(audio, id);
+				const taskId = createTaskId("transcription", audio.path);
+				const task = this.taskCenter.getTask(taskId);
+				const version = inspection.history.find(item => item.id === id);
+				if (task?.localTask?.phase === "saving" && version?.kind === "candidate" && version.restorable
+					&& version.localRequestId === task.localTask.clientRequestId && !task.localTask.cancelRequested) {
+					this.taskCenter.updateTask(taskId, {
+						status: "success", outputPath: file.path, completedAt: Date.now(), error: undefined,
+						stage: "已补存转写稿", localTask: { ...task.localTask, phase: "cleanup-pending" }
+					});
+					try {
+						await this.persistPersistentState();
+						await this.cleanupLocalTranscriptionResult(taskId);
+					} catch { new Notice("已补存转写稿，请在任务中心重试清理。"); }
+				} else if (!task?.localTask && !this.hasUnfinishedAliyunTask(audio.path)) {
+					this.taskCenter.restartTask({ id: taskId, title: audio.name, kind: "transcription", status: "success",
+						targetPath: audio.path, stage: "已恢复转写版本", outputPath: file.path, completedAt: Date.now() });
+				}
+				try { await this.meetingWorkspace.registerTranscript(file.path, audio.path); }
+				catch { new Notice("版本已恢复，来源登记请稍后重试。"); }
+				new Notice("已恢复转写版本，当前稿已留存。");
+			}
+			this.scheduleTranscriptStatus();
+			done?.();
+		}).open();
+	}
+
+	private async runCompletion(rows: RecordingRow[], mode: RunMode, snapshot: string): Promise<string> {
+		const config = { ...this.settings.offlineTranscription };
+		const current = () => !this.unloading && this.completionConfig() === snapshot;
+		if (!current()) return "配置已变化，已取消本次处理，请重新核对。";
+		const files = rows.filter(row => planCompletion(row, mode).transcribe)
+			.map(row => ({ file: row.file, durationSeconds: row.seconds }));
+		const upgrade: TranscriptionUpgradeContext = { decided: true, config, billing: this.billingFor(config, files, true) };
+		let skipped = 0;
+		const process = async (row: RecordingRow) => {
+			const plan = planCompletion(row, mode);
+			const verify = async () => current() && await verifyReferences(this.scanServices(), row) && current();
+			if (!plan.actionable || !await verify()) { skipped++; return; }
+			const { file, anchors } = row;
+			const check = async () => {
+				if (!await verify()) return false;
+				const inspection = await this.transcriptService.inspect(file, row.templates);
+				return planCompletion({ ...row, inspection }, mode).transcribe && current();
+			};
+			let transcript = row.inspection.file;
+			let chain: string | undefined;
+			if (plan.transcribe) {
+				const first = anchors[0];
+				const result = await this.processAudioToTranscript(file, first.sourceNote, {
+					modelUpgrade: upgrade, audioLinkPath: first.audioLinkPath, templateIds: plan.minutes,
+					checkBeforeStart: check, forceTranscription: true,
+					resumeRemoteTask: this.hasUnfinishedAliyunTask(file.path) ? row.task?.remoteTask : undefined,
+					onTranscriptFileReady: async saved => {
+						for (const anchor of anchors) await this.insertTranscriptLink(anchor, saved, false);
+					}
+				});
+				if (!result?.analysisEligible) { skipped++; return; }
+				transcript = result.transcriptFile;
+				chain = result.diagnosticChainId;
+			}
+			if (!transcript || !plan.minutes.length) return;
+			if (!await verify()) { skipped++; return; }
+			const inspected = await this.transcriptService.inspect(file, row.templates);
+			if (inspected.file !== transcript || inspected.status !== "done" || !current()) { skipped++; return; }
+			const templates = row.templates.filter(t => plan.minutes.includes(t.id)
+				&& ["failed", "missing"].includes(inspected.analyses[t.id]));
+			if (templates.length) await this.runAnalysisBatch(transcript, templates, chain, undefined, false);
+		};
+		const safeRun = async (row: RecordingRow) => {
+			try { await process(row); } catch (error) { skipped++; new Notice(row.file.name + " · " + readableFailure(getErrorMessage(error))); }
+		};
+		if (config.provider === "local-openai-compatible") await Promise.all(rows.map(safeRun));
+		else for (const row of rows) await safeRun(row);
+		return "已重新检查 " + rows.length + " 场" + (skipped ? " · " + skipped + " 场未执行或需核对" : "") + "，请以清单中的实际保存状态为准。";
+	}
+
+	private statusTimer?: number;
+	private statusGeneration = 0;
+	private readonly transcriptCards = new Map<MarkdownView, HTMLElement>();
+
+	private registerTranscriptStatus(): void {
+		const refresh = () => this.scheduleTranscriptStatus();
+		this.registerEvent(this.app.workspace.on("file-open", refresh));
+		this.registerEvent(this.app.workspace.on("layout-change", refresh));
+		this.registerEvent(this.app.vault.on("modify", file => {
+			if (file instanceof TFile && this.isTranscriptMarkdownFile(file)) refresh();
+		}));
+		this.register(this.taskCenter.subscribe(refresh));
+		this.register(() => {
+			window.clearTimeout(this.statusTimer);
+			for (const card of this.transcriptCards.values()) card.remove();
+			this.transcriptCards.clear();
+		});
+		this.app.workspace.onLayoutReady(refresh);
+	}
+
+	private scheduleTranscriptStatus(): void {
+		if (this.unloading || this.statusTimer !== undefined) return;
+		this.statusTimer = window.setTimeout(() => {
+			this.statusTimer = undefined;
+			const generation = ++this.statusGeneration;
+			const active = new Set<MarkdownView>();
+			for (const { view } of this.app.workspace.getLeavesOfType("markdown")) {
+				if (!(view instanceof MarkdownView) || !view.file || !this.isTranscriptMarkdownFile(view.file)) continue;
+				active.add(view);
+				void this.renderTranscriptStatus(view, view.file, generation).catch(error => {
+					this.log("读取转写进度失败", error);
+				});
+			}
+			for (const [view, card] of this.transcriptCards) {
+				if (active.has(view)) continue;
+				card.remove();
+				this.transcriptCards.delete(view);
+			}
+		}, 180);
+	}
+
+	private async renderTranscriptStatus(view: MarkdownView, file: TFile, generation: number): Promise<void> {
+		const content = await this.app.vault.cachedRead(file);
+		const path = readTranscriptSourceReferences(content).sourceAudioPath;
+		const audio = path ? this.app.vault.getAbstractFileByPath(path) : null;
+		const tasks = this.taskCenter.getTasks();
+		const asr = tasks.find(t => t.kind === "transcription" && (t.targetPath === path || t.outputPath === file.path));
+		const analyses = tasks.filter(t => t.kind === "analysis" && t.targetPath === file.path);
+		const analysis = analyses.find(t => t.status === "running") ?? analyses.find(t => t.status === "failed");
+		const templates = getEnabledAnalysisTemplates(this.settings);
+		const stale = [];
+		for (const template of templates) {
+			const state = await this.analysisService.getAnalysisState(content, template);
+			if (state === "stale" || state === "unverified" || state === "failed") stale.push(template);
+		}
+		if (this.unloading || generation !== this.statusGeneration || view.file !== file) return;
+		const old = this.transcriptCards.get(view);
+		const done = !!formalBody(content);
+		const running = asr?.status === "running";
+		const problem = asr?.status === "failed" || asr?.status === "paused";
+		const warnings = qualityWarnings(content);
+		const primary = running || problem ? asr : analysis;
+		const failed = primary?.status === "failed";
+		const label = running ? "正在转写 · " + asr.stage : problem ?
+			(done && failed ? "重新转写失败 · 已保留原稿" : asr.stage) :
+			asr?.status === "cancelled" ? "已取消转写" :
+			analysis ? analysis.status === "failed" ? "转写已完成，会议纪要生成失败" : analysis.stage :
+			!done ? "尚未生成完整转写稿 · 请核对后继续" : stale.length ? "转写已完成 · 纪要待核对或更新" :
+			warnings.length ? "转写已保存 · 请核对录音" : "转写已完成";
+		const signature = JSON.stringify([file.path, label, asr?.updatedAt, analysis?.updatedAt, primary?.error, warnings, stale.map(t => t.id)]);
+		if (old?.isConnected && old.dataset.signature === signature) return;
+		const card = view.contentEl.createDiv({ cls: "echo-notes-transcript-status" });
+		card.dataset.signature = signature;
+		const focused = old?.contains(document.activeElement) ? document.activeElement?.textContent : null;
+		old?.remove();
+		view.contentEl.prepend(card);
+		this.transcriptCards.set(view, card);
+		const bar = card.createDiv({ cls: "echo-notes-check-bar" });
+		renderStatusIndicator(bar.createSpan(), { tone: failed ? "failed" : primary?.status === "running" ? "running" :
+			!done || problem || warnings.length || stale.length ? "warning" : "success", text: label, live: "polite" }, setIcon);
+		const progress = asr ? [asr.model, savedProgress(asr)].filter(Boolean).join(" · ") : "";
+		if (progress) bar.createEl("small", { text: progress });
+		if (primary?.error) card.createDiv({ text: readableFailure(primary.error, primary.kind === "analysis") });
+		for (const warning of warnings.slice(0, 3)) card.createDiv({ text: warning });
+		const actions = card.createDiv({ cls: "echo-notes-check-bar" });
+		const add = (name: string, run: () => unknown) => {
+			const btn = actions.createEl("button", { text: name });
+			btn.onclick = () => {
+				btn.disabled = true;
+				void Promise.resolve().then(run).catch(() => new Notice("操作未完成，请查看任务详情。"))
+					.finally(() => btn.disabled = false);
+			};
+			if (focused === name) btn.focus({ preventScroll: true });
+		};
+		add("查看任务", () => this.activateTaskCenterView());
+		if (audio instanceof TFile) add("历史版本", () => this.showVersions(audio));
+		if (asr && running && asr.provider === "local-openai-compatible" && asr.localTask?.phase !== "saving" && asr.stage !== LOCAL_TRANSCRIPT_SAVE_STAGE) {
+			if (asr.localTask?.recoveryId && asr.localTask.phase === "transcribing") add("暂停", () => this.pauseTaskCenterLocalTask(asr.id));
+			add("取消", () => this.cancelTaskCenterLocalTask(asr.id));
+		}
+		if (running && asr.remoteTask?.status === "PENDING") add("取消", () => this.cancelTaskCenterRemoteTask(asr.id));
+		if (problem && asr.retry) add(asr.retry.label, () => this.retryTaskCenterTask(asr.id));
+		if (problem || !done && !running) add("切换模型", () => this.openSettingsDestination("transcription-service"));
+		if (!done && !running && !problem && audio instanceof TFile) add("重试转写", () => this.retryTranscriptionTask(audio.path, asr?.sourcePath, asr?.recovery?.kind === "transcription" ? asr.recovery.audioLinkPath : undefined));
+		if (asr?.localTask?.phase === "saving" && asr.status === "paused") add("取消待保存任务", () => this.cancelTaskCenterLocalTask(asr.id));
+		if (done && !running && (analysis?.status === "failed" || stale.length)) {
+			add("修改配置", () => this.openSettingsDestination("analysis-model"));
+			if (analysis?.status === "failed") add("重新生成纪要", () => this.retryTaskCenterTask(analysis.id));
+			for (const t of stale) if (!analyses.some(a => a.id === createTaskId("analysis", file.path, t.id) && ["running","failed"].includes(a.status))) {
+				add("更新 " + t.name, () => this.retryAnalysisTask(file.path, t.id));
+			}
+		}
+	}
+
 	private registerEditorContextMenu(): void {
 		this.registerEvent(
 			this.app.workspace.on("editor-menu", (menu, editor, info) => {
+				menu.addItem(item => item.setTitle("Echo Notes · 检查并补全本篇录音")
+					.setIcon("list-checks").onClick(() => this.openRecordingCheck(info.file)));
 				menu.addItem((item) => {
 					item
 						.setTitle("转写当前笔记音频")
@@ -3617,46 +3935,40 @@ export default class EchoNotesPlugin extends Plugin {
 			}
 		}
 
-		// 批次懒获取 reservation：整批均复用已有稿时不启动服务；
-		// 第一个真实转写 acquire 后持续持有到批次遍历结束（design.md）。
-		const batchLeaseSlot: { lease: Awaited<ReturnType<EchoNotesPlugin["acquireLocalAsrLifecycleLease"]>> } = { lease: null };
-		const batchNeedsRealTranscription = audioTasks.some((task) => {
-			if (this.processingAudio.has(task.audioFile.path)) return false;
-			if (!this.settings.skipExistingTranscript || !this.transcriptService.getTranscriptFile(task.audioFile)) return true;
-			return false;
-		});
-		const ensureBatchLocalAsrLease = async (): Promise<void> => {
-			if (batchLeaseSlot.lease || !batchNeedsRealTranscription || !this.localAsrLifecycle || Platform.isMobile) return;
-			if (batchConfig.provider !== "local-openai-compatible" || !batchConfig.baseUrl.trim()) return;
-			batchLeaseSlot.lease = await this.acquireLocalAsrLifecycleLease(batchConfig, new AbortController().signal);
-		};
-		const releaseBatchLocalAsrLease = async (): Promise<void> => {
-			const lease = batchLeaseSlot.lease;
-			batchLeaseSlot.lease = null;
-			await lease?.release("safe-terminal");
-		};
-		for (const task of [...audioTasks].reverse()) {
-			if (batchUpgradeDecision.cancelled) break;
-			await ensureBatchLocalAsrLease();
-			const result = await this.processAudioToTranscript(task.audioFile, sourceNote, {
-				audioLinkPath: task.audioMatch.linkPath,
-				modelUpgrade: batchUpgradeDecision,
-				onTranscriptFileReady: async (transcriptFile) => {
-					const linkResult = await this.insertTranscriptLink(task.anchor, transcriptFile, false);
-					linkResults.set(task.anchor, linkResult);
-					return linkResult;
-				}
-			});
-			if (!result) {
-				continue;
+		const unique = [...new Map([...audioTasks].reverse().map(task => [task.audioFile.path, task])).values()];
+		if (batchConfig.provider === "siliconflow") {
+			const files = [];
+			for (const task of unique) {
+				const file = task.audioFile;
+				if (this.processingAudio.has(file.path) || this.hasUnfinishedAliyunTask(file.path)) continue;
+				if (this.settings.skipExistingTranscript && await this.transcriptService.getReusableTranscriptFile(file, batchConfig.provider, batchConfig.model)) continue;
+				files.push({ file, durationSeconds: await readAudioDurationSeconds(this.app, file) });
 			}
-			const transcriptFile = result.transcriptFile;
-			if (result.analysisEligible) {
-				this.startAnalysisTasks(transcriptFile, task.analysisTemplates, result.diagnosticChainId);
-			}
-			completed += 1;
+			batchUpgradeDecision.billing = this.billingFor(batchConfig, files, true);
 		}
-		await releaseBatchLocalAsrLease();
+		const process = async (task: typeof unique[number]) => {
+			if (batchUpgradeDecision.cancelled) return;
+			try {
+				const templates = [...new Map(audioTasks.filter(t => t.audioFile === task.audioFile)
+					.flatMap(t => t.analysisTemplates).map(t => [t.id,t])).values()];
+				const result = await this.processAudioToTranscript(task.audioFile, sourceNote, {
+					audioLinkPath: task.audioMatch.linkPath,
+					modelUpgrade: batchUpgradeDecision, templateIds: templates.map(t => t.id),
+					onTranscriptFileReady: async (transcriptFile) => {
+						const linkResult = await this.insertTranscriptLink(task.anchor, transcriptFile, false);
+						linkResults.set(task.anchor, linkResult);
+						return linkResult;
+					}
+				});
+				if (!result?.analysisEligible) return;
+				this.startAnalysisTasks(result.transcriptFile, templates, result.diagnosticChainId);
+				completed++;
+			} catch (error) {
+				new Notice(task.audioFile.name + " · " + readableFailure(getErrorMessage(error)));
+			}
+		};
+		if (batchConfig.provider === "local-openai-compatible") await Promise.all(unique.map(process));
+		else for (const task of unique) await process(task);
 
 		const linked = Array.from(linkResults.values());
 		const inserted = linked.filter((result) => result.status === "inserted").length;
@@ -3685,7 +3997,7 @@ export default class EchoNotesPlugin extends Plugin {
 		}
 
 		new AnalysisTemplatePickerModal(this.app, templates, (template) => {
-			this.startAnalysisTasks(transcriptFile, [template]);
+			void this.runAnalysisBatch(transcriptFile, [template]).catch(() => new Notice("纪要未更新，请查看任务详情。"));
 		}).open();
 	}
 
@@ -3721,7 +4033,7 @@ export default class EchoNotesPlugin extends Plugin {
 						throw new Error("转写配置已变化，请本次关闭并重新发起转写");
 					}
 					if (selection.kind === "switch") {
-						if (!SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS.slice(0, 4).some((option) => option.id === selection.modelId)) {
+						if (!isSiliconFlowUpgradeModel(selection.modelId)) {
 							throw new Error("未知的转写模型");
 						}
 						const previous = this.settings.offlineTranscription.model;
@@ -3758,7 +4070,7 @@ export default class EchoNotesPlugin extends Plugin {
 							if (this.siliconFlowUpgradeRollback === rollback) this.siliconFlowUpgradeRollback = null;
 						}
 					}
-				});
+				}, this.settings.offlineTranscription.baseUrl);
 				this.siliconFlowUpgradeModal = modal;
 				this.app.workspace.onLayoutReady(() => {
 					if (!this.unloading) modal.open();
@@ -3870,6 +4182,24 @@ export default class EchoNotesPlugin extends Plugin {
 			(status === "PENDING" || status === "RUNNING" || status === "UNKNOWN");
 	}
 
+	private billingFor(
+		config: EchoNotesSettings["offlineTranscription"],
+		files: { file: TFile; durationSeconds?: number; auxiliaryOnly?: boolean }[],
+		interactive: boolean
+	) {
+		const key = this.getApiKey(config.provider);
+		const settings = { ...this.settings.dualModelProofreading };
+		const auxiliaryModel = settings.enabled && !validateDualModelConfiguration(config.model, settings.auxiliaryModel)
+			? settings.auxiliaryModel : undefined;
+		return createSiliconFlowBilling({
+			app: this.app, config, files, auxiliaryModel, interactive,
+			isCurrent: () => !this.unloading && this.matchesOfflineConfiguration(config)
+				&& this.getApiKey(config.provider) === key && this.settings.dualModelProofreading.enabled === settings.enabled
+				&& this.settings.dualModelProofreading.auxiliaryModel === settings.auxiliaryModel,
+			changeModel: () => { void this.openSettingsDestination("transcription-service"); }
+		});
+	}
+
 	private async processAudioToTranscript(
 		audioFile: TFile,
 		sourceNote: TFile | undefined,
@@ -3879,13 +4209,24 @@ export default class EchoNotesPlugin extends Plugin {
 		if (inFlightTranscription) {
 			new Notice(`音频正在转写中：${audioFile.name}`);
 			const result = await inFlightTranscription;
-			if (result) {
+			if (result?.analysisEligible) {
 				await options.onTranscriptFileReady?.(result.transcriptFile, true);
 			}
 			return result;
 		}
 
 		const previous = this.taskCenter.getTask(createTaskId("transcription", audioFile.path));
+		if (previous?.resultUnknown && !options.forceTranscription) {
+			if (options.allowUploadConfirmation !== false) new Notice("上次服务端结果未知，请先核对，再从任务中心手动重新上传。");
+			return null;
+		}
+		if (previous && options.allowUploadConfirmation === false && (previous.status === "paused" || previous.status === "cancelled" || previous.status === "failed")) return null;
+		if (previous?.auxiliaryPending && !options.auxiliaryOnly) {
+			new Notice("主稿已保存。请先在任务中心继续辅助稿，避免重复转写。");
+			return null;
+		}
+		if (previous?.provider === "local-openai-compatible" && previous.status !== "success"
+			&& this.settings.offlineTranscription.provider !== previous.provider && options.allowUploadConfirmation === false) return null;
 		if (!options.resumeRemoteTask && this.hasUnfinishedAliyunTask(audioFile.path)) {
 			new Notice("此音频已有百炼云端任务，请在任务中心继续跟踪。");
 			return null;
@@ -3901,18 +4242,52 @@ export default class EchoNotesPlugin extends Plugin {
 			}
 			options = { ...options, resumeLocalTask: previous.localTask };
 		}
-		const processingPromise = (async () => {
-			const existingTranscript = this.transcriptService.getTranscriptFile(audioFile);
-			if (existingTranscript) await this.meetingWorkspace.registerTranscript(existingTranscript.path, audioFile.path);
-			await this.meetingWorkspace.ensureAudio(audioFile.path, audioFile.basename);
-			return this.performAudioToTranscript(audioFile, sourceNote, options);
-		})();
+		const config = options.modelUpgrade?.config ?? this.getTranscriptionUpgradeConfig();
+		const local = config.provider === "local-openai-compatible";
+		const taskId = createTaskId("transcription", audioFile.path);
+		const identity = createTranscriptionConfigurationFingerprint(config);
+		const { mtime, size } = audioFile.stat;
+		const path = audioFile.path;
+		if (options.resumeLocalTask && !local) return null;
+		if (local) options = { ...options, modelUpgrade: { ...options.modelUpgrade, config: { ...config } } };
+		const queued = local && !options.resumeLocalTask && !options.resumeRemoteTask;
+		if (queued) {
+			options.queuedToken = { fingerprint: identity, size, mtime, force: !!options.forceTranscription, missingOnly: !!options.checkBeforeStart };
+			this.taskCenter.restartTask({
+				id: taskId, kind: "transcription", title: audioFile.name, status: "running", stage: "排队等待本地转写",
+				provider: config.provider, model: config.model, targetPath: path, sourcePath: sourceNote?.path, bytes: size,
+				outputPath: this.transcriptService.getTranscriptFile(audioFile)?.path,
+				queuedLocal: options.queuedToken,
+				templateIds: options.templateIds, recovery: { kind: "transcription", audioPath: path, sourcePath: sourceNote?.path, audioLinkPath: options.audioLinkPath }
+			});
+		}
+		const run = async () => {
+			if (this.unloading || (queued && this.taskCenter.getTask(taskId)?.queuedLocal !== options.queuedToken)) return null;
+			try {
+				if (queued) await this.persistPersistentState();
+				if (options.checkBeforeStart && !await options.checkBeforeStart()) return null;
+				if (local && (identity !== createTranscriptionConfigurationFingerprint(this.settings.offlineTranscription)
+					|| audioFile.path !== path || audioFile.stat.mtime !== mtime || audioFile.stat.size !== size
+					|| this.app.vault.getAbstractFileByPath(path) !== audioFile)) throw new Error("音频或本地配置已变化，请核对后继续。");
+				if (queued && sourceNote && shouldSkipAutomationForPrivateNote(await this.currentNoteText(sourceNote))) return null;
+				if (this.unloading || (queued && this.taskCenter.getTask(taskId)?.queuedLocal !== options.queuedToken)) return null;
+				return await this.performAudioToTranscript(audioFile, sourceNote, options);
+			} finally {
+				if (!this.unloading && queued && this.taskCenter.getTask(taskId)?.queuedLocal === options.queuedToken) {
+					const updated = this.taskCenter.updateTask(taskId, { status: "paused", stage: "未提交录音，请核对后继续", queuedLocal: undefined });
+					if (updated) this.taskCenter.updateTask(taskId, { retry: this.createTaskRecoveryRetry(updated) });
+				}
+			}
+		};
+		const releaseQueue = local ? this.localAsrLifecycle?.reserveQueue(config.baseUrl) : undefined;
+		const processingPromise = local ? this.localQueue.enqueue(run) : Promise.resolve().then(run);
 		this.processingAudio.set(audioFile.path, processingPromise);
 		try {
 			return await processingPromise;
 		} finally {
-			if (this.processingAudio.get(audioFile.path) === processingPromise) {
-				this.processingAudio.delete(audioFile.path);
+			releaseQueue?.();
+			if (this.processingAudio.get(path) === processingPromise) {
+				this.processingAudio.delete(path);
 			}
 		}
 	}
@@ -3922,6 +4297,8 @@ export default class EchoNotesPlugin extends Plugin {
 		sourceNote: TFile | undefined,
 		options: ProcessAudioOptions
 	): Promise<ProcessAudioResult | null> {
+		const transcriptService = this.transcriptService;
+		const dual = { ...this.settings.dualModelProofreading };
 		const sourceConfig = options.modelUpgrade?.config ?? this.getTranscriptionUpgradeConfig();
 		const transcriptionConfig = Object.freeze({
 			...sourceConfig,
@@ -3973,7 +4350,11 @@ export default class EchoNotesPlugin extends Plugin {
 		let notifiedTranscriptPath: string | null = null;
 		let backlinkNeedsFinalRetry = false;
 		const notifyTranscriptFileReady = async (transcriptFile: TFile, final = false): Promise<void> => {
-			try { await this.meetingWorkspace.registerTranscript(transcriptFile.path, audioFile.path); }
+			if (!final) return;
+			try {
+				await this.meetingWorkspace.ensureAudio(audioFile.path, audioFile.basename);
+				await this.meetingWorkspace.registerTranscript(transcriptFile.path, audioFile.path);
+			}
 			catch (error) { new Notice(`转写稿已保留，会议来源登记需要检查：${getErrorMessage(error)}`); }
 			if (notifiedTranscriptPath === transcriptFile.path && (!final || !backlinkNeedsFinalRetry)) {
 				return;
@@ -3995,23 +4376,38 @@ export default class EchoNotesPlugin extends Plugin {
 		};
 
 		const transcriptionTaskId = createTaskId("transcription", audioFile.path);
-		const existingTranscript = this.transcriptService.getTranscriptFile(audioFile);
+		const existingTranscript = transcriptService.getTranscriptFile(audioFile);
+		const partial = options.auxiliaryOnly && existingTranscript
+			? (await transcriptService.getProofreadingDocument(existingTranscript, await this.currentNoteText(existingTranscript)))?.session
+			: undefined;
+		if (options.auxiliaryOnly && (!partial || !dual.enabled || options.auxiliaryOnly !== dual.auxiliaryModel
+			|| partial.configurationFingerprint !== checkpointIdentity.configurationFingerprint || partial.status !== "partial"
+			|| transcriptionConfig.provider !== "siliconflow" || partial.primary.model !== transcriptionConfig.model
+			|| partial.readingText !== partial.primary.text || (await transcriptService.inspect(audioFile)).status !== "done")) {
+			new Notice("原主稿、来源或辅助模型已变化，请恢复原配置并核对主稿。未上传音频。");
+			return null;
+		}
 		const reusableTranscript =
-			existingTranscript && this.settings.skipExistingTranscript && !options.forceTranscription && !options.resumeRemoteTask && !usesMemoryEnhancement
-				? await this.transcriptService.getReusableTranscriptFile(
+			existingTranscript && this.settings.skipExistingTranscript && !options.forceTranscription && !options.resumeLocalTask && !options.resumeRemoteTask && !usesMemoryEnhancement
+				? await transcriptService.getReusableTranscriptFile(
 						audioFile,
 						transcriptionConfig.provider,
 						transcriptionConfig.model,
 						isAliyunFiletrans ? checkpointIdentity.configurationFingerprint : undefined
 					)
 				: null;
+		const isCurrentAttempt = () => !this.unloading && (!options.queuedToken ||
+			this.taskCenter.getTask(transcriptionTaskId)?.queuedLocal === options.queuedToken
+			&& options.queuedToken.fingerprint === createTranscriptionConfigurationFingerprint(this.settings.offlineTranscription)
+			&& audioFile.stat.size === options.queuedToken.size && audioFile.stat.mtime === options.queuedToken.mtime);
+		if (!isCurrentAttempt()) return null;
 		if (reusableTranscript) {
 			this.taskCenter.upsertTask({
 				id: transcriptionTaskId,
 				kind: "transcription",
 				title: audioFile.name,
 				status: "success",
-				stage: "已复用现有 transcript",
+				stage: "已复用现有转写稿", queuedLocal: undefined,
 				provider: transcriptionConfig.provider,
 				model: transcriptionConfig.model,
 				targetPath: audioFile.path,
@@ -4028,7 +4424,7 @@ export default class EchoNotesPlugin extends Plugin {
 			});
 			this.diagnostics.complete(diagnostic.id, "skipped", { reason: "existing-transcript-reused" });
 			new Notice("Transcript 已存在，已跳过转写。");
-			await notifyTranscriptFileReady(reusableTranscript);
+			await notifyTranscriptFileReady(reusableTranscript, true);
 			await this.markGettingStartedTranscriptionSuccess(audioFile.path, reusableTranscript.path);
 			return { transcriptFile: reusableTranscript, analysisEligible: true, diagnosticChainId: diagnostic.chainId };
 		}
@@ -4108,12 +4504,18 @@ export default class EchoNotesPlugin extends Plugin {
 			}
 		}
 
+		if (!isCurrentAttempt() || !this.matchesOfflineConfiguration(transcriptionConfig)
+			|| this.getApiKey(transcriptionConfig.provider) !== apiKeySnapshot) {
+			this.diagnostics.complete(diagnostic.id, "skipped", { reason: "queue-cancelled-or-changed" });
+			return null;
+		}
 		this.taskCenter.upsertTask({
 			id: transcriptionTaskId,
 			kind: "transcription",
 			title: audioFile.name,
-			status: "running",
-			stage: "准备转写",
+			status: "running", resultUnknown: undefined,
+			stage: "准备转写", queuedLocal: undefined, processedSeconds: undefined, totalSeconds: undefined,
+			auxiliaryPending: options.auxiliaryOnly, templateIds: options.templateIds,
 			localTask: options.resumeLocalTask,
 			remoteTask: options.resumeRemoteTask,
 			provider: transcriptionConfig.provider,
@@ -4152,7 +4554,7 @@ export default class EchoNotesPlugin extends Plugin {
 		});
 		const transcriptionController = new AbortController();
 		this.activeTranscriptionControllers.set(transcriptionTaskId, transcriptionController);
-		await this.markGettingStartedRunning("transcription", audioFile.path);
+
 		let completedSegments: TranscriptionSegment[] = [];
 		let streamingState: StreamingTranscriptionState | undefined;
 		let enhancement: TranscriptionEnhancementSnapshot | undefined;
@@ -4172,6 +4574,8 @@ export default class EchoNotesPlugin extends Plugin {
 			longAudioNotice = null;
 		};
 		try {
+			await this.markGettingStartedRunning("transcription", audioFile.path);
+			await transcriptService.beginAttempt(audioFile, transcriptionController.signal);
 			if (usesMemoryEnhancement) {
 				if (!this.settings.memoryInitialized) {
 					throw new Error("当前已开启 Echo Memory 转写增强，但 Echo Memory 尚未初始化。请先初始化或关闭该开关。");
@@ -4233,13 +4637,13 @@ export default class EchoNotesPlugin extends Plugin {
 			localAsrLease = await this.acquireLocalAsrLifecycleLease(transcriptionConfig, transcriptionController.signal, (stage) => {
 				this.taskCenter.updateTask(transcriptionTaskId, { stage });
 			});
-			completedSegments = await this.transcriptService.getResumableTranscriptionSegments(
+			completedSegments = await transcriptService.getResumableTranscriptionSegments(
 				audioFile,
 				checkpointIdentity
 			);
-			const initialTranscriptFile = options.resumeLocalTask && existingTranscript
+			const initialTranscriptFile = (options.resumeLocalTask || partial) && existingTranscript
 				? existingTranscript
-				: await this.transcriptService.writeTranscribingTranscript(
+				: await transcriptService.writeTranscribingTranscript(
 				audioFile,
 				sourceNote,
 				provider.id,
@@ -4248,17 +4652,21 @@ export default class EchoNotesPlugin extends Plugin {
 				undefined,
 				checkpointIdentity
 			);
-			await notifyTranscriptFileReady(initialTranscriptFile);
+
 			this.taskCenter.updateTask(transcriptionTaskId, {
 				stage: "正在准备音频",
 				outputPath: initialTranscriptFile.path
 			});
-			new Notice(`已创建转写稿，开始准备音频：${audioFile.name}`);
+			new Notice(`开始准备转写音频：${audioFile.name}`);
 			const handleProgress = async (progress: TranscriptionProgress): Promise<void> => {
+				transcriptionController.signal.throwIfAborted();
 				this.recordTranscriptionDiagnosticProgress(diagnostic.id, progress);
 				if (progress.type === "local-asr-progress") {
 					if (!transcriptionController.signal.aborted && !this.taskCenter.getTask(transcriptionTaskId)?.localTask?.cancelRequested) {
-						this.taskCenter.updateTask(transcriptionTaskId, { stage: formatLocalProgress(progress) });
+						this.taskCenter.updateTask(transcriptionTaskId, {
+							stage: formatLocalProgress(progress), processedSeconds: progress.processedSeconds,
+							totalSeconds: progress.totalSeconds, currentSegment: progress.completedSegments, totalSegments: progress.totalSegments
+						});
 					}
 					return;
 				}
@@ -4281,7 +4689,7 @@ export default class EchoNotesPlugin extends Plugin {
 						totalSeconds: progress.totalSeconds,
 						traceId: progress.traceId
 					};
-					const transcriptFile = await this.transcriptService.writeTranscribingTranscript(
+					const transcriptFile = await transcriptService.writeTranscribingTranscript(
 						audioFile,
 						sourceNote,
 						provider.id,
@@ -4334,7 +4742,7 @@ export default class EchoNotesPlugin extends Plugin {
 
 				if (progress.type === "long-audio-preparing") {
 					completedSegments = progress.segments;
-					const transcriptFile = await this.transcriptService.writeTranscribingTranscript(
+					const transcriptFile = await transcriptService.writeTranscribingTranscript(
 						audioFile,
 						sourceNote,
 						provider.id,
@@ -4356,7 +4764,7 @@ export default class EchoNotesPlugin extends Plugin {
 
 				if (progress.type === "long-audio-started") {
 					completedSegments = progress.segments;
-					const transcriptFile = await this.transcriptService.writeTranscribingTranscript(
+					const transcriptFile = await transcriptService.writeTranscribingTranscript(
 						audioFile,
 						sourceNote,
 						provider.id,
@@ -4414,7 +4822,7 @@ export default class EchoNotesPlugin extends Plugin {
 
 				if (progress.type === "segment-split") {
 					completedSegments = progress.segments;
-					await this.transcriptService.writeTranscribingTranscript(
+					await transcriptService.writeTranscribingTranscript(
 						audioFile,
 						sourceNote,
 						provider.id,
@@ -4436,7 +4844,7 @@ export default class EchoNotesPlugin extends Plugin {
 				}
 
 				completedSegments = progress.segments;
-				await this.transcriptService.writeTranscribingTranscript(
+				await transcriptService.writeTranscribingTranscript(
 					audioFile,
 					sourceNote,
 					provider.id,
@@ -4446,7 +4854,8 @@ export default class EchoNotesPlugin extends Plugin {
 					checkpointIdentity
 				);
 				this.taskCenter.updateTask(transcriptionTaskId, {
-					stage: `已写入分段 ${progress.segment.index}/${progress.segment.total}`,
+					processedSeconds: progress.segment.endSeconds,
+					stage: `已保存分段 ${progress.segment.index}/${progress.segment.total}`,
 					currentSegment: progress.segment.index,
 					totalSegments: progress.segment.total
 				});
@@ -4455,11 +4864,20 @@ export default class EchoNotesPlugin extends Plugin {
 				);
 			};
 			const dualModelError = transcriptionConfig.provider === "siliconflow"
-				? validateDualModelConfiguration(transcriptionConfig.model, this.settings.dualModelProofreading.auxiliaryModel)
+				? validateDualModelConfiguration(transcriptionConfig.model, dual.auxiliaryModel)
 				: "双模型转写只支持硅基流动离线转写。";
-			const dualModelEnabled = this.settings.dualModelProofreading.enabled && !options.resumeRemoteTask && !dualModelError;
+			const dualModelEnabled = dual.enabled && !options.resumeRemoteTask && !dualModelError;
 			const preparedAudio = dualModelEnabled ? await this.app.vault.readBinary(audioFile) : undefined;
-			const result = await provider.transcribe({
+			const durationSeconds = await readAudioDurationSeconds(this.app, audioFile);
+			if (durationSeconds) {
+				transcriptService.expectDuration(audioFile, durationSeconds);
+				this.taskCenter.updateTask(transcriptionTaskId, { totalSeconds: durationSeconds });
+			}
+			const billing = options.modelUpgrade?.billing ?? this.billingFor(transcriptionConfig,
+				[{ file: audioFile, durationSeconds, auxiliaryOnly: !!partial }], options.allowUploadConfirmation !== false);
+			transcriptionController.signal.throwIfAborted();
+			const result: TranscriptionResult = partial ? { ...partial.primary } : await provider.transcribe({
+				...billing.input("primary"),
 				audioFile,
 				preparedAudio,
 				sourceNote,
@@ -4472,6 +4890,7 @@ export default class EchoNotesPlugin extends Plugin {
 				onLocalCheckpoint: async (next) => {
 					const previous = this.taskCenter.getTask(transcriptionTaskId)?.localTask;
 					const localTask = mergeLocalCheckpoint(previous, next);
+					if (this.unloading || !previous?.cancelRequested && transcriptionController.signal.aborted) return;
 					const updated = this.taskCenter.updateTask(transcriptionTaskId, { localTask });
 					if (updated) this.taskCenter.updateTask(transcriptionTaskId, { retry: this.createTaskRecoveryRetry(updated) });
 					await this.persistPersistentState();
@@ -4485,25 +4904,31 @@ export default class EchoNotesPlugin extends Plugin {
 			result.configurationFingerprint = checkpointIdentity.configurationFingerprint;
 			let transcriptFile: TFile;
 			let auxiliaryComplete = !dualModelEnabled;
+			let auxiliaryFailure: string | undefined;
 			if (dualModelEnabled) {
-				let session = createDualModelProofreadingSession({
+				let session = partial ?? createDualModelProofreadingSession({
 					sessionId: `${audioFile.path}:${Date.now()}`,
 					primary: result,
 					configurationFingerprint: checkpointIdentity.configurationFingerprint,
 					status: "partial"
 				});
 				// 主稿成功即持久化。辅稿较慢或失败时，用户仍可立即阅读、播放和分析主稿。
-				transcriptFile = await this.transcriptService.writeDualModelProofreadingTranscript(audioFile, sourceNote, result, session);
-				await notifyTranscriptFileReady(transcriptFile, true);
+				transcriptFile = partial && existingTranscript ? existingTranscript
+					: await transcriptService.writeDualModelProofreadingTranscript(audioFile, sourceNote, result, session);
+				if (!partial) await notifyTranscriptFileReady(transcriptFile, true);
 				this.taskCenter.updateTask(transcriptionTaskId, {
-					stage: "主稿已就绪，正在生成辅助稿",
+					stage: "主稿已就绪，正在生成辅助稿", auxiliaryPending: dual.auxiliaryModel,
 					outputPath: transcriptFile.path
 				});
+				await this.persistPersistentState();
 				let auxiliaryResult: TranscriptionResult | undefined;
 				try {
-					const auxiliaryConfig = { ...transcriptionConfig, model: this.settings.dualModelProofreading.auxiliaryModel };
+					const auxiliaryConfig = { ...transcriptionConfig, model: dual.auxiliaryModel };
 					const auxiliaryProvider = createTranscriptionProvider(this.app, auxiliaryConfig, apiKeySnapshot);
+					const identity = createTranscriptionCheckpointIdentity(audioFile, auxiliaryConfig);
 					auxiliaryResult = await auxiliaryProvider.transcribe({
+						...billing.input("auxiliary"),
+						resumeSegments: await transcriptService.getAuxiliarySegments(audioFile, session.sessionId, identity),
 						audioFile,
 						sourceNote,
 						language: auxiliaryConfig.language,
@@ -4512,6 +4937,9 @@ export default class EchoNotesPlugin extends Plugin {
 						diagnostics: diagnosticSink,
 						onProgress: async (progress) => {
 							this.recordTranscriptionDiagnosticProgress(diagnostic.id, progress);
+							if (progress.type === "segment-completed" || progress.type === "segment-split") {
+								await transcriptService.saveAuxiliaryCheckpoint(audioFile, session.sessionId, identity, progress.segments);
+							}
 							if (progress.type === "long-audio-started") {
 								this.taskCenter.updateTask(transcriptionTaskId, {
 									stage: `主稿已就绪，辅助稿分段处理中（共 ${progress.totalSegments} 段）`,
@@ -4538,6 +4966,7 @@ export default class EchoNotesPlugin extends Plugin {
 						}
 					});
 				} catch (error) {
+					auxiliaryFailure = error instanceof SiliconFlowBillingError ? "费用待确认" : readableFailure(getErrorMessage(error));
 					this.log("辅助转写失败，保留主稿", error);
 					this.diagnostics.record(diagnostic.id, "lifecycle", "dual-model-auxiliary-failed", { error: getErrorMessage(error) });
 				}
@@ -4550,13 +4979,13 @@ export default class EchoNotesPlugin extends Plugin {
 						configurationFingerprint: checkpointIdentity.configurationFingerprint,
 						status: "ready"
 					});
-					await this.transcriptService.saveProofreadingSession(transcriptFile, session);
+					await transcriptService.saveProofreadingSession(transcriptFile, session);
 				}
-				if (auxiliaryResult && this.getAnalysisApiKey().trim()) {
+				if (auxiliaryResult && options.templateIds?.length !== 0 && this.getAnalysisApiKey().trim()) {
 					try {
 						const textProvider = createAnalysisProvider(this.settings, this.getAnalysisApiKey());
 						session = { ...session, issues: await requestIndependentProofreading({ provider: textProvider, primary: result.text, auxiliary: auxiliaryResult.text, copyLanguage: this.settings.copyLanguage }) };
-						await this.transcriptService.saveProofreadingSession(transcriptFile, session);
+						await transcriptService.saveProofreadingSession(transcriptFile, session);
 					} catch (error) {
 						this.diagnostics.record(diagnostic.id, "lifecycle", "dual-model-proofreading-skipped", { error: getErrorMessage(error) });
 					}
@@ -4569,30 +4998,34 @@ export default class EchoNotesPlugin extends Plugin {
 					transcriptionController.signal.throwIfAborted();
 				}
 				transcriptionController.signal.throwIfAborted();
-				transcriptFile = await this.transcriptService.writeSuccessTranscript(audioFile, sourceNote, result);
+				transcriptFile = await transcriptService.writeSuccessTranscript(audioFile, sourceNote, result);
 				await notifyTranscriptFileReady(transcriptFile, true);
 			}
 			hideLongAudioNotice();
 			this.taskCenter.updateTask(transcriptionTaskId, {
-				status: "success",
+				status: auxiliaryComplete ? "success" : "paused",
+				auxiliaryPending: auxiliaryComplete ? undefined : dual.auxiliaryModel,
 				stage: dualModelEnabled && !auxiliaryComplete
-					? "主稿已完成，辅助稿未完成"
+					? "主稿已完成，辅助稿未完成 · " + auxiliaryFailure
 					: enhancementWarning ? `转写完成 · 增强已跳过：${enhancementWarning}` : "转写完成",
 				provider: result.provider,
 				model: result.model,
 				outputPath: transcriptFile.path,
 				traceId: result.traceId,
-				currentSegment: result.segments?.length,
-				totalSegments: result.segments?.length,
-				error: undefined,
+				currentSegment: result.localTask?.completedSegments ?? result.segments?.length,
+				totalSegments: result.localTask?.totalSegments ?? result.segments?.length,
+				error: auxiliaryFailure ?? result.qualityWarnings?.join("；"),
 				completedAt: Date.now()
+			});
+			if (!auxiliaryComplete) this.taskCenter.updateTask(transcriptionTaskId, {
+				retry: { label: "继续辅助稿", run: () => this.retryTranscriptionTask(audioFile.path, sourceNote?.path, options.audioLinkPath) }
 			});
 			if (result.localTask) {
 				this.taskCenter.updateTask(transcriptionTaskId, { localTask: { ...result.localTask, phase: "cleanup-pending" } });
 				await this.persistPersistentState();
 				await this.cleanupLocalTranscriptionResult(transcriptionTaskId);
 			}
-			await localAsrLease?.release("safe-terminal");
+			await localAsrLease?.release(this.taskCenter.getTask(transcriptionTaskId)?.localTask ? "server-work-pending" : "safe-terminal", transcriptionTaskId);
 			this.activeTranscriptionControllers.delete(transcriptionTaskId);
 			if (transcriptionController.signal.aborted) return null;
 			this.diagnostics.complete(diagnostic.id, "success", {
@@ -4601,7 +5034,7 @@ export default class EchoNotesPlugin extends Plugin {
 			});
 			await this.markGettingStartedTranscriptionSuccess(audioFile.path, transcriptFile.path);
 			new Notice(`转写完成：${audioFile.name}`);
-			return { transcriptFile, analysisEligible: true, diagnosticChainId: diagnostic.chainId };
+			return { transcriptFile, analysisEligible: !partial, diagnosticChainId: diagnostic.chainId };
 		} catch (error) {
 			hideLongAudioNotice();
 			this.activeTranscriptionControllers.delete(transcriptionTaskId);
@@ -4609,7 +5042,7 @@ export default class EchoNotesPlugin extends Plugin {
 			// 标准接口断线等服务端确认 → 结果未知；用户主动暂停且无本地任务 → 安全终态。
 			const releaseLocalAsrLease = async (outcome: LocalAsrLeaseOutcome): Promise<void> => {
 				try {
-					await localAsrLease?.release(outcome);
+					await localAsrLease?.release(outcome, transcriptionTaskId);
 				} catch (releaseError) {
 					this.log("本地 ASR 服务租约释放失败", releaseError);
 				}
@@ -4625,23 +5058,35 @@ export default class EchoNotesPlugin extends Plugin {
 					});
 					await this.persistPersistentState();
 					this.diagnostics.complete(diagnostic.id, "skipped", { reason: "local-source-changed" });
-					await releaseLocalAsrLease("result-unknown");
+					await releaseLocalAsrLease(canceled ? "safe-terminal" : "result-unknown");
 					return null;
 				}
 				const expired = error instanceof TranscriptionError && error.code === "local_task_expired";
 				const localTask = expired ? undefined : current.localTask;
+				const failed = localTask?.phase === "failed";
+				const unknown = !localTask && (current.resultUnknown || error instanceof TranscriptionError && error.code === "result_unknown");
+				const message = readableFailure(getErrorMessage(error));
+				if (!this.unloading && diagnosticsPassed && current.status === "running" && !transcriptionController.signal.aborted && localTask?.phase !== "paused") {
+					try {
+						const file = await transcriptService.writeFailedTranscript(audioFile, sourceNote,
+							transcriptionConfig.provider, transcriptionConfig.model, message, undefined, completedSegments, streamingState, checkpointIdentity);
+						this.taskCenter.updateTask(transcriptionTaskId, { outputPath: file.path });
+					} catch { new Notice("状态写入失败，已保留任务记录和原稿。"); }
+				}
 				if (current.status !== "cancelled" && current.status !== "success") {
 					const updated = this.taskCenter.updateTask(transcriptionTaskId, {
-						localTask, status: localTask ? "paused" : "failed",
-						stage: localTask?.cancelRequested ? "正在取消，等待服务确认" : localTask ? "本地任务已保留，可继续" : "转写未完成，请核对后重新上传",
-						error: getErrorMessage(error), completedAt: localTask ? undefined : Date.now()
+						localTask, resultUnknown: !!unknown, status: localTask && !failed ? "paused" : "failed",
+						stage: localTask?.cancelRequested ? "正在取消，等待服务确认" : failed ? "本地转写失败，已保留进度"
+							: localTask ? "本地任务已保留，可继续" : unknown ? "连接已中断，服务端结果未知" : "转写失败",
+						error: message, completedAt: localTask && !failed ? undefined : Date.now()
 					});
 					if (updated) this.taskCenter.updateTask(transcriptionTaskId, { retry: this.createTaskRecoveryRetry(updated) });
 				}
 				await this.persistPersistentState();
 				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "local-task-interrupted", error: getErrorMessage(error) });
 				if (!this.unloading) new Notice(localTask ? "本地任务已保留，可在任务中心继续或取消。" : getErrorMessage(error));
-				await releaseLocalAsrLease(localTask ? "server-work-pending" : "safe-terminal");
+				await releaseLocalAsrLease(unknown || transcriptionController.signal.aborted && !localTask ? "result-unknown"
+					: localTask && !failed && localTask.phase !== "canceled" && localTask.phase !== "paused" ? "server-work-pending" : "safe-terminal");
 				return null;
 			}
 			if (error instanceof TranscriptionSuspendedError) {
@@ -4652,11 +5097,11 @@ export default class EchoNotesPlugin extends Plugin {
 				await releaseLocalAsrLease("safe-terminal");
 				return null;
 			}
-			const message = getErrorMessage(error);
+			const message = readableFailure(getErrorMessage(error));
 			const traceId = error instanceof TranscriptionError ? error.traceId ?? streamingState?.traceId : streamingState?.traceId;
 			this.taskCenter.updateTask(transcriptionTaskId, {
-				status: "failed",
-				stage: "转写失败",
+				status: error instanceof SiliconFlowBillingError ? "paused" : "failed",
+				stage: error instanceof SiliconFlowBillingError ? "费用待确认" : "转写失败",
 				error: message,
 				traceId,
 				completedAt: Date.now()
@@ -4676,7 +5121,7 @@ export default class EchoNotesPlugin extends Plugin {
 				(completedSegments.length > 0 || streamingState?.text.trim() || shouldWriteFailedTranscript(error))
 			) {
 				try {
-					const transcriptFile = await this.transcriptService.writeFailedTranscript(
+					const transcriptFile = await transcriptService.writeFailedTranscript(
 						audioFile,
 						sourceNote,
 						transcriptionConfig.provider,
@@ -4687,7 +5132,6 @@ export default class EchoNotesPlugin extends Plugin {
 						streamingState,
 						checkpointIdentity
 					);
-					await notifyTranscriptFileReady(transcriptFile, true);
 					this.taskCenter.updateTask(transcriptionTaskId, {
 						outputPath: transcriptFile.path
 					});
@@ -4698,6 +5142,10 @@ export default class EchoNotesPlugin extends Plugin {
 			}
 
 			return null;
+		} finally {
+			transcriptService.endAttempt(audioFile, transcriptionController.signal);
+			this.activeTranscriptionControllers.delete(transcriptionTaskId);
+			await localAsrLease?.release("result-unknown", transcriptionTaskId).catch(() => undefined);
 		}
 	}
 
@@ -4728,17 +5176,38 @@ export default class EchoNotesPlugin extends Plugin {
 			return;
 		}
 
+		const previousTask = this.taskCenter.getTask(createTaskId("transcription", audioPath));
+		const config = { ...this.settings.offlineTranscription };
 		const sourceFile = sourcePath ? this.app.vault.getAbstractFileByPath(sourcePath) : null;
 		const sourceNote = sourceFile instanceof TFile ? sourceFile : undefined;
-		const sourceContent = sourceNote ? await this.app.vault.cachedRead(sourceNote) : undefined;
+		const sourceContent = sourceNote ? await this.currentNoteText(sourceNote) : undefined;
 		const anchor = sourceNote && sourceContent && audioLinkPath
 			? this.transcriptLinkService.captureAnchor(sourceNote, audioFile, audioLinkPath, sourceContent)
 			: undefined;
-		const previousTask = this.taskCenter.getTask(createTaskId("transcription", audioPath));
+		const queued = previousTask?.queuedLocal;
+		const fromLocal = !!queued || !!resumeLocalTask;
+		if (fromLocal) {
+			if (!previousTask || this.taskCenter.getTask(previousTask.id) !== previousTask || previousTask.status === "cancelled") return;
+			if (config.provider !== "local-openai-compatible" || !this.matchesOfflineConfiguration(config)
+				|| (queued && (queued.fingerprint !== createTranscriptionConfigurationFingerprint(config)
+					|| audioFile.stat.size !== queued.size || audioFile.stat.mtime !== queued.mtime
+					|| sourcePath && (!sourceNote || !sourceContent || shouldSkipAutomationForPrivateNote(sourceContent)
+						|| audioLinkPath && !parseAudioLinks(sourceContent).some(match => this.audioFileService.resolveAudioFile(match.linkPath, sourceNote) === audioFile))))) {
+				this.taskCenter.updateTask(previousTask.id, { status: "paused", stage: "录音、来源或配置已变化，请核对后继续" });
+				return;
+			}
+		}
 		const result = await this.processAudioToTranscript(audioFile, sourceNote, {
 			allowUploadConfirmation: true,
+			modelUpgrade: fromLocal ? { config } : undefined,
+			checkBeforeStart: queued?.missingOnly ? async () => {
+				const inspection = await this.transcriptService.inspect(audioFile);
+				return inspection.status !== "done" && inspection.status !== "conflict" && !inspection.history.some(v => v.restorable);
+			} : undefined,
 			audioLinkPath,
-			forceTranscription: true,
+			forceTranscription: previousTask?.queuedLocal?.force ?? true,
+			templateIds: previousTask?.templateIds,
+			auxiliaryOnly: previousTask?.auxiliaryPending,
 			resumeRemoteTask,
 			resumeLocalTask,
 			diagnosticChainId: diagnosticChainId ?? previousTask?.diagnosticChainId,
@@ -4752,7 +5221,9 @@ export default class EchoNotesPlugin extends Plugin {
 		});
 
 		if (result?.analysisEligible) {
-			this.startAnalysisTasks(result.transcriptFile, this.getDefaultAnalysisTemplatesForAnalysis(), result.diagnosticChainId);
+			this.startAnalysisTasks(result.transcriptFile, previousTask?.templateIds
+				? this.settings.analysisTemplates.filter(template => previousTask.templateIds?.includes(template.id))
+				: this.getDefaultAnalysisTemplatesForAnalysis(), result.diagnosticChainId);
 		}
 	}
 
@@ -4818,10 +5289,21 @@ export default class EchoNotesPlugin extends Plugin {
 		if (templates.length === 0) {
 			return;
 		}
-		void this.runAnalysisBatch(transcriptFile, templates, diagnosticChainId).catch((error) => {
+		void this.runMissingAnalysis(transcriptFile, templates, diagnosticChainId).catch((error) => {
 			this.log("AI 分析批次未完成", error);
 			new Notice(`AI 分析批次未完成：${getErrorMessage(error)}`);
 		});
+	}
+
+	private async runMissingAnalysis(file: TFile, templates: AnalysisTemplateConfig[], chain?: string): Promise<void> {
+		const content = await this.currentNoteText(file);
+		const missing: AnalysisTemplateConfig[] = [];
+		for (const template of templates) {
+			const state = await this.analysisService.getAnalysisState(content, template);
+			if (state === "missing" || state === "failed") missing.push(template);
+			else if (state !== "done") new Notice("已保留现有纪要，请在转写稿中核对后更新。");
+		}
+		if (missing.length) await this.runAnalysisBatch(file, missing, chain);
 	}
 
 	private async runAnalysisBatch(
@@ -4979,28 +5461,13 @@ export default class EchoNotesPlugin extends Plugin {
 
 		const analysisSettings = { ...this.settings };
 		const templateTitle = template.name;
+		const analysisService = this.analysisService;
+		let transcriptText = "";
 		try {
 			const analysisApiKey = this.getAnalysisApiKey();
 			await this.markGettingStartedRunning("analysis", transcriptFile.path);
-			await this.updateTranscriptAnalysisMetadata(transcriptFile, (content) =>
-				markTranscriptAnalysisPending(content, {
-					templateId: template.id,
-					provider: analysisSettings.analysisProvider,
-					model: analysisSettings.analysisModel,
-					timestamp: new Date().toISOString()
-				})
-			);
-			const transcriptText = await this.analysisService.readTranscriptText(transcriptFile);
+			transcriptText = await analysisService.readTranscriptText(transcriptFile, template.id);
 			if (!transcriptText.trim()) {
-				await this.updateTranscriptAnalysisMetadata(transcriptFile, (content) =>
-					markTranscriptAnalysisFailed(content, {
-						templateId: template.id,
-						provider: analysisSettings.analysisProvider,
-						model: analysisSettings.analysisModel,
-						timestamp: new Date().toISOString(),
-						error: "转写稿内容为空"
-					})
-				);
 				this.taskCenter.updateTask(analysisTaskId, {
 					status: "skipped",
 					stage: "转写稿内容为空",
@@ -5012,6 +5479,14 @@ export default class EchoNotesPlugin extends Plugin {
 				return false;
 			}
 
+			await this.updateTranscriptAnalysisMetadata(transcriptFile, transcriptText, (content) =>
+				markTranscriptAnalysisPending(content, {
+					templateId: template.id,
+					provider: analysisSettings.analysisProvider,
+					model: analysisSettings.analysisModel,
+					timestamp: new Date().toISOString()
+				})
+			);
 			const diagnostics = diagnoseAnalysisProviderSettings(
 				analysisSettings,
 				analysisApiKey,
@@ -5070,7 +5545,7 @@ export default class EchoNotesPlugin extends Plugin {
 					settings: analysisSettings,
 					overlapCharacters: 400
 				});
-				const resumeResults = await this.analysisService.readResumableChunkResults(
+				const resumeResults = await analysisService.readResumableChunkResults(
 					transcriptFile,
 					checkpointIdentity,
 					chunks
@@ -5106,7 +5581,7 @@ export default class EchoNotesPlugin extends Plugin {
 						});
 					},
 					onChunkComplete: async (chunk, chunkResults) => {
-						await this.analysisService.writeAnalysisCheckpoint(
+						await analysisService.writeAnalysisCheckpoint(
 							transcriptFile,
 							createAnalysisCheckpoint(checkpointIdentity, chunks, chunkResults)
 						);
@@ -5134,13 +5609,13 @@ export default class EchoNotesPlugin extends Plugin {
 			} else {
 				result = await provider.analyze(analysisInput);
 			}
-			const technicalItem = await this.analysisService.writeAnalysisToTranscript(
+			const technicalItem = await analysisService.writeAnalysisToTranscript(
 				transcriptFile,
 				template,
 				result,
 				analysisSettings.copyLanguage
 			);
-			await this.updateTranscriptAnalysisMetadata(transcriptFile, (content) =>
+			await this.updateTranscriptAnalysisMetadata(transcriptFile, transcriptText, (content) =>
 				markTranscriptAnalysisDone(content, {
 					templateId: template.id,
 					provider: result.provider,
@@ -5152,7 +5627,7 @@ export default class EchoNotesPlugin extends Plugin {
 				transcriptFile, template, provider, analysisInput, result, technicalItem, diagnosticSessionId, analysisSettings
 			);
 			try {
-				await this.analysisService.clearAnalysisCheckpoint(transcriptFile, template.id);
+				await analysisService.clearAnalysisCheckpoint(transcriptFile, template.id);
 			} catch (error) {
 				this.log("清理 AI 分析检查点失败", error);
 			}
@@ -5170,8 +5645,8 @@ export default class EchoNotesPlugin extends Plugin {
 			new Notice(`${templateTitle} 已写入转写稿：${transcriptFile.name}`);
 			return true;
 		} catch (error) {
-			const message = getErrorMessage(error);
-			await this.updateTranscriptAnalysisMetadata(transcriptFile, (content) =>
+			const message = readableFailure(getErrorMessage(error), true);
+			await this.updateTranscriptAnalysisMetadata(transcriptFile, transcriptText, (content) =>
 				markTranscriptAnalysisFailed(content, {
 					templateId: template.id,
 					provider: analysisSettings.analysisProvider,
@@ -5459,9 +5934,13 @@ export default class EchoNotesPlugin extends Plugin {
 		}
 	}
 
-	private async updateTranscriptAnalysisMetadata(transcriptFile: TFile, update: (content: string) => string): Promise<void> {
+	private async updateTranscriptAnalysisMetadata(transcriptFile: TFile, expectedBody: string, update: (content: string) => string): Promise<void> {
+		if (!expectedBody) return;
 		try {
-			await this.app.vault.process(transcriptFile, update);
+			await this.app.vault.process(transcriptFile, (content) => {
+				if (formalBody(content) !== expectedBody || hasPendingEdits(this.app, transcriptFile, content)) return content;
+				return update(content);
+			});
 		} catch (error) {
 			this.log("更新 AI 纪要分析 frontmatter 失败", error);
 		}
@@ -5758,8 +6237,6 @@ export default class EchoNotesPlugin extends Plugin {
 				else await this.meetingWorkspace.catalog.setRecordingState(recording.catalogRecordingId, "interrupted");
 			} catch (error) { new Notice(`录音已保留，会议登记需要检查：${getErrorMessage(error)}`); }
 		}
-		try { await this.meetingWorkspace.registerTranscript(recording.transcriptFile.path, recording.audioFile.path); }
-		catch (error) { new Notice(`转写已保留，来源登记需要检查：${getErrorMessage(error)}`); }
 		recording.mediaStream.getTracks().forEach((track) => track.stop());
 		recording.streamingState.processedSeconds = recordingDurationMs / 1000;
 
@@ -5788,6 +6265,8 @@ export default class EchoNotesPlugin extends Plugin {
 				}
 			);
 			recording.transcriptFile = transcriptFile;
+			try { await this.meetingWorkspace.registerTranscript(recording.transcriptFile.path, recording.audioFile.path); }
+			catch (error) { new Notice(`转写已保留，来源登记需要检查：${getErrorMessage(error)}`); }
 			this.taskCenter.updateTask(recording.taskId, {
 				status: "success",
 				stage: "实时转写完成",
@@ -5836,6 +6315,10 @@ export default class EchoNotesPlugin extends Plugin {
 				recording.streamingState
 			);
 			recording.transcriptFile = transcriptFile;
+			// Realtime recordings have their own source record, including interrupted sessions.
+			// Register only after the final partial write so metadata cannot invalidate the write baseline.
+			try { await this.meetingWorkspace.registerTranscript(transcriptFile.path, recording.audioFile.path); }
+			catch (registrationError) { new Notice("录音已保留，来源登记需要检查。" + getErrorMessage(registrationError)); }
 			this.taskCenter.updateTask(recording.taskId, {
 				status: "failed",
 				stage: audioSaveError
@@ -6253,7 +6736,8 @@ class SiliconFlowModelUpgradeModal extends Modal {
 	constructor(
 		app: App,
 		onResolved: (decision: SiliconFlowUpgradeDecision | null) => void,
-		persist: (decision: SiliconFlowUpgradeDecision) => Promise<void>
+		persist: (decision: SiliconFlowUpgradeDecision) => Promise<void>,
+		private readonly baseUrl?: string
 	) {
 		super(app);
 		this.onResolved = onResolved;
@@ -6289,18 +6773,20 @@ class SiliconFlowModelUpgradeModal extends Modal {
 		const baselineEl = body.createDiv({ cls: "echo-notes-siliconflow-current-model" });
 		baselineEl.createSpan({ cls: "echo-notes-siliconflow-current-model-label", text: "当前模型" });
 		baselineEl.createEl("code", { text: baseline.id });
+		baselineEl.createSpan({ text: siliconFlowPriceLabel(baseline.id, this.baseUrl) });
 
 		const group = body.createEl("fieldset", { cls: "echo-notes-siliconflow-model-fieldset" });
 		group.createEl("legend", { text: "选择新模型" });
 		const grid = group.createDiv({ cls: "echo-notes-siliconflow-model-options" });
-		const presentation = [
-			{ title: "综合且快速", icon: "globe-2", description: "支持 52 种语言和方言识别，适合日常录音与多语言内容。", note: undefined },
-			{ title: "说话人分离", icon: "users-round", description: "针对多人会议优化，结合语音识别与说话人分离，适应复杂交流场景。", note: "当前插件使用服务返回的文本；结构化说话人展示尚未接入。" },
-			{ title: "方言优化", icon: "message-square", description: "支持中英与 60 种方言混合识别，可将粤语、上海话转为普通话文本。", note: undefined },
-			{ title: "语义理解矫正", icon: "sparkles", description: "融合上下文理解，在语音识别的同时优化语义，让转写更符合自然表达。", note: undefined }
-		] as const;
-		for (const [index, option] of SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS.slice(0, 4).entries()) {
-			const detail = presentation[index];
+		const presentation: Record<string, { title: string; icon: string; description: string; note?: string }> = {
+			"Qwen/Qwen3-ASR-1.7B": { title: "综合且快速", icon: "globe-2", description: "支持 52 种语言和方言识别，适合日常录音与多语言内容。", note: undefined },
+			"XingChenAGI/XingChenASR-Diarize-V3.0": { title: "说话人分离", icon: "users-round", description: "针对多人会议优化，结合语音识别与说话人分离，适应复杂交流场景。", note: "当前插件使用服务返回的文本；结构化说话人展示尚未接入。" },
+			"XingChenAGI/XingChenASR-V3.2-Ultra": { title: "方言优化", icon: "message-square", description: "支持中英与 60 种方言混合识别，可将粤语、上海话转为普通话文本。", note: undefined },
+			"XingChenAGI/XingChenGSR-V1.0": { title: "语义理解矫正", icon: "sparkles", description: "融合上下文理解，在语音识别的同时优化语义，让转写更符合自然表达。", note: undefined }
+		};
+		for (const option of SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS) {
+			if (!isSiliconFlowUpgradeModel(option.id)) continue;
+			const detail = presentation[option.id];
 			const label = grid.createEl("label", { cls: "echo-notes-siliconflow-model-option" });
 			const input = label.createEl("input", {
 				type: "radio",
@@ -6312,7 +6798,7 @@ class SiliconFlowModelUpgradeModal extends Modal {
 			const heading = cardTop.createDiv({ cls: "echo-notes-siliconflow-model-card-heading" });
 			const icon = heading.createSpan({ cls: "echo-notes-siliconflow-model-card-icon" });
 			setIcon(icon, detail.icon);
-			const cardTitle = option.priceLabel ? `${option.priceLabel}${detail.title}` : detail.title;
+			const cardTitle = siliconFlowPriceLabel(option.id, this.baseUrl) + detail.title;
 			heading.createEl("strong", { text: cardTitle });
 			cardTop.createSpan({ cls: "echo-notes-siliconflow-model-radio-mark", attr: { "aria-hidden": "true" } });
 			card.createDiv({ cls: "echo-notes-siliconflow-model-option-description", text: detail.description });
@@ -6423,6 +6909,7 @@ class TranscriptionUploadConfirmModal extends Modal {
 		const preview = buildTranscriptionUploadPreview(
 			{
 				...this.settings.offlineTranscription,
+				auxiliaryModel: this.settings.dualModelProofreading.enabled ? this.settings.dualModelProofreading.auxiliaryModel : undefined,
 				analysisEnabled: this.settings.analysisEnabled,
 				analysisProvider: this.settings.analysisProvider,
 				analysisBaseUrl: this.settings.analysisBaseUrl,

@@ -1,7 +1,11 @@
+import { describeSiliconFlowCost } from "../providers/siliconflow-pricing";
+
 export interface UploadPreviewSettings {
 	provider: string;
 	baseUrl: string;
 	model: string;
+	auxiliaryModel?: string;
+	durationSeconds?: number;
 	analysisEnabled: boolean;
 	analysisProvider: string;
 	analysisBaseUrl: string;
@@ -46,6 +50,10 @@ export function buildTranscriptionUploadPreview(
 		{ label: "转写 Base URL", value: settings.baseUrl || "未配置" },
 		{ label: "转写模型", value: settings.model || "未配置" }
 	];
+
+	if (settings.provider === "siliconflow") {
+		rows.push({ label: "模型与计费", value: describeSiliconFlowCost(settings, settings.auxiliaryModel, settings.durationSeconds) });
+	}
 
 	if (settings.analysisEnabled) {
 		rows.push(

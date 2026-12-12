@@ -103,7 +103,7 @@ Choose **Local models (OpenAI compatible)** in the offline transcription setting
 - Show the selected transcription provider's upload mode, endpoint shape, file limit, chunking, language, timestamp, and diarization capabilities in settings.
 - Run a local transcription-provider configuration check for API key, Base URL, model, HTTP risk, endpoint shape, and capability-limit warnings without uploading audio.
 - Standardize transcription provider errors and redact API keys, authorization headers, Base64 audio payloads, and overlong responses before showing or writing failure messages.
-- Use a shared AudioChunkPipeline core for long-audio preparation, chunk progress events, segment transcription, text merging, trace id aggregation, raw segment collection, and releasing completed chunk audio buffers. Completed Alibaba Bailian, SiliconFlow, and MOSI segments are checkpointed inside the managed transcript and reused after a failure or restart when the source audio and Provider configuration still match.
+- Use a shared AudioChunkPipeline core for long-audio preparation, chunk progress events, segment transcription, text merging, trace id aggregation, raw segment collection, and releasing completed chunk audio buffers. Completed Alibaba Bailian, SiliconFlow, and MOSI segments are checkpointed in a separate draft and reused after a failure or restart when the source audio and Provider configuration still match.
 - Open Task Center from the ribbon or command palette to inspect transcription, AI analysis, and memory extraction status, failures, durations, providers, models, and outputs. Safe task summaries persist across restarts; interrupted tasks are marked failed and recover transcription, analysis, memory extraction, or profile-rebuild retry actions without storing content or API keys.
 - Each Task Center card can export a diagnostic ZIP for its related chain. The **Automation and logs** settings section and the `Echo Notes: 导出诊断日志包` command export recent records. Diagnostics are enabled by default, retain at most the latest 20 runs for seven days, and stay local.
 - Optional manual-upload confirmation that previews provider, base URL, model, file size, and HTTP risks before sending audio; automation skips uploads when this confirmation mode is enabled.
@@ -139,7 +139,7 @@ Real-time transcription:
 Offline transcription providers:
 
 - Alibaba Bailian with `qwen-audio-3.1-asr-flash-filetrans` (default on new installs), `qwen-audio-3.0-asr-flash-filetrans`, and legacy `qwen3-asr-flash`
-- 【免费】硅基流动（SiliconFlow） with the five built-in model IDs `Qwen/Qwen3-ASR-1.7B`, `XingChenAGI/XingChenASR-Diarize-V3.0`, `XingChenAGI/XingChenASR-V3.2-Ultra`, `XingChenAGI/XingChenGSR-V1.0`, and `FunAudioLLM/SenseVoiceSmall`, plus custom model IDs
+- SiliconFlow with the five built-in model IDs `Qwen/Qwen3-ASR-1.7B`, `XingChenAGI/XingChenASR-Diarize-V3.0`, `XingChenAGI/XingChenASR-V3.2-Ultra`, `XingChenAGI/XingChenGSR-V1.0`, and `FunAudioLLM/SenseVoiceSmall`, plus custom model IDs
 - MOSI with selectable `moss-transcribe` plain transcription or `moss-transcribe-diarize` speaker diarization
 - Ollama through its local OpenAI-compatible `/audio/transcriptions` endpoint
 - LM Studio through its local OpenAI-compatible `/audio/transcriptions` endpoint
@@ -148,7 +148,19 @@ AgentPlan real-time transcription keeps its official `bigmodel_async` Base URL a
 
 The settings tab also includes a local "Check transcription configuration" action. It checks API key presence, Base URL format, example URLs, non-local HTTP risks, model hints, endpoint shape, and known capability limits. This check does not upload audio and does not call the provider.
 
-When SiliconFlow is still configured with the default `FunAudioLLM/SenseVoiceSmall`, each eligible offline transcription action shows one model selection prompt before any running task, empty transcript, upload, or provider request is created; files in the same batch or concurrent waiters share that prompt. It offers the four newer model IDs above, keeps the default model unchanged when dismissed, and can persist either a selected model or the reminder preference. The prompt does not change a later external Provider/Base URL/model edit, and the previous `TeleAI/TeleSpeechASR` value remains valid as a custom-compatible model ID; it is not forcibly migrated or described as retired.
+**SiliconFlow China online ASR pricing** (checked 2026-12-12, UTC+8)
+
+| Model | Rates and changes |
+| --- | --- |
+| `XingChenAGI/XingChenASR-Diarize-V3.0`, `XingChenAGI/XingChenASR-V3.2-Ultra`, `XingChenAGI/XingChenASR-V3.2` (custom ID) | Free until 2026-12-14 00:00, then ¥0.000168/s, about ¥0.6048/h |
+| `XingChenAGI/Xing-Audio4.0-ASR-Preview` (custom ID, English only) | ¥0.000168/s, about ¥0.6048/h |
+| `Qwen/Qwen3-ASR-1.7B` | ¥0.000220/s, about ¥0.792/h |
+| `XingChenAGI/XingChenGSR-V1.0` | ¥0/s when checked. Scheduled for retirement on 2026-12-25. Choose another model by then |
+| `FunAudioLLM/SenseVoiceSmall` | ¥0 per 1,000 characters (UTF-8) when checked |
+
+After the price change, confirm before the first affected upload. You can approve just this run or remember the model, role and rate on this device. Later segments recheck the rate, including when a job crosses the effective time. Automatic jobs without approval wait for manual action. Primary and auxiliary models are billed separately. Retries and overlaps may add costs. AI analysis is separate. Estimates cover exact model IDs at the official China endpoint only. See the [model catalog](https://cloud.siliconflow.cn/me/models?types=speech) and [platform notices](https://docs.siliconflow.cn/docs/release-notes/overview). Your provider's invoice determines the actual charges.
+
+When SiliconFlow is still configured with the default `FunAudioLLM/SenseVoiceSmall`, each eligible offline transcription action shows one model selection prompt before any running task, empty transcript, upload, or provider request is created; files in the same batch or concurrent waiters share that prompt. It offers eligible built-in alternatives, keeps the default model unchanged when dismissed, and can persist either a selected model or the reminder preference. The prompt does not change a later external Provider/Base URL/model edit, and the previous `TeleAI/TeleSpeechASR` value remains valid as a custom-compatible model ID; it is not forcibly migrated or described as retired.
 
 When you manually start a transcription with either older Bailian model, Echo Notes offers the 3.1 upgrade before any audio upload. You can switch for this and future runs, keep the old model for this run, or turn off the reminder and continue. The reminder can be restored in settings. Beijing reference rates are CNY 0.8 per million input tokens and CNY 2.7 per million output tokens for 3.1. The older models cost CNY 0.00022 per billable second, about CNY 0.79 per billable hour. See the [official pricing](https://help.aliyun.com/zh/model-studio/model-pricing).
 
@@ -223,7 +235,7 @@ You can also use tags such as `#echo-notes-private`, `#echo-notes-no-auto`, `#ec
 Provider limits:
 
 - Volcengine AgentPlan `doubao-seed-asr-2.0`: real-time mode is fixed to `bigmodel_async` and requires Obsidian desktop with a local filesystem vault. Speaker clustering and utterance timestamps are always enabled. A standard Ark API key is not interchangeable with the dedicated AgentPlan API key.
-- SiliconFlow: each request must stay within both 50 MB and one hour. Exceeding either limit triggers local decoding into roughly 10-minute 16 kHz mono WAV segments, uploaded sequentially. `XingChenAGI/XingChenGSR-V1.0` uses a model-specific success-first policy with roughly 3-minute segments, 30-second minimum segments, and one additional backoff attempt. If media metadata cannot be read, Echo Notes still applies the size rule and attempts the normal request.
+- SiliconFlow normally uses local thresholds of 50 MB and one hour. For Diarize, the duration threshold is 10 minutes. Exceeding either limit triggers local decoding into roughly 10-minute 16 kHz mono WAV segments, uploaded sequentially. `XingChenAGI/XingChenGSR-V1.0` uses a model-specific success-first policy with roughly 3-minute segments, 30-second minimum segments, and one additional backoff attempt. If media metadata cannot be read, Echo Notes still applies the size rule and attempts the normal request.
 - HTTP `500/502/503/504` responses use 1-second and 3-second backoff retries before falling back to chunking. GSR also retries `429` and recognizable transient network timeout/connection failures, then bisects only the failing chunk down to 30 seconds and at most four levels. Other SiliconFlow models retain the general behavior: `413` splits immediately, while authentication, quota, rate-limit, and invalid-model errors are not split.
 - Retries and smaller chunks can create extra provider requests, but Echo Notes never changes the selected provider, API key, or model. Completed chunks are not retransmitted; failures keep completed text, trace IDs, and the failed time range.
 - See the [SiliconFlow transcription API reference](https://docs.siliconflow.cn/cn/api-reference/audio/create-audio-transcriptions) for the current limits and model list.
@@ -241,7 +253,7 @@ Capability matrix:
 | Volcengine AgentPlan real-time `doubao-seed-asr-2.0` | microphone PCM over authenticated optimized bidirectional WebSocket | `/api/v3/plan/sauc/bigmodel_async` | desktop and local filesystem vault only | No; one live session | Chinese or auto | Yes, utterance level | Yes |
 | Alibaba Bailian 3.1 / 3.0 Filetrans | Temporary OSS object | Async Filetrans + Task API | 1 GB temporary upload | Whole file; no chunking | Yes | Sentence and word | Optional |
 | Alibaba Bailian `qwen3-asr-flash` | Base64 Data URL | `/chat/completions` + `input_audio` | 10 MB encoded input | Yes | Yes | No | No |
-| SiliconFlow `Qwen/Qwen3-ASR-1.7B` / `XingChenAGI/XingChenASR-Diarize-V3.0` / `XingChenAGI/XingChenASR-V3.2-Ultra` / `XingChenAGI/XingChenGSR-V1.0` / `FunAudioLLM/SenseVoiceSmall` / custom model | multipart | dedicated SiliconFlow endpoint | 50 MB and one hour per request | Yes; ~10-minute chunks with adaptive shrinking | No | No | No |
+| SiliconFlow `Qwen/Qwen3-ASR-1.7B` / `XingChenAGI/XingChenASR-Diarize-V3.0` / `XingChenAGI/XingChenASR-V3.2-Ultra` / `XingChenAGI/XingChenGSR-V1.0` / `FunAudioLLM/SenseVoiceSmall` / custom model | multipart | dedicated SiliconFlow endpoint | Usually 50 MB and one hour, 10-minute threshold for Diarize | Yes; ~10-minute chunks with adaptive shrinking | No | No | No |
 | MOSI `moss-transcribe` / `moss-transcribe-diarize` | multipart | `/v1/audio/transcriptions` | Determined by MOSI | Yes; ~3-minute chunks with adaptive shrinking | No | Diarization mode only, segment level | Optional |
 | Ollama and LM Studio | multipart | `/audio/transcriptions` | 25 MB audio file | No | Yes | No | No |
 
@@ -279,7 +291,7 @@ Recommended defaults:
 | --- | --- | --- | --- |
 | Volcengine AgentPlan (real-time) | `wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async` | `doubao-seed-asr-2.0` | `zh` |
 | 阿里百炼（Alibaba Bailian） | `https://dashscope.aliyuncs.com` | `qwen-audio-3.1-asr-flash-filetrans` | `zh` |
-| 【免费】硅基流动（SiliconFlow） | `https://api.siliconflow.cn` | `FunAudioLLM/SenseVoiceSmall` (default); four additional built-in models and custom IDs are available | `auto` |
+| SiliconFlow | `https://api.siliconflow.cn` | `FunAudioLLM/SenseVoiceSmall` (default); four additional built-in models and custom IDs are available | `auto` |
 | MOSI（可选说话人分离） | `https://api.mosi.cn/v1` | `moss-transcribe-diarize` by default; `moss-transcribe` when disabled | `auto` |
 | Ollama | `http://localhost:11434/v1` | `whisper-1` | `zh` |
 | LM Studio | `http://localhost:1234/v1` | `whisper-1` | `zh` |
@@ -405,6 +417,14 @@ Commands:
 The current MVP does not include external Agent CLIs, semantic retrieval, a vector database, cross-vault sync, automatic calendar and note actions, automatic memory approval, automatic relation discovery, or the full working-memory expiry lifecycle; context packages are local, previewable Markdown only.
 
 ## Usage
+
+### Check and complete meeting recordings
+
+Right-click in the note editor and choose **Echo Notes · 检查并补全本篇录音**, or use the corresponding command. Compare transcript and minutes status before requesting both, transcripts only, or minutes only. The scan sends no audio. Expand the scope to notes in the current folder, filter by date, or select individual referenced recordings. Duplicate references share one job. Completed work is skipped by default. Check uncertain server outcomes in Task Center before resending.
+
+Open a transcript to see progress, failures, and versions. Your existing transcript stays available until the replacement passes validation. Review candidates when manual edits or concurrent changes conflict. Restoring a version also preserves the current valid version. Refresh minutes separately after a text change. History, candidates and checkpoints can contain sensitive text in plain form under `plugins/echo-notes/transcript-versions/` in the vault configuration directory. History does not expire automatically. Review sync and backup permissions.
+
+Local transcription runs sequentially. For resumable MOSS segmentation, configure the separate [MOSS job service](integrations/moss-mlx/README.md). Older synchronous endpoints retain their per-request limit. Review speaker attribution and quality warnings manually. A local transcription failure never triggers a cloud fallback. AI minutes use their own model settings.
 
 ### Transcribe selected audio
 

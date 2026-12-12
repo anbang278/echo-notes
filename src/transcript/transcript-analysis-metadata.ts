@@ -60,7 +60,7 @@ function updateTranscriptAnalysisMetadata(
 
 	const nextAllTemplateIds = addUnique(allTemplateIds, templateId);
 	let nextPendingTemplateIds = removeValue(pendingTemplateIds, templateId);
-	let nextDoneTemplateIds = removeValue(doneTemplateIds, templateId);
+	let nextDoneTemplateIds = doneTemplateIds;
 	let nextFailedTemplateIds = removeValue(failedTemplateIds, templateId);
 
 	if (event === "pending") {
@@ -293,4 +293,9 @@ function unquoteYamlScalar(value: string): string {
 	}
 
 	return value;
+}
+
+export function hasFailedAnalysis(content: string, templateId: string): boolean {
+	const fields = splitFrontmatter(content);
+	return Boolean(fields && readYamlArrayField(fields.content.split(/\r?\n/), "analysis_failed_template_ids").includes(templateId));
 }

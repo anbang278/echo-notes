@@ -29,6 +29,19 @@ await esbuild.build({
 });
 execFileSync(process.execPath, ["--test", ".tmp/openai-official-analysis-tests.mjs"], { stdio: "inherit" });
 
+for (const [name, fixture] of [
+	["transcript-protection-tests", "transcript-obsidian"],
+	["recording-completion-tests", "transcript-obsidian"],
+	["siliconflow-pricing-tests", "openai-official-obsidian"]
+]) {
+	await esbuild.build({
+		entryPoints: ["tests/" + name + ".ts"], bundle: true, format: "esm", platform: "node",
+		alias: { obsidian: "./tests/fixtures/" + fixture + ".ts" },
+		outfile: ".tmp/" + name + ".mjs", logLevel: "silent"
+	});
+	execFileSync(process.execPath, ["--test", ".tmp/" + name + ".mjs"], { stdio: "inherit" });
+}
+
 for (const name of ["local-asr-enhancement-tests", "local-mlx-jobs-tests", "local-streaming-tests", "local-task-lifecycle-tests", "local-asr-lifecycle-tests", "local-asr-discovery-tests"]) {
 	await esbuild.build({ entryPoints: [`tests/${name}.ts`], bundle: true, format: "esm", platform: "node", outfile: `.tmp/${name}.mjs`, logLevel: "silent" });
 	if (name === "local-task-lifecycle-tests") {

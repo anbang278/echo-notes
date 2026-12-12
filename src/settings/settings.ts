@@ -140,9 +140,11 @@ export const OPENCODE_GO_ANALYSIS_BASE_URL = "https://opencode.ai/zen/go/v1";
 export const LOCAL_OPENAI_BASE_URL = "http://127.0.0.1:18080/v1";
 export const LOCAL_OPENAI_TRANSCRIPTION_MODEL = "mlx-community/Qwen3-ASR-0.6B-8bit";
 export const LOCAL_OPENAI_DIARIZATION_MODEL = "local/qwen3-asr-0.6b-sortformer-4spk";
+export const LOCAL_OPENAI_MOSS_MODEL = "OpenMOSS-Team/MOSS-Transcribe-Diarize";
 export const LOCAL_OPENAI_MODEL_OPTIONS = [
 	{ id: LOCAL_OPENAI_TRANSCRIPTION_MODEL, label: "Qwen3 ASR（普通转写）" },
-	{ id: LOCAL_OPENAI_DIARIZATION_MODEL, label: "Qwen3 ASR + Sortformer（最多 4 位说话人）" }
+	{ id: LOCAL_OPENAI_DIARIZATION_MODEL, label: "Qwen3 ASR + Sortformer（最多 4 位说话人）" },
+	{ id: LOCAL_OPENAI_MOSS_MODEL, label: "MOSS-Transcribe-Diarize（本地说话人分离）" }
 ] as const;
 export const MOSI_TRANSCRIPTION_BASE_URL = "https://api.mosi.cn/v1";
 export const MOSI_TRANSCRIPTION_MODEL = "moss-transcribe-diarize";
@@ -390,7 +392,7 @@ export const MEMORY_PROVIDER_LABELS: Record<MemoryProviderId, string> = {
 
 export const OFFLINE_TRANSCRIPTION_PROVIDER_LABELS: Record<OfflineTranscriptionProviderId, string> = {
 	"aliyun-bailian": "阿里百炼（Alibaba Bailian）",
-	siliconflow: "【免费】硅基流动（SiliconFlow）",
+	siliconflow: "硅基流动（SiliconFlow）",
 	mosi: "MOSI（可选说话人分离）",
 	ollama: "Ollama",
 	"lm-studio": "LM Studio",

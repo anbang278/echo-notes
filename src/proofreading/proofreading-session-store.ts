@@ -28,10 +28,16 @@ export class ProofreadingSessionStore {
 	private readonly directory: string;
 
 	async load(transcriptPath: string): Promise<DualModelProofreadingSession | null> {
-		const index = await this.readIndex();
-		const sessionId = index.byTranscriptPath[transcriptPath];
-		if (!sessionId) return null;
-		const stored = await this.readStoredSession(await this.getSessionPath(sessionId));
+		// Avoid a shared mutable index for new writes. Legacy indexes remain read-only.
+		const path = await this.getSessionPath("transcript:" + transcriptPath);
+		let stored: StoredProofreadingSession | null;
+		if (await this.app.vault.adapter.exists(path)) stored = await this.readStoredSession(path);
+		else {
+			const index = await this.readIndex();
+			const sessionId = index.byTranscriptPath[transcriptPath];
+			if (!sessionId) return null;
+			stored = await this.readStoredSession(await this.getSessionPath(sessionId));
+		}
 		if (!stored || stored.transcriptPath !== transcriptPath || !isValidSession(stored.session)) return null;
 		return stored.session;
 	}
@@ -40,14 +46,14 @@ export class ProofreadingSessionStore {
 		if (!isValidSession(session)) throw new Error("校对恢复数据不完整，已停止保存。");
 		return this.enqueue(async () => {
 			await this.ensureDirectory();
-			const index = await this.readIndex();
-			await this.app.vault.adapter.write(await this.getSessionPath(session.sessionId), JSON.stringify({
+			const path = await this.getSessionPath("transcript:" + transcriptPath);
+			const encoded = JSON.stringify({
 				schemaVersion: STORE_VERSION,
 				transcriptPath,
 				session
-			} satisfies StoredProofreadingSession));
-			index.byTranscriptPath[transcriptPath] = session.sessionId;
-			await this.app.vault.adapter.write(this.indexPath, JSON.stringify(index));
+			} satisfies StoredProofreadingSession);
+			await this.app.vault.adapter.write(path,encoded);
+			if (await this.app.vault.adapter.read(path) !== encoded) throw new Error("校对恢复数据回读失败。");
 		});
 	}
 

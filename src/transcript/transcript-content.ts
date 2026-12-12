@@ -16,6 +16,10 @@ const MANAGED_FRONTMATTER_KEYS = new Set([
 	"transcribed_at",
 	"status",
 	"error",
+	"echo_notes_generated_sha256",
+	"echo_notes_proofreading_sha256",
+	"echo_notes_quality",
+	"echo_notes_reviewed",
 	"trace_id"
 ]);
 
@@ -33,9 +37,10 @@ export function mergeManagedTranscriptDocument(existingContent: string, nextCont
 		return null;
 	}
 
+	const eol = existingContent.startsWith("---\r\n") ? "\r\n" : "\n";
 	const contentWithUpdatedBlock =
 		existingContent.slice(0, existingManagedBlock.startIndex) +
-		nextContent.slice(nextManagedBlock.startIndex, nextManagedBlock.endIndex) +
+		nextContent.slice(nextManagedBlock.startIndex, nextManagedBlock.endIndex).replace(/\r?\n/g, eol) +
 		existingContent.slice(existingManagedBlock.endIndex);
 	const updatedDocument = splitFrontmatter(contentWithUpdatedBlock);
 	if (!updatedDocument) {
@@ -46,7 +51,7 @@ export function mergeManagedTranscriptDocument(existingContent: string, nextCont
 	const nextManagedLines = nextDocument.lines.filter((line) => MANAGED_FRONTMATTER_KEYS.has(getTopLevelKey(line)));
 	const mergedLines = [...preservedLines, ...nextManagedLines];
 
-	return ["---", ...mergedLines, "---", updatedDocument.body].join("\n");
+	return ["---", ...mergedLines, "---", updatedDocument.body].join(eol);
 }
 
 export function createTranscriptBackupPath(path: string, timestamp: string, attempt = 0): string {
@@ -55,10 +60,13 @@ export function createTranscriptBackupPath(path: string, timestamp: string, atte
 	return `${path.slice(0, extensionIndex)}.backup-${timestamp}${suffix}.md`;
 }
 
-function getManagedBlock(content: string): { startIndex: number; endIndex: number } | null {
+export function getManagedBlock(content: string): { startIndex: number; endIndex: number } | null {
 	const startIndex = content.indexOf(TRANSCRIPT_MANAGED_START);
 	const endMarkerIndex = content.indexOf(TRANSCRIPT_MANAGED_END, startIndex + TRANSCRIPT_MANAGED_START.length);
-	if (startIndex === -1 || endMarkerIndex === -1) {
+	if (startIndex === -1 || endMarkerIndex === -1 ||
+		content.lastIndexOf(TRANSCRIPT_MANAGED_START) !== startIndex ||
+		content.indexOf(TRANSCRIPT_MANAGED_END) !== endMarkerIndex ||
+		content.lastIndexOf(TRANSCRIPT_MANAGED_END) !== endMarkerIndex) {
 		return null;
 	}
 

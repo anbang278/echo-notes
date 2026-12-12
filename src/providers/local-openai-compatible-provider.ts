@@ -6,7 +6,10 @@ import { createLoopbackHttpAdapter } from "../network/loopback-http-adapter";
 import { parseLoopbackUrl, type LocalLoopbackHttp } from "../network/local-http";
 import { createStreamingMultipart } from "../network/streaming-multipart";
 import { validateLocalOpenAIBaseUrl, type OfflineTranscriptionProviderId, type TranscriptionConfig } from "../settings/settings";
-import { acknowledgeLocalMlxResult, cancelLocalMlxTask, isEligibleLocalMlxEndpoint, LocalMlxCapabilityCache, normalizeLoopbackOrigin, runLocalMlxJob, throwIfAborted } from "./local-mlx-jobs";
+import { MOSS_MODEL } from "./local-mlx-result";
+import { readMpegDuration } from "../audio/bounded-duration";
+import { readLocalAudioDuration } from "./local-audio-duration";
+import { pauseLocalMlxTask, acknowledgeLocalMlxResult, cancelLocalMlxTask, isEligibleLocalMlxEndpoint, LocalMlxCapabilityCache, normalizeLoopbackOrigin, runLocalMlxJob, throwIfAborted } from "./local-mlx-jobs";
 import { createHttpTranscriptionError, TranscriptionError, type LocalTaskControlResult, type LocalTranscriptionTaskResume, type TranscriptionInput, type TranscriptionProvider, type TranscriptionResult } from "./transcription-provider";
 
 interface LocalProviderDependencies {
@@ -58,7 +61,7 @@ export class LocalOpenAICompatibleProvider implements TranscriptionProvider {
 			if (config.localEnhancement?.hotwordEnhancementEnabled && !capabilities?.enhancement?.hotwords) throw new TranscriptionError("api_error", "当前本地模型不支持热词增强。");
 			if (config.localEnhancement?.contextEnhancementEnabled && !capabilities?.enhancement?.context) throw new TranscriptionError("api_error", "当前本地模型不支持会议背景增强。");
 		}
-		if (input.resumeLocalTask && !capabilities) {
+		if ((origin.endsWith(":18083") || input.resumeLocalTask) && !capabilities) {
 			throw new TranscriptionError("network_error", "暂时无法核验原本地任务服务；恢复信息已保留，请恢复原服务后重试。");
 		}
 		if (capabilities) {
@@ -73,6 +76,13 @@ export class LocalOpenAICompatibleProvider implements TranscriptionProvider {
 		const handle = await files.openVaultFile(input.audioFile.path);
 		try {
 			const source = await captureLocalSource(handle);
+			if (config.model === MOSS_MODEL && origin.endsWith(":18082")) {
+				const seconds = await readLocalAudioDuration(handle)
+					?? (/^(mp3|mpeg|mpga)$/i.test(input.audioFile.extension) ? await readMpegDuration(handle) : undefined);
+				if (source.sourceSize > 256 * 1024 ** 2 || (seconds && seconds > 1800)) {
+					throw new TranscriptionError("file_too_large", "当前 MOSS 单次最多支持 30 分钟、256 MiB。请切换到支持自动分段的配套服务后重试。");
+				}
+			}
 			const multipart = createStreamingMultipart(handle, source, {
 				model: config.model, language: config.language, fileName: input.audioFile.name,
 				mediaType: getAudioMimeType(input.audioFile), signal: input.signal
@@ -105,7 +115,7 @@ export class LocalOpenAICompatibleProvider implements TranscriptionProvider {
 			await verifyLocalSource(handle, source);
 			let data: unknown;
 			try { data = JSON.parse(response.bodyText); } catch { /* classified below */ }
-			if (!data || typeof data !== "object" || !("text" in data) || typeof data.text !== "string") {
+			if (!data || typeof data !== "object" || !("text" in data) || typeof data.text !== "string" || !data.text.trim()) {
 				throw new TranscriptionError("invalid_response", "本地服务响应中缺少 text 字段。");
 			}
 			await input.onProgress?.({ type: "local-asr-progress", phase: "saving" });
@@ -113,6 +123,10 @@ export class LocalOpenAICompatibleProvider implements TranscriptionProvider {
 			return { text: data.text, provider: this.id, model: config.model,
 				traceId: response.headers["x-request-id"], configurationFingerprint: input.configurationFingerprint };
 		} finally { await handle.close(); }
+	}
+
+	async pauseLocalTask(task: LocalTranscriptionTaskResume): Promise<LocalTaskControlResult> {
+		return pauseLocalMlxTask(this.http(), task, this.apiKey);
 	}
 
 	async cancelLocalTask(task: LocalTranscriptionTaskResume): Promise<LocalTaskControlResult> {

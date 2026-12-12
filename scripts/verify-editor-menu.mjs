@@ -23,6 +23,7 @@ import { chromium } from "playwright-core";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(scriptDir, "..");
 const pluginId = "echo-notes";
+const checkMenuTitle = "Echo Notes · 检查并补全本篇录音";
 const menuTitle = "转写当前笔记音频";
 const obsidianBinary = path.resolve(
 	process.env.OBSIDIAN_BINARY_PATH ?? "/Applications/Obsidian.app/Contents/MacOS/Obsidian"
@@ -105,13 +106,15 @@ async function reservePort() {
 async function startTranscriptionMock() {
 	const calls = [];
 	let nextFailureStatus = null;
+	const analyses = [];
+	let failAnalysis = false;
 	const server = createHttpServer((request, response) => {
 		const bodyChunks = [];
 		let bodyBytes = 0;
 		request.on("data", (chunk) => {
 			bodyBytes += chunk.byteLength;
-			if (bodyBytes > 2 * 1024 * 1024) {
-				request.destroy(new Error("本地转写 mock 请求超过 2 MB"));
+			if (bodyBytes > 5 * 1024 * 1024) {
+				request.destroy(new Error("本地转写 mock 请求超过 5 MB"));
 				return;
 			}
 			bodyChunks.push(chunk);
@@ -120,7 +123,37 @@ async function startTranscriptionMock() {
 			const callIndex = calls.length + 1;
 			const contentType = request.headers["content-type"] ?? "";
 			const body = Buffer.concat(bodyChunks);
+			if (request.url === "/v1/chat/completions" && request.method === "POST") {
+				const valid = JSON.parse(body.toString("utf8")).model === "isolated-editor-summary";
+				const status = !valid ? 400 : failAnalysis ? 401 : 200;
+				analyses.push(status);
+				response.writeHead(status, { "content-type": "application/json" });
+				const content = "## 合成会议纪要\n\n按会议安排核对客户沟通流程。\n\n" +
+					"<!-- echo-notes-recording-summary:start -->客户沟通流程培训与会议纪要整理工作安排<!-- echo-notes-recording-summary:end -->";
+				response.end(JSON.stringify(status === 200 ? { choices: [{ message: { content } }] } : { error: { message: "invalid api key" } }));
+				return;
+			}
+			// The uploader deliberately strips filenames. Count tone crossings to identify
+			// each synthetic half by the audio actually sent, independently of any label.
+			let sample;
+			if (body.length > 1_000_000) {
+				const offset = body.indexOf("RIFF") + 44 + 3 * 32000;
+				let hz = 0;
+				for (let i = offset; i < offset + 32000; i += 2) {
+					if (body.readInt16LE(i) < 0 && body.readInt16LE(i + 2) >= 0) hz++;
+				}
+				const tone = Math.round(hz / 10) * 10;
+				const prefix = tone % 1000 > 700 ? "only-" : "full-";
+				const row = tone % 200 === 160 ? "long" : "resume";
+				const suffix = body.length > 4_000_000 ? "" : tone > 1000 ? ".segment-02" : ".segment-01";
+				sample = prefix + row + suffix + ".wav";
+			}
+			const interrupted = sample?.endsWith("-resume.segment-02.wav") && !calls.some(call => call.sample === sample);
+			const oversized = /-(long|resume)\.wav$/.test(sample ?? "");
+			const status = nextFailureStatus ?? (oversized ? 413 : interrupted ? 400 : 200);
+			nextFailureStatus = null;
 			calls.push({
+				sample, status,
 				method: request.method,
 				url: request.url,
 				bodyBytes: body.byteLength,
@@ -137,9 +170,7 @@ async function startTranscriptionMock() {
 				response.end(JSON.stringify({ error: { message: "invalid local multipart request" } }));
 				return;
 			}
-			if (nextFailureStatus !== null) {
-				const status = nextFailureStatus;
-				nextFailureStatus = null;
+			if (status !== 200) {
 				response.writeHead(status, {
 					"content-type": "application/json",
 					"x-siliconcloud-trace-id": `local-failure-${callIndex}`
@@ -162,7 +193,8 @@ async function startTranscriptionMock() {
 	assert(address && typeof address === "object", "无法启动本地转写 mock");
 	return {
 		baseUrl: `http://127.0.0.1:${address.port}`,
-		calls,
+		calls, analyses,
+		setAnalysisFailure(value) { failAnalysis = value; },
 		failNext(status = 400) {
 			nextFailureStatus = status;
 		},
@@ -175,9 +207,9 @@ async function startTranscriptionMock() {
 	};
 }
 
-function createSyntheticWav(frequency) {
+function createSyntheticWav(frequency, seconds = 0.5) {
 	const sampleRate = 16_000;
-	const sampleCount = Math.round(sampleRate * 0.5);
+	const sampleCount = Math.round(sampleRate * seconds);
 	const dataBytes = sampleCount * 2;
 	const buffer = Buffer.alloc(44 + dataBytes);
 	buffer.write("RIFF", 0, "ascii");
@@ -194,7 +226,8 @@ function createSyntheticWav(frequency) {
 	buffer.write("data", 36, "ascii");
 	buffer.writeUInt32LE(dataBytes, 40);
 	for (let index = 0; index < sampleCount; index += 1) {
-		const value = Math.round(Math.sin((2 * Math.PI * frequency * index) / sampleRate) * 5000);
+		const hz = seconds === 128 && index >= sampleCount / 2 ? frequency + 1000 : frequency;
+		const value = Math.round(Math.sin((2 * Math.PI * hz * index) / sampleRate) * 5000);
 		buffer.writeInt16LE(value, 44 + index * 2);
 	}
 	return buffer;
@@ -221,6 +254,18 @@ async function createIsolatedProfile(obsidianAsar) {
 			writeFile(path.join(vault, fileName), createSyntheticWav(320 + index * 40))
 		)
 	]);
+	// Two independent copies for “一键补全” and “仅补转写”. The synthetic server's limit is 120 s.
+	for (const prefix of ["full", "only"]) {
+		const rows = ["history", "long", "minutes", "resume", "save"];
+		const times = ["15:00", "16:39", "16:51", "17:31", "19:47"];
+		const note = ["# 会议日记", ...rows.map((key, index) => times[index] + " ![[" + prefix + "-" + key + ".wav]]"),
+			"重复引用 [[" + prefix + "-minutes.wav]]", ""];
+		await writeFile(path.join(vault, prefix + "-2026-12-11.md"), note.join("\n\n"));
+		for (const [index, key] of rows.entries()) {
+			await writeFile(path.join(vault, prefix + "-" + key + ".wav"),
+				createSyntheticWav(520 + index * 40 + (prefix === "only" ? 200 : 0), ["long", "resume"].includes(key) ? 128 : 0.5));
+		}
+	}
 	const vaultId = createHash("sha256").update(vault).digest("hex").slice(0, 16);
 	await writeFile(
 		path.join(profileDir, "obsidian.json"),
@@ -376,7 +421,7 @@ async function openNote(page, notePath) {
 }
 
 async function openEditorMenu(page) {
-	return page.evaluate((expectedTitle) => {
+	return page.evaluate(({ expectedTitle, checkTitle, id }) => {
 		const view = window.app.workspace.activeLeaf?.view;
 		if (!view?.editor) {
 			throw new Error("当前活动视图不是 Markdown 编辑器");
@@ -430,11 +475,17 @@ async function openEditorMenu(page) {
 		if (matches.some((item) => item.icon !== "audio-lines" || typeof item.onClick !== "function")) {
 			throw new Error("右键菜单项的图标或点击回调不正确");
 		}
+		const checkItems = items.filter(item => item.title === checkTitle);
+		const command = window.app.commands.commands[id + ":check-recordings-in-current-note"];
+		if (checkItems.length !== matches.length || checkItems.some(item => item.icon !== "list-checks" ||
+			typeof item.onClick !== "function") || Boolean(command) !== (matches.length === 1)) {
+			throw new Error("检查并补全录音的入口注册、清理或菜单数量异常");
+		}
 		return matches.length;
-	}, menuTitle);
+	}, { expectedTitle: menuTitle, checkTitle: checkMenuTitle, id: pluginId });
 }
 
-async function clickTranscriptionMenuItem(page) {
+async function clickTranscriptionMenuItem(page, title = menuTitle) {
 	await page.evaluate((expectedTitle) => {
 		// 菜单回调在 CDP 中直接调用，不会产生真实的 Electron 焦点事件；显式模拟用户
 		// 在编辑器窗口点击，保证 Obsidian Modal 挂载到当前受测窗口而非旧设置 popout。
@@ -446,7 +497,7 @@ async function clickTranscriptionMenuItem(page) {
 		}
 		globalThis.__echoNotesEditorMenuClickPromise = Promise.resolve(matches[0].onClick());
 		return true;
-	}, menuTitle);
+	}, title);
 }
 
 async function waitForNotice(page, text) {
@@ -495,6 +546,251 @@ async function inspectSuccessfulTranscription(page, audioPath, minimumLinks) {
 		};
 	}, { id: pluginId, targetPath: audioPath, expectedLinks: minimumLinks });
 }
+
+async function verifyRateConfirmation(page) {
+	const view = page.viewportSize() ?? await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+	const modal = page.locator(".echo-notes-asr-billing");
+	// Exercise the real confirmation dialog with a fixed clock and a synthetic plan.
+	// This fixture invokes only the billing guard. It never creates a Provider or reads audio.
+	await page.evaluate(id => {
+		const plugin = window.app.plugins.plugins[id];
+		const original = plugin.settings;
+		window.activeWindow = window;
+		globalThis.__restoreRateSettings = () => { plugin.settings = original; };
+		const config = {
+			...original.offlineTranscription, provider: "siliconflow", baseUrl: "https://api.siliconflow.cn",
+			model: "XingChenAGI/XingChenASR-Diarize-V3.0"
+		};
+		plugin.settings = {
+			...original, offlineTranscription: config,
+			dualModelProofreading: { ...original.dualModelProofreading, enabled: true, auxiliaryModel: "Qwen/Qwen3-ASR-1.7B" }
+		};
+		const file = { name: "fee.wav", path: "fee.wav", stat: { mtime: 1, size: 2 } };
+		const billing = plugin.billingFor(config, [{ file, durationSeconds: 5400 }], true);
+		billing.now = () => Date.parse("2026-12-14T00:00:00+08:00");
+		globalThis.__echoNotesRatePromise = billing.input("primary").siliconFlowBilling.authorize({
+			file, baseUrl: config.baseUrl, model: config.model, startSeconds: 0, totalSeconds: 5400
+		}).then(() => false, error => error.name === "SiliconFlowBillingError" && error.message.includes("费用待确认"));
+	}, pluginId);
+	try {
+		await modal.waitFor({ state: "visible", timeout: 6000 });
+		const quote = await modal.innerText();
+		assert(["主模型", "辅助模型", "¥2.0952", "重试", "AI 分析另计"].every(text => quote.includes(text)), "双模型计费提示缺失");
+		assert(!await modal.getByRole("checkbox").isChecked(), "费用授权不得默认记住");
+		await page.setViewportSize({ width: 375, height: 812 });
+		const narrow = await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1 &&
+			Array.from(el.querySelectorAll("button")).every(btn => btn.getBoundingClientRect().height >= 44));
+		assert(narrow, "窄屏确认费用弹窗横向溢出或按钮过小");
+		await page.locator(".echo-notes-asr-billing-dialog").screenshot({ path: path.join(outputDir, "billing-375.png") });
+		await page.keyboard.press("Escape");
+		await modal.waitFor({ state: "hidden", timeout: 6000 });
+		assert(await page.evaluate(() => globalThis.__echoNotesRatePromise), "Esc 关闭计费确认没有取消授权");
+		return { estimatedCny: 2.0952, cancelWithEscape: true, narrow };
+	} finally {
+		await page.evaluate(() => globalThis.__restoreRateSettings());
+		await page.setViewportSize(view);
+	}
+}
+
+
+async function verifyRecordingCompletion(page, mock, originalPath) {
+	// A failed attempt must leave both manually edited body and user notes byte-identical.
+	mock.failNext(400);
+	const protectedBody = await page.evaluate(async ({ id, originalPath }) => {
+		const app = window.app;
+		const plugin = app.plugins.plugins[id];
+		const file = app.vault.getAbstractFileByPath(originalPath);
+		const before = await app.vault.process(file, text => text.replace("本地模拟转写 1", "人工校改第一场") + "\n批注：保留此处。\n");
+		if (!before.includes("人工校改第一场")) throw new Error("测试稿件缺少人工校改标记");
+		const result = await plugin.processAudioToTranscript(app.vault.getAbstractFileByPath("single.wav"),
+			app.vault.getAbstractFileByPath("single.md"), { forceTranscription: true });
+		const hash = async text => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
+			new TextEncoder().encode(text))), x => x.toString(16).padStart(2, "0")).join("");
+		return { eligible: Boolean(result?.analysisEligible), before: await hash(before), after: await hash(await app.vault.read(file)) };
+	}, { id: pluginId, originalPath });
+	assert(!protectedBody.eligible && protectedBody.before === protectedBody.after && mock.calls.length === 5,
+		"失败重转覆盖了旧稿、批注或触发重复请求");
+	await openNote(page, originalPath);
+	const card = page.locator(".workspace-leaf.mod-active .echo-notes-transcript-status");
+	await card.filter({ hasText: "重新转写失败 · 已保留原稿" }).waitFor({ state: "visible", timeout: workflowTimeoutMs });
+	assert(!/正在转写/.test(await card.innerText()) && await card.getByRole("button", { name: "历史版本" }).isVisible(),
+		"失败重转后稿顶状态或历史入口异常");
+	await openNote(page, "empty.md");
+	await page.evaluate(({ id, baseUrl }) => {
+		const plugin = window.app.plugins.plugins[id];
+		const template = plugin.settings.analysisTemplates.find(t => t.id === "work-minutes");
+		if (!template) throw new Error("未找到隔离验收用的纪要模板");
+		const settings = plugin.settings;
+		const originalKey = plugin.getAnalysisApiKey;
+		globalThis.__restoreCompletionSettings = async () => {
+			plugin.settings = settings;
+			plugin.getAnalysisApiKey = originalKey;
+			plugin.refreshServices();
+			await plugin.saveSettings();
+		};
+		plugin.settings = {
+			...JSON.parse(JSON.stringify(settings)), analysisEnabled: true, analysisProvider: "custom-openai-compatible",
+			analysisBaseUrl: baseUrl + "/v1", analysisModel: "isolated-editor-summary", analysisLongTextEnabled: false,
+			analysisTemplates: [{ ...template, enabled: true }], defaultAnalysisTemplateId: template.id,
+			memoryEnabled: false, memoryInitialized: false, skipExistingTranscript: true, copyLanguage: "zh-CN",
+			autoTranscribeOnAudioCreated: false, autoTranscribeOnAudioLink: false, outputStrategy: "same-folder"
+		};
+		plugin.getAnalysisApiKey = () => "isolated-editor-local-key";
+		plugin.refreshServices();
+	}, { id: pluginId, baseUrl: mock.baseUrl });
+	try {
+		const full = await verifyDiaryCase(page, mock, "full");
+		const only = await verifyDiaryCase(page, mock, "only");
+		return { protectedBody, full, only };
+	} finally {
+		await page.evaluate(() => globalThis.__restoreCompletionSettings());
+	}
+}
+
+async function verifyDiaryCase(page, mock, prefix) {
+	const initialASR = mock.calls.length;
+	const initialAI = mock.analyses.length;
+	const note = prefix + "-2026-12-11.md";
+	// Prepare a verifiable legacy backup and placeholder, a split interrupted after one
+	// segment, and a failed publish where an already validated candidate survives.
+	const setup = await page.evaluate(async ({ id, prefix, note }) => {
+		const app = window.app;
+		const plugin = app.plugins.plugins[id];
+		const service = plugin.transcriptService;
+		const noteFile = app.vault.getAbstractFileByPath(note);
+		const audio = key => app.vault.getAbstractFileByPath(prefix + "-" + key + ".wav");
+		const model = "local-editor-menu-mock";
+		const generate = async key => service.writeSuccessTranscript(audio(key), noteFile, {
+			provider: "siliconflow", model, text: "客户培训会核对工作流程和议程安排。" + key
+		});
+		const failed = await service.writeFailedTranscript(audio("history"), noteFile, "siliconflow", model, "合成失败占位");
+		const placeholder = await app.vault.read(failed);
+		await service.beginAttempt(audio("history"));
+		const history = await generate("history");
+		await plugin.runAnalysisBatch(history, plugin.settings.analysisTemplates);
+		await app.vault.create(history.path.slice(0, -3) + ".backup-20261211-161200.md", await app.vault.read(history));
+		await app.vault.modify(history, placeholder);
+		const minutes = await generate("minutes");
+		const process = key => plugin.processAudioToTranscript(audio(key), noteFile, { forceTranscription: true });
+		await process("resume");
+		const originalProcess = app.vault.process;
+		let interrupted = false;
+		app.vault.process = function(file, callback, options) {
+			if (file.path === service.getTranscriptPath(audio("save"))) {
+				return originalProcess.call(this, file, text => {
+					const target = callback(text);
+					if (!interrupted && /^status: done/m.test(target)) {
+						interrupted = true;
+						throw new Error("模拟保存中断");
+					}
+					return target;
+				}, options);
+			}
+			return originalProcess.call(this, file, callback, options);
+		};
+		try { await process("save"); } finally { app.vault.process = originalProcess; }
+		return {
+			minutes: minutes.path, interrupted,
+			resumable: (await service.inspect(audio("resume"))).hasCheckpoint,
+			resumeStage: plugin.taskCenter.getTasks().find(t => t.targetPath === audio("resume").path)?.stage,
+			candidate: (await service.inspect(audio("save"))).history.some(v => v.kind === "candidate" && v.restorable)
+		};
+	}, { id: pluginId, prefix, note });
+	assert(setup.interrupted && setup.candidate && setup.resumable, "断点或保存失败样本准备未成功 " + JSON.stringify([setup, mock.calls.slice(initialASR)]));
+	mock.setAnalysisFailure(true);
+	await page.evaluate(async ({ id, minutes }) => {
+		const plugin = window.app.plugins.plugins[id];
+		await plugin.runAnalysisBatch(window.app.vault.getAbstractFileByPath(minutes), plugin.settings.analysisTemplates);
+	}, { id: pluginId, minutes: setup.minutes });
+	assert(mock.calls.length - initialASR === 4 && mock.analyses.slice(initialAI).join() === "200,401", "五场初始请求计数不符");
+	await openNote(page, setup.minutes);
+	const card = page.locator(".workspace-leaf.mod-active .echo-notes-transcript-status");
+	await card.filter({ hasText: "会议纪要生成失败" }).waitFor({ state: "visible", timeout: workflowTimeoutMs });
+	assert(await card.getByRole("button", { name: "修改配置" }).isVisible() && !/\b401\b/.test(await card.innerText()),
+		"稿顶未正确呈现 AI 认证失败");
+	await openNote(page, note);
+	const modal = page.locator(".echo-notes-recording-check").first();
+	const rows = modal.locator(".echo-notes-check-row");
+	const summary = modal.locator(".echo-notes-check-summary");
+	const button = name => modal.getByRole("button", { name, exact: true });
+	const sequence = [];
+	const expectTotals = async (transcripts, done) => {
+		const expected = new RegExp("已完整\\s+" + done + "\\s*/\\s*5\\s+转写 " + transcripts + "/5\\s+纪要 " + done + "/5");
+		await summary.filter({ hasText: expected }).waitFor({ state: "visible", timeout: workflowTimeoutMs });
+		assert(await rows.count() === 5, "清单未按音频去重");
+		sequence.push({ transcripts, done });
+	};
+	const open = async () => {
+		assert(await openEditorMenu(page) === 1, "清单入口未保留原转写菜单");
+		await clickTranscriptionMenuItem(page, checkMenuTitle);
+	};
+	const scan = async (transcripts, done) => {
+		const before = [mock.calls.length, mock.analyses.length];
+		await page.evaluate(() => {
+			const vault = window.app.vault;
+			let writes = 0;
+			const events = ["modify", "create", "delete", "rename"].map(type => vault.on(type, () => writes++));
+			globalThis.__endRecordingCheck = () => { events.forEach(e => vault.offref(e)); return writes; };
+		});
+		await open();
+		await expectTotals(transcripts, done);
+		const writes = await page.evaluate(() => globalThis.__endRecordingCheck());
+		assert(writes === 0 && mock.calls.length === before[0] && mock.analyses.length === before[1], "只读检查产生额外请求或写入");
+	};
+	const close = async () => {
+		await button("取消").click();
+		await modal.waitFor({ state: "detached" });
+	};
+	const restore = async (index, name) => {
+		await rows.nth(index).getByRole("button", { name: "查看历史" }).click();
+		const versions = page.locator(".echo-notes-recording-check").filter({ hasText: "历史转写版本" });
+		const panel = versions.locator(".modal-content > details").filter({ has: page.getByRole("button", { name, includeHidden: true }) }).first();
+		await panel.locator("summary").first().click();
+		await panel.getByRole("button", { name }).click();
+		await versions.waitFor({ state: "detached" });
+	};
+	const execute = async (name, count) => {
+		await button(name).click();
+		assert(await modal.locator("li").count() === count, "核对清单包含非预期项：" + name);
+		if (name === "仅补纪要") assert((await modal.innerText()).includes("不重新上传音频"), "仅补纪要缺少上传说明");
+		else assert((await modal.innerText()).includes("从已保存进度继续"), "未提示断点续转");
+		await button("开始处理").click();
+		await summary.waitFor({ state: "visible", timeout: workflowTimeoutMs });
+	};
+	await scan(1, 0);
+	assert(await rows.nth(2).getByText("生成失败", { exact: true }).isVisible(), "分析失败未在清单呈现");
+	assert(await rows.nth(3).getByRole("button", { name: "断点续转" }).isVisible(), "未识别断点");
+	await close();
+	await scan(1, 0);
+	await restore(0, "恢复此版本");
+	await expectTotals(2, 1);
+	await execute("仅补纪要", 1);
+	await expectTotals(2, 1);
+	assert(mock.analyses.at(-1) === 401 && mock.analyses.length === initialAI + 3, "模拟分析认证失败未如实保留");
+	mock.setAnalysisFailure(false);
+	await execute("仅补纪要", 1);
+	await expectTotals(2, 2);
+	assert(mock.calls.length === initialASR + 4 && mock.analyses.length === initialAI + 4, "恢复版本或补纪要重新调用转写");
+	await restore(4, "应用新稿");
+	await expectTotals(3, 2);
+	assert(mock.calls.length === initialASR + 4 && mock.analyses.length === initialAI + 4, "重试保存重新调用推理");
+	const only = prefix === "only";
+	await execute(only ? "仅补转写" : "一键补全", only ? 2 : 3);
+	await expectTotals(5, only ? 2 : 5);
+	const requests = mock.calls.slice(initialASR + 4);
+	const countSegment = key => requests.filter(call => call.sample === prefix + "-" + key + ".wav" && call.status === 200).length;
+	assert(requests.length === 4 && requests.filter(c => c.status === 413).length === 1 &&
+		["long.segment-01", "long.segment-02", "resume.segment-02"].every(name => countSegment(name) === 1),
+		"分段补转或断点续转推理次数不符 " + JSON.stringify(requests));
+	assert(mock.analyses.length === initialAI + (only ? 4 : 7), "纪要生成次数异常");
+	await close();
+	await scan(5, only ? 2 : 5);
+	assert(await button("仅补转写").isDisabled() && (only || await button("一键补全").isDisabled()), "复查仍允许重复补转");
+	await close();
+	await openNote(page, "empty.md");
+	return { sequence, newAsrRequests: requests.length, reusedSegments: 1, newMinutes: only ? 0 : 3, recheckRequests: 0 };
+}
+
 
 async function stopChild(child) {
 	if (!child || child.exitCode !== null || child.signalCode !== null) {
@@ -556,6 +852,7 @@ try {
 	await ensurePluginLoaded(page);
 	await closeStartupModals(page);
 	await configurePlugin(page, transcriptionMock.baseUrl);
+	const billing = await verifyRateConfirmation(page);
 	const runtimeVersion = await page.evaluate((id) => window.app.plugins.manifests[id]?.version ?? null, pluginId);
 	assert(runtimeVersion === manifest.version, `宿主插件版本不匹配：${runtimeVersion ?? "未找到"}`);
 
@@ -658,6 +955,8 @@ try {
 	const failureTask = await page.evaluate((id) => window.app.plugins.plugins[id].taskCenter.getTasks()
 		.find((task) => task.targetPath === "failure.wav"), pluginId);
 	assert(failureTask?.status === "failed" && failureTask.error, "本地 mock 失败未记录到任务中心");
+	assert(transcriptionMock.calls.length === 4, "原转写入口请求次数异常");
+	const recordingCompletion = await verifyRecordingCompletion(page, transcriptionMock, singleResult.transcriptPath);
 
 	await page.evaluate(async (id) => {
 		await window.app.plugins.disablePlugin(id);
@@ -677,7 +976,7 @@ try {
 
 	const localOpenAI = await verifyLocalOpenAIChain(page);
 	const realLocalMLX = await verifyRealLocalMLXChain(page, isolated.vault, outputDir);
-	assert(transcriptionMock.calls.length === 4, `本地转写 mock 请求数量不正确：${transcriptionMock.calls.length}`);
+	assert(transcriptionMock.calls.length === 21, `本地转写 mock 请求数量不正确：${transcriptionMock.calls.length}`);
 	assert(transcriptionMock.calls.every((call) => call.local && call.multipart), "转写验收出现非本机或非 multipart 请求");
 	assert(pageErrors.length === 0, `右键菜单验收出现运行时错误：${pageErrors.join(" | ")}`);
 	const summary = {
@@ -697,6 +996,8 @@ try {
 			singleAudio: true,
 			multipleAudio: true,
 			failureTask: true,
+			recordingCompletion,
+			billing,
 			listenerCleanup: true,
 			runtimeErrors: pageErrors.length
 		},

@@ -28,6 +28,7 @@ export interface TranscriptTemplateInput {
 	transcriptPath: string;
 	sourceNote?: TFile;
 	result: TranscriptionResult;
+	proofreading?: string;
 	copyLanguage: CopyLanguage;
 	speakerLabelStyle?: AgentPlanSpeakerLabelStyle;
 }
@@ -91,7 +92,7 @@ export function renderTranscriptTemplate(input: TranscriptTemplateInput): string
 		...renderSourceInfo(copy, sourceAudioLink, sourceNoteLink),
 		`# ${formatTranscriptTitle(copy, title)}`,
 		"",
-		renderTranscriptionBody(
+		input.proofreading ?? renderTranscriptionBody(
 			input.result,
 			input.copyLanguage,
 			input.speakerLabelStyle ?? "speaker-with-time"

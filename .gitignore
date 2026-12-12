@@ -9,3 +9,4 @@ output/playwright/
 .local-test-data/
 
 output/verification/
+output/moss-test/

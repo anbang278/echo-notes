@@ -41,7 +41,7 @@ def open_memmap(path: Path, samples: int) -> np.memmap:
 
 def decode_to_disk(source: Path, work_dir: Path, *, max_duration_seconds: int,
                    progress=None, cancel=None, stall_timeout: float = 120.0,
-                   hard_timeout: float = 1800.0) -> DecodedAudio:
+                   hard_timeout: float = 1800.0, strict_local: bool = False) -> DecodedAudio:
     """Decode `source` to `work_dir/decoded.f32le`; fail on stall or overrun.
 
     ffmpeg counts samples; one extra sample beyond the duration limit means
@@ -59,7 +59,10 @@ def decode_to_disk(source: Path, work_dir: Path, *, max_duration_seconds: int,
     disk_quota = 4 * 1024 ** 3
     reserve = 64 * 1024 ** 2
     source_bytes = source.stat().st_size
-    command = [FFMPEG, "-nostdin", "-v", "error", "-i", str(source),
+    # Explicit demuxers exclude remote and nested playlist inputs from the MOSS jobs API.
+    restricted = ["-xerror", "-protocol_whitelist", "file",
+                  "-format_whitelist", "wav,mp3,mov,mp4,m4a,3gp,3g2,mj2,aac,matroska,webm,ogg,flac"] if strict_local else []
+    command = [FFMPEG, "-nostdin", "-v", "error", *restricted, "-i", str(source),
                "-map", "0:a:0", "-ac", "1", "-ar", str(SR),
                "-f", "f32le", "pipe:1"]
     try:

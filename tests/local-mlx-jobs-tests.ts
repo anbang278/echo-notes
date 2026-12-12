@@ -397,3 +397,122 @@ test("configuration changes have a dedicated error and never delete the old task
 		(error: unknown) => error instanceof Error && "code" in error && error.code === "local_configuration_changed");
 	assert.equal(h.calls.length, 0);
 });
+
+import { readLocalAudioDuration } from "../src/providers/local-audio-duration";
+import { MOSS_MODEL } from "../src/providers/local-mlx-result";
+import { pauseLocalMlxTask } from "../src/providers/local-mlx-jobs";
+import { parseLocalTask, formatLocalProgress } from "../src/providers/local-task-lifecycle";
+
+const mossOrigin = "http://127.0.0.1:18083";
+const mossId = "a".repeat(64);
+const mossWire = { ...capsWire, service: "echonotes-moss-asr", models: [MOSS_MODEL], recovery_id: mossId,
+	request_lookup: true, model_capabilities: { [MOSS_MODEL]: { max_window_seconds: 1800, can_pause: true, auto_segment: true } } };
+
+test("MOSS requires the exact signed-in jobs endpoint and rejects mismatched identities", async () => {
+	assert.equal(isEligibleLocalMlxEndpoint(mossOrigin + "/v1"), true);
+	assert.equal(isEligibleLocalMlxEndpoint("http://127.0.0.1:18082/v1"), false);
+	const probe = (overrides = {}, status = 200) => new LocalMlxCapabilityCache().probe({
+		async request() { return reply(status, { ...mossWire, ...overrides }); }
+	}, mossOrigin, MOSS_MODEL);
+	const result = await probe();
+	assert.equal(result?.recoveryId, mossId);
+	assert.equal(result?.canPause, true);
+	assert.equal(result?.maxWindowSeconds, 1800);
+	for (const override of [{ recovery_id: "" }, { protocol: 2 }, { service: capsWire.service }, { model_capabilities: {} }]) {
+		assert.equal(await probe(override), null);
+	}
+	await assert.rejects(probe({}, 401), /认证失败/);
+});
+
+test("MOSS separate schema accepts six speakers and rejects missing or corrupted spans", () => {
+	const segments = Array.from({ length: 6 }, (_, n) => ({ speaker_id: "S" + n, start: n, end: n + 1, text: "内容" + n }));
+	const payload = { model: MOSS_MODEL, complete: true, coverage: [[0, 32000], [32000, 96000]], duration: 6,
+		segments, text: segments.map(s => s.text).join("\n"), warnings: [{ at: 3, code: "speaker" }] };
+	const parsed = parseLocalMlxResult(payload, MOSS_MODEL);
+	assert.equal(parsed.utterances?.at(-1)?.speakerId, "S5");
+	assert.match(parsed.qualityWarnings![0], /0:03.*核对/);
+	const missing = { ...payload, segments: segments.slice(2), text: segments.slice(2).map(s => s.text).join("\n") };
+	assert.throws(() => parseLocalMlxResult(missing, MOSS_MODEL));
+	assert.equal(parseLocalMlxResult({ ...missing, silent_windows: [0] }, MOSS_MODEL).utterances?.length, 4);
+	for (const override of [{ complete: false }, { text: "截断" }, { coverage: [[0, 100]] }, { coverage: [[0, 100], [101, 96000]] },
+		{ segments: [...segments].reverse() }, { warnings: [{ code: "echo", at: 0 }] }]) {
+		assert.throws(() => parseLocalMlxResult({ ...payload, ...override }, MOSS_MODEL));
+	}
+	assert.throws(() => parseLocalMlxResult(payload, LOCAL_OPENAI_DIARIZATION_MODEL));
+});
+
+test("MOSS pause applies only to the active instance and preserves verified progress", async () => {
+	const h = harness();
+	const first = await runLocalMlxJob(file(1024), config, deps(h.http));
+	const task: LocalTranscriptionTaskResume = { ...first.localTask, model: MOSS_MODEL, origin: mossOrigin, phase: "transcribing",
+		recoveryId: mossId, processedSeconds: 3600, totalSeconds: 5400, completedSegments: 3, totalSegments: 5 };
+	assert.deepEqual(parseLocalTask(task), task);
+	assert.equal(parseLocalTask({ ...task, recoveryId: undefined }), undefined);
+	assert.equal(formatLocalProgress({ type: "local-asr-progress", ...task }), "转写音频 67% · 3/5 段");
+	let calls = 0;
+	const http: LocalLoopbackHttp = { async request(url, init) {
+		if (url.endsWith("/capabilities")) return reply(200, mossWire);
+		assert.equal(init.method, "POST");
+		assert.equal(init.headers?.["X-Instance-Id"], task.instanceId);
+		assert.ok(url.endsWith("/pause"));
+		calls++;
+		return reply(200, { ...h.status(), client_request_id: task.clientRequestId, recovery_id: mossId, state: "pausing" });
+	} };
+	assert.equal((await pauseLocalMlxTask(http, task)).task.phase, "pausing");
+	assert.equal((await pauseLocalMlxTask(http, { ...task, instanceId: "other" })).confirmed, false);
+	assert.equal(calls, 1);
+});
+
+test("read PCM and M4A durations with bounded metadata reads even after large media atoms", async () => {
+	async function duration(buf: Buffer) {
+		const handle = await files(buf.length).openVaultFile("audio");
+		handle.readRange = async (start, count) => {
+			assert.ok(count <= 48);
+			return buf.subarray(start, start + count);
+		};
+		return readLocalAudioDuration(handle);
+	}
+	const wav = Buffer.alloc(44 + 32000);
+	wav.write("RIFF"); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20);
+	wav.writeUInt32LE(16000, 24); wav.writeUInt16LE(2, 32); wav.write("data", 36); wav.writeUInt32LE(32000, 40);
+	assert.equal(await duration(wav), 1);
+	assert.equal(await duration(wav.subarray(0, 40)), undefined);
+	const mp4 = Buffer.alloc(1024 * 1024 + 44);
+	mp4.writeUInt32BE(16); mp4.write("ftyp", 4);
+	mp4.writeUInt32BE(1024 * 1024 - 16, 16); mp4.write("mdat", 20);
+	const moov = mp4.subarray(1024 * 1024);
+	moov.writeUInt32BE(44); moov.write("moov", 4); moov.writeUInt32BE(36, 8); moov.write("mvhd", 12);
+	moov.writeUInt32BE(1000, 28); moov.writeUInt32BE(1800001, 32);
+	assert.equal(await duration(mp4), 1800.001);
+	assert.equal(await duration(mp4.subarray(0, 1024 * 1024+10)), undefined);
+});
+
+test("MOSS rebinds cleanup only after request lookup and cannot delete a stale handle", async () => {
+	const h = harness();
+	const first = await runLocalMlxJob(file(1024), config, deps(h.http));
+	const task = { ...first.localTask, origin: mossOrigin, model: MOSS_MODEL, recoveryId: mossId };
+	let deletes = 0;
+	let job = task.jobId;
+	const http: LocalLoopbackHttp = { async request(url, init) {
+		if (url.endsWith("/capabilities")) return reply(200, { ...mossWire, instance_id: "instance-2" });
+		assert.equal(init.headers?.["X-Instance-Id"], "instance-2");
+		assert.equal(url.endsWith("/job-1"), false);
+		if (init.method === "DELETE") { deletes++; return reply(204); }
+		return reply(200, { ...h.status(), instance_id: "instance-2", job_id: job, client_request_id: task.clientRequestId,
+			recovery_id: mossId, segment: { completed: 2, total: 2 }, processed_seconds: 3600, duration_seconds: 3600 });
+	} };
+	assert.equal((await acknowledgeLocalMlxResult(http, task)).confirmed, false);
+	assert.equal(deletes, 0);
+	job = "rebound";
+	assert.equal((await acknowledgeLocalMlxResult(http, task)).confirmed, true);
+	assert.equal(deletes, 1);
+});
+
+test("manual retry of a failed non-resumable service job creates one fresh request", async () => {
+	const first = await runLocalMlxJob(file(1024), config, deps(harness().http));
+	const retry = harness();
+	const outcome = await runLocalMlxJob(file(1024), config, { ...deps(retry.http),
+		checkpoint: { ...first.localTask, phase: "failed" } });
+	assert.equal(retry.creations, 1);
+	assert.notEqual(outcome.localTask.clientRequestId, first.localTask.clientRequestId);
+});
