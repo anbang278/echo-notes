@@ -724,18 +724,39 @@ async function verifyDiaryCase(page, mock, prefix) {
 		assert(await openEditorMenu(page) === 1, "清单入口未保留原转写菜单");
 		await clickTranscriptionMenuItem(page, checkMenuTitle);
 	};
+	// Preparing the diary writes fixtures and schedules the workspace's 350 ms projection
+	// refresh. Let those writes settle before measuring the first read and the post-repair
+	// read. The two consecutive initial scans still run back to back with no intervening wait.
+	const settleFixtureWrites = async () => {
+		await page.evaluate(async id => {
+			const vault = window.app.vault;
+			const workspace = window.app.plugins.plugins[id].meetingWorkspace;
+			const start = performance.now();
+			let last = start;
+			const refs = ["modify", "create", "delete", "rename"].map(type => vault.on(type, () => { last = performance.now(); }));
+			try {
+				while (performance.now() - last < 550 || workspace.refreshTimer != null) {
+					if (performance.now() - start > 10_000) throw new Error("制作测试笔记后仍有持续写入");
+					await new Promise(resolve => setTimeout(resolve, 50));
+				}
+			} finally { refs.forEach(ref => vault.offref(ref)); }
+		}, pluginId);
+	};
 	const scan = async (transcripts, done) => {
 		const before = [mock.calls.length, mock.analyses.length];
 		await page.evaluate(() => {
 			const vault = window.app.vault;
-			let writes = 0;
-			const events = ["modify", "create", "delete", "rename"].map(type => vault.on(type, () => writes++));
+			const writes = [];
+			const events = ["modify", "create", "delete", "rename"].map(type => vault.on(type, file => writes.push([type, file.path])));
 			globalThis.__endRecordingCheck = () => { events.forEach(e => vault.offref(e)); return writes; };
 		});
 		await open();
 		await expectTotals(transcripts, done);
+		// Include a whole projection refresh cycle in the read-only assertion.
+		await page.waitForTimeout(450);
 		const writes = await page.evaluate(() => globalThis.__endRecordingCheck());
-		assert(writes === 0 && mock.calls.length === before[0] && mock.analyses.length === before[1], "只读检查产生额外请求或写入");
+		const asr = mock.calls.length - before[0], ai = mock.analyses.length - before[1];
+		assert(writes.length === 0 && asr === 0 && ai === 0, "只读检查产生额外请求或写入 " + JSON.stringify({ writes, asr, ai }));
 	};
 	const close = async () => {
 		await button("取消").click();
@@ -757,6 +778,7 @@ async function verifyDiaryCase(page, mock, prefix) {
 		await button("开始处理").click();
 		await summary.waitFor({ state: "visible", timeout: workflowTimeoutMs });
 	};
+	await settleFixtureWrites();
 	await scan(1, 0);
 	assert(await rows.nth(2).getByText("生成失败", { exact: true }).isVisible(), "分析失败未在清单呈现");
 	assert(await rows.nth(3).getByRole("button", { name: "断点续转" }).isVisible(), "未识别断点");
@@ -784,6 +806,7 @@ async function verifyDiaryCase(page, mock, prefix) {
 		"分段补转或断点续转推理次数不符 " + JSON.stringify(requests));
 	assert(mock.analyses.length === initialAI + (only ? 4 : 7), "纪要生成次数异常");
 	await close();
+	await settleFixtureWrites();
 	await scan(5, only ? 2 : 5);
 	assert(await button("仅补转写").isDisabled() && (only || await button("一键补全").isDisabled()), "复查仍允许重复补转");
 	await close();
