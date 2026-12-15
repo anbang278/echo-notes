@@ -29,6 +29,8 @@ export interface EchoNotesTaskRetry {
 	label: string;
 	run: () => Promise<void> | void;
 	allowWhileRunning?: boolean;
+	/** Runtime only. A decision on a different historical version must not discard a pending local save. */
+	meetingSenseCandidateId?: string;
 }
 
 export interface TranscriptBacklinkSummary {
@@ -59,6 +61,8 @@ export interface EchoNotesTask {
 	bytes?: number;
 	queuedLocal?: LocalQueueEntry;
 	resultUnknown?: boolean;
+	/** Only the upload boundary is durable. A save closure never survives a reload. */
+	meetingSensePhase?: "checking" | "submitting" | "saving";
 	auxiliaryPending?: string;
 	templateIds?: string[];
 	processedSeconds?: number;
@@ -253,6 +257,18 @@ export function markInterruptedTasks(
 	now = Date.now()
 ): PersistedEchoNotesTask[] {
 	return tasks.map((task) => {
+		if (task.provider === "meetingsense" && (task.status === "running" || task.meetingSensePhase === "saving")) {
+			const checking = task.meetingSensePhase === "checking";
+			const saving = task.meetingSensePhase === "saving";
+			return {
+				...task, status: "failed", updatedAt: now, completedAt: now,
+				resultUnknown: !checking && !saving || undefined, meetingSensePhase: undefined,
+				stage: checking ? "检查中断，未上传音频" : saving ? "保存中断，请核对转写稿和历史版本" : "连接已中断，服务端结果未知",
+				error: checking ? "请核实内网配置后手动重试。" : saving
+					? "本次保存已中断，内存中的结果已释放。请先检查历史版本中的新稿，确认缺失后再重新上传。"
+					: "同步接口无法确认服务端是否仍在处理。请先核对，再决定是否手动重新上传。"
+			};
+		}
 		if (task.status === "running" && task.auxiliaryPending) return { ...task, status: "paused", stage: "主稿已保存，等待继续辅助稿" };
 		if (task.status === "running" && task.localTask && ["failed", "paused", "canceled"].includes(task.localTask.phase)) {
 			return { ...task, status: task.localTask.phase === "failed" ? "failed" : task.localTask.phase === "paused" ? "paused" : "cancelled",
@@ -364,6 +380,9 @@ function parsePersistedTask(value: unknown): PersistedEchoNotesTask | null {
 	assignOptionalNumber(task, "processedSeconds", value.processedSeconds);
 	assignOptionalNumber(task, "totalSeconds", value.totalSeconds);
 	if (value.resultUnknown === true) task.resultUnknown = true;
+	if (task.provider === "meetingsense") {
+		task.meetingSensePhase = readEnum(value.meetingSensePhase, ["checking", "submitting", "saving"] as const) ?? undefined;
+	}
 	if (typeof value.auxiliaryPending === "string") task.auxiliaryPending = value.auxiliaryPending.slice(0, 200);
 	if (Array.isArray(value.templateIds)) task.templateIds = value.templateIds.filter((id): id is string => typeof id === "string");
 	const entry = value.queuedLocal;
@@ -378,10 +397,10 @@ function parsePersistedTask(value: unknown): PersistedEchoNotesTask | null {
 		task.recovery = recovery;
 	}
 	const remoteTask = parseRemoteTask(value.remoteTask);
-	if (remoteTask) {
-		task.remoteTask = remoteTask;
+	if (task.provider !== "meetingsense") {
+		if (remoteTask) task.remoteTask = remoteTask;
+		task.localTask = parseLocalTask(value.localTask);
 	}
-	task.localTask = parseLocalTask(value.localTask);
 	const backlink = parseTranscriptBacklink(value.backlink);
 	if (backlink) {
 		task.backlink = backlink;

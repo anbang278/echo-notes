@@ -1,5 +1,6 @@
 import { isInsecureRemoteBaseUrl } from "../security/upload-preview";
-import type { TranscriptionConfig } from "../settings/settings";
+import { getMeetingSenseBaseUrl, isMeetingSenseKey, MEETINGSENSE_MODEL, normalizeMeetingSenseBaseUrl } from "../security/meetingsense-endpoint";
+import type { CopyLanguage, TranscriptionConfig } from "../settings/settings";
 import {
 	AGENTPLAN_ASYNC_BASE_URL,
 	MOSI_PLAIN_TRANSCRIPTION_MODEL,
@@ -30,6 +31,69 @@ export interface ProviderDiagnosticOptions {
 	isMobile?: boolean;
 	isFileSystemVault?: boolean;
 	usage?: "offline" | "realtime";
+	copyLanguage?: CopyLanguage;
+}
+
+export function validateMeetingSenseAddress(value: string, language: CopyLanguage = "zh"): string | undefined {
+	if (!normalizeMeetingSenseBaseUrl(value)) {
+		return language === "en"
+			? "Enter the company HTTPS address with no credentials, query, fragment or extra path."
+			: "请填写公司提供的 HTTPS 地址，仅允许 /v1 路径，不能包含账号、密码、查询参数或片段。";
+	}
+	if (!getMeetingSenseBaseUrl(value)) {
+		return language === "en"
+			? "This address is not approved on this device. Ask IT to check the allowed origins."
+			: "此设备尚未获准使用该地址。请联系管理员核对内网服务清单。";
+	}
+}
+
+export function validateMeetingSenseKey(value: string, language: CopyLanguage = "zh"): string | undefined {
+	if (value.trim() && !isMeetingSenseKey(value)) {
+		return language === "en" ? "Check your personal key." : "请检查个人密钥的格式。";
+	}
+}
+
+function diagnoseMeetingSense(
+	settings: TranscriptionConfig, apiKey: string, options: ProviderDiagnosticOptions
+): ProviderDiagnosticResult {
+	const en = options.copyLanguage === "en";
+	const items: ProviderDiagnosticItem[] = [];
+	if (options.isMobile || options.isFileSystemVault === false || options.usage === "realtime") {
+		items.push({
+			severity: "error",
+			title: en ? "Desktop offline transcription only" : "仅支持桌面离线转写",
+			detail: en ? "Select an existing recording in a local desktop Vault." : "请在桌面端的本地文件系统库中选择已有录音。"
+		});
+	}
+	const addressError = validateMeetingSenseAddress(settings.baseUrl, options.copyLanguage);
+	if (addressError) items.push({ severity: "error", title: en ? "Check Base URL" : "请检查 Base URL", detail: addressError });
+	const keyError = validateMeetingSenseKey(apiKey, options.copyLanguage);
+	if (keyError || !apiKey.trim()) {
+		items.push({
+			severity: "error",
+			title: en ? "Check your personal API Key" : "请检查个人 API Key",
+			detail: keyError ?? (en ? "Save the approved address, then enter your personal key for it." : "保存获准的内网地址后，填写管理员为你分配的个人密钥。")
+		});
+	}
+	if (settings.model !== MEETINGSENSE_MODEL || !["zh", "auto"].includes(settings.language)) {
+		items.push({
+			severity: "error",
+			title: en ? "Check model and language" : "请检查模型和语言",
+			detail: en ? `Use ${MEETINGSENSE_MODEL} with Chinese or automatic detection.` : `请使用 ${MEETINGSENSE_MODEL}，选择中文或自动识别。`
+		});
+	}
+	items.push({
+		severity: "info",
+		title: en ? "Local check only" : "仅检查本地配置",
+		detail: en
+			? "This check makes no requests. After confirmation, Echo Notes checks the model and sends the recording to the company service for automatic speaker separation."
+			: "自检不联网。确认上传后才会检查模型，并将整场录音发给公司内网服务，自动区分发言人。"
+	});
+	return {
+		providerLabel: en ? "MeetingSense (company intranet)" : PROVIDER_LABELS.meetingsense,
+		canAttemptTranscription: !items.some(item => item.severity === "error"),
+		items
+	};
 }
 
 export function diagnoseTranscriptionProviderSettings(
@@ -37,6 +101,7 @@ export function diagnoseTranscriptionProviderSettings(
 	apiKey: string,
 	options: ProviderDiagnosticOptions = {}
 ): ProviderDiagnosticResult {
+	if (settings.provider === "meetingsense") return diagnoseMeetingSense(settings, apiKey, options);
 	const items: ProviderDiagnosticItem[] = [];
 	const usage = options.usage ?? "offline";
 	const providerId = isProviderId(settings.provider) ? settings.provider : "aliyun-bailian";

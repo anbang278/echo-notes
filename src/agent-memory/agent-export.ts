@@ -1,3 +1,4 @@
+import { isMeetingSenseTranscript } from "../privacy/meetingsense";
 import type { EvidenceKind } from "../evidence/evidence-types";
 import { AgentMemoryError, type AgentAccessPolicy, type AgentCurrentPointer, type AgentGeneration, type AgentMemoryStorage, type AgentPublishInput } from "./agent-memory-types";
 import { agentJson, agentSha256, isWithinAgentRoots, normalizeAgentPath, normalizedSource, parseAgentJson } from "./agent-memory-utils";
@@ -21,6 +22,17 @@ export interface AgentGenerationComplete {
 	previousGenerationId: string | null;
 	sha256: string;
 	bytes: number;
+}
+
+/** Identify restricted meetings before applying the path grant. New sources may be outside a prior grant. */
+export function selectAgentSources<T extends { id: string; path: string }>(
+	documents: AgentPublishInput["documents"], meetings: readonly T[], allowed: (path: string) => boolean = () => true
+) {
+	const restricted = new Set(documents.filter(doc => isMeetingSenseTranscript(doc.content)).map(doc => doc.meetingId));
+	return {
+		documents: documents.filter(doc => !restricted.has(doc.meetingId) && allowed(doc.sourcePath)),
+		meetings: meetings.filter(meeting => !restricted.has(meeting.id) && allowed(meeting.path))
+	};
 }
 
 export class AgentExportPublisher {
@@ -74,6 +86,8 @@ export class AgentExportPublisher {
 		const currentText = await this.storage.read(this.currentPath);
 		const current = currentText === null ? null : parseAgentJson<AgentCurrentPointer>(currentText, this.currentPath);
 		validatePublishInput(input, policy);
+		// A general Vault export grant cannot authorize an intranet transcript or its companion metadata.
+		input = { ...input, ...selectAgentSources(input.documents, input.meetings) };
 		const authorityFiles = await collectAuthorityFiles(this.storage, input.authorityRoots, input.relationPath);
 		const metadataRevisions: Record<string, string> = {};
 		for (const item of [...input.meetings, ...input.projects]) {

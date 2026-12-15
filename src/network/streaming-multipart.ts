@@ -13,12 +13,16 @@ export interface StreamingMultipart {
 export function createStreamingMultipart(
 	handle: LocalVaultFileHandle,
 	source: LocalSourceIdentity,
-	options: { model: string; language: string; fileName: string; mediaType: string; signal?: AbortSignal }
+	options: {
+		model: string; language: string; fileName: string; mediaType: string; signal?: AbortSignal;
+		sendAutomaticLanguage?: boolean; responseFormat?: "json";
+	}
 ): StreamingMultipart {
 	const boundary = `----EchoNotes${crypto.randomUUID().replace(/-/g, "")}`;
 	const encoder = new TextEncoder();
 	const fields: Array<[string, string]> = [["model", options.model]];
-	if (options.language !== "auto" && options.language) fields.push(["language", options.language]);
+	if (options.language && (options.language !== "auto" || options.sendAutomaticLanguage)) fields.push(["language", options.language]);
+	if (options.responseFormat) fields.push(["response_format", options.responseFormat]);
 	const fileName = options.fileName.replace(/[\r\n"\\]/g, "_");
 	let header = fields.map(([name, value]) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`).join("");
 	header += `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fileName}"\r\nContent-Type: ${options.mediaType}\r\n\r\n`;

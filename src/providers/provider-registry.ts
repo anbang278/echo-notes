@@ -1,16 +1,16 @@
 import type { App } from "obsidian";
 import {
-	PROVIDER_DEFAULTS,
 	PROVIDER_LABELS,
 	type OfflineTranscriptionProviderId,
 	type TranscriptionConfig
 } from "../settings/settings";
 import { AliyunBailianQwenAsrProvider } from "./aliyun-bailian-provider";
 import { LocalOpenAICompatibleProvider } from "./local-openai-compatible-provider";
+import { MeetingSenseProvider } from "./meetingsense-provider";
 import { MosiTranscriptionProvider } from "./mosi-provider";
 import { OpenAICompatibleAudioProvider } from "./openai-compatible-provider";
 import { SiliconFlowTeleSpeechProvider } from "./siliconflow-provider";
-import type { TranscriptionProvider } from "./transcription-provider";
+import { TranscriptionError, type TranscriptionProvider } from "./transcription-provider";
 
 export function createTranscriptionProvider(
 	app: App,
@@ -18,6 +18,8 @@ export function createTranscriptionProvider(
 	apiKey: string
 ): TranscriptionProvider {
 	switch (settings.provider) {
+		case "meetingsense":
+			return new MeetingSenseProvider(app, settings, apiKey);
 		case "local-openai-compatible":
 			return new LocalOpenAICompatibleProvider(app, settings, apiKey);
 		case "aliyun-bailian":
@@ -36,13 +38,6 @@ export function createTranscriptionProvider(
 				PROVIDER_LABELS[settings.provider]
 			);
 		default:
-			return new AliyunBailianQwenAsrProvider(
-				app,
-				{
-					provider: "aliyun-bailian",
-					...PROVIDER_DEFAULTS["aliyun-bailian"]
-				},
-				apiKey
-			);
+			throw new TranscriptionError("api_error", "无法识别转写服务商，请在设置中重新选择。");
 	}
 }

@@ -1,4 +1,5 @@
 import { App, TFile } from "obsidian";
+import { assertTranscriptCanBeSent } from "../privacy/meetingsense";
 import {
 	DEFAULT_ANALYSIS_TEMPLATE_VERSION,
 	getLocalizedCopy,
@@ -44,6 +45,7 @@ export class AnalysisService {
 
 	async readTranscriptText(transcriptFile: TFile, templateId = ""): Promise<string> {
 		const content = await this.app.vault.read(transcriptFile);
+		assertTranscriptCanBeSent(content);
 		const body = formalBody(content);
 		const target = analysisTarget(content,templateId);
 		if (target === undefined || hasPendingEdits(this.app, transcriptFile, content)) {

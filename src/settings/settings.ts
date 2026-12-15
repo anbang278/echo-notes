@@ -6,6 +6,7 @@ import {
 } from "../analysis/openai-model-catalog";
 import { SILICONFLOW_DEFAULT_TRANSCRIPTION_MODEL_ID } from "../providers/siliconflow-model-catalog";
 import { normalizeSiliconFlowUpgradeNoticeDismissed } from "../providers/siliconflow-model-upgrade-policy";
+import { MEETINGSENSE_MODEL, normalizeMeetingSenseBaseUrl } from "../security/meetingsense-endpoint";
 import {
 	EMPTY_TASK_CENTER_STATE,
 	normalizeTaskCenterState,
@@ -28,7 +29,8 @@ export type OfflineTranscriptionProviderId =
 	| "mosi"
 	| "ollama"
 	| "lm-studio"
-	| "local-openai-compatible";
+	| "local-openai-compatible"
+	| "meetingsense";
 
 export type AnalysisProviderId =
 	| "siliconflow"
@@ -363,6 +365,11 @@ export const PROVIDER_DEFAULTS: Record<TranscriptionProviderId, Omit<Transcripti
 		model: LOCAL_OPENAI_TRANSCRIPTION_MODEL,
 		language: "auto",
 		localEnhancement: { hotwordEnhancementEnabled: false, contextEnhancementEnabled: false }
+	},
+	meetingsense: {
+		baseUrl: "",
+		model: MEETINGSENSE_MODEL,
+		language: "zh"
 	}
 };
 
@@ -396,7 +403,8 @@ export const OFFLINE_TRANSCRIPTION_PROVIDER_LABELS: Record<OfflineTranscriptionP
 	mosi: "MOSI（可选说话人分离）",
 	ollama: "Ollama",
 	"lm-studio": "LM Studio",
-	"local-openai-compatible": "本地模型（OpenAI 兼容）"
+	"local-openai-compatible": "本地模型（OpenAI 兼容）",
+	meetingsense: "MeetingSense（公司内网）"
 };
 
 export const PROVIDER_LABELS: Record<TranscriptionProviderId, string> = {
@@ -1328,38 +1336,41 @@ export function normalizeEchoNotesSettings(rawData: unknown): EchoNotesSettings 
 	const offlineDefaultModel = offlineProvider === "aliyun-bailian" && Object.keys(raw).length > 0
 		? ALIYUN_FILETRANS_V30_MODEL
 		: offlineDefaults.model;
-	settings.offlineTranscription = {
-		provider: offlineProvider,
-		baseUrl: shouldPreserveOfflineConfig
-			? normalizeConfigString(
-				nestedOffline.baseUrl,
-				legacyProvider === offlineProvider ? raw.baseUrl : undefined,
-				offlineDefaults.baseUrl
-			)
-			: offlineDefaults.baseUrl,
-		model:
-			offlineProvider === "mosi"
-				? getMosiTranscriptionModel(mosiSpeakerDiarizationEnabled)
-				: shouldPreserveOfflineConfig
-					? normalizeConfigString(
-							nestedOffline.model,
-							legacyProvider === offlineProvider ? raw.model : undefined,
-							offlineDefaultModel
-						)
-					: offlineDefaultModel,
-		language: shouldPreserveOfflineConfig
-			? normalizeConfigString(
-					nestedOffline.language,
-					legacyProvider === offlineProvider ? raw.language : undefined,
-					offlineDefaults.language
+	// This provider never existed in the legacy global configuration.
+	settings.offlineTranscription = offlineProvider === "meetingsense"
+		? normalizeOfflineProviderConfig(offlineProvider, nestedOffline, mosiSpeakerDiarizationEnabled)
+		: {
+			provider: offlineProvider,
+			baseUrl: shouldPreserveOfflineConfig
+				? normalizeConfigString(
+					nestedOffline.baseUrl,
+					legacyProvider === offlineProvider ? raw.baseUrl : undefined,
+					offlineDefaults.baseUrl
 				)
-			: offlineDefaults.language,
-		...(offlineProvider === "aliyun-bailian"
-			? { aliyunFiletrans: normalizeAliyunFiletransSettings(nestedOffline.aliyunFiletrans) }
-			: {}),
-		...(offlineProvider === "local-openai-compatible"
-			? { localEnhancement: normalizeLocalEnhancementSettings(nestedOffline.localEnhancement) } : {})
-	};
+				: offlineDefaults.baseUrl,
+			model:
+				offlineProvider === "mosi"
+					? getMosiTranscriptionModel(mosiSpeakerDiarizationEnabled)
+					: shouldPreserveOfflineConfig
+						? normalizeConfigString(
+								nestedOffline.model,
+								legacyProvider === offlineProvider ? raw.model : undefined,
+								offlineDefaultModel
+							)
+						: offlineDefaultModel,
+			language: shouldPreserveOfflineConfig
+				? normalizeConfigString(
+						nestedOffline.language,
+						legacyProvider === offlineProvider ? raw.language : undefined,
+						offlineDefaults.language
+					)
+				: offlineDefaults.language,
+			...(offlineProvider === "aliyun-bailian"
+				? { aliyunFiletrans: normalizeAliyunFiletransSettings(nestedOffline.aliyunFiletrans) }
+				: {}),
+			...(offlineProvider === "local-openai-compatible"
+				? { localEnhancement: normalizeLocalEnhancementSettings(nestedOffline.localEnhancement) } : {})
+		};
 	settings.offlineTranscriptionByProvider = normalizeOfflineTranscriptionProfiles(
 		raw.offlineTranscriptionByProvider,
 		settings.offlineTranscription,
@@ -1663,6 +1674,14 @@ function normalizeOfflineProviderConfig<Provider extends OfflineTranscriptionPro
 ): TranscriptionConfig<Provider> {
 	const raw = isRecord(value) ? value : {};
 	const defaults = getOfflineTranscriptionProviderDefaults(provider);
+	if (provider === "meetingsense") {
+		return {
+			provider,
+			baseUrl: typeof raw.baseUrl === "string" ? normalizeMeetingSenseBaseUrl(raw.baseUrl) ?? "" : "",
+			model: defaults.model,
+			language: normalizeTranscriptionLanguageForProvider(provider, typeof raw.language === "string" ? raw.language : "")
+		};
+	}
 	return {
 		provider,
 		baseUrl: normalizeConfigString(raw.baseUrl, undefined, defaults.baseUrl),
@@ -1718,6 +1737,7 @@ export function normalizeTranscriptionLanguageForProvider(
 	provider: TranscriptionProviderId,
 	language: string
 ): string {
+	if (provider === "meetingsense") return language.trim() === "auto" ? "auto" : "zh";
 	const normalized = language.trim() || "auto";
 	if (
 		provider === "volcengine-agentplan" &&

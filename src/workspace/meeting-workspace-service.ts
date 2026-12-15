@@ -4,7 +4,7 @@ import { createObsidianCatalogRepository } from "../obsidian/catalog-store";
 import type { CatalogRepository } from "../catalog/catalog-repository";
 import type { CatalogMigrationPlan, CatalogMigrationResult, CatalogSnapshot, MeetingRecord, RecordingRecord } from "../catalog/catalog-types";
 import { meetingDates } from "../catalog/catalog-time";
-import { AgentExportPublisher, MemoryReader, readMemoryProjection, type AgentMemoryStorage, type AgentAccessPolicy } from "../agent-memory";
+import { AgentExportPublisher, MemoryReader, readMemoryProjection, selectAgentSources, type AgentMemoryStorage, type AgentAccessPolicy } from "../agent-memory";
 import { createStableFingerprint, sanitizeMemoryFileName } from "../memory/memory-output";
 import { getMemoryRelationStorePath } from "../memory/memory-relation";
 import type { EvidenceKind, EvidenceMemory } from "../evidence";
@@ -269,14 +269,17 @@ export class MeetingWorkspaceService {
 	async setAgentAccess(enabled: boolean, sourceKinds: EvidenceKind[]): Promise<void> {
 		const publisher = await this.agentPublisher();
 		const snapshot = await this.snapshot();
+		const { meetings, documents } = enabled
+			? selectAgentSources(await this.documents(snapshot), snapshot.meetings)
+			: { meetings: [], documents: [] };
 		const allowedRoots = [...new Set([
 			this.catalog.paths.meetingsDir,
 			this.catalog.paths.projectsDir,
 			this.catalog.paths.memory.candidatesDir,
 			getMemoryRelationStorePath(this.catalog.paths.systemDir),
-			...snapshot.meetings.map((meeting) => meeting.path),
+			...meetings.map((meeting) => meeting.path),
 			...snapshot.projects.map((project) => project.path),
-			...snapshot.sources.map((source) => source.path)
+			...documents.map((source) => source.sourcePath)
 		])];
 		await publisher.setPolicy({ enabled, sourceKinds, allowedRoots });
 	}
@@ -299,9 +302,10 @@ export class MeetingWorkspaceService {
 		if (!policy?.enabled) throw new Error("只读导出尚未开启，请先选择允许范围。");
 		const snapshot = await this.snapshot();
 		const allowed = (path: string): boolean => policy.allowedRoots.some((root) => path === root || path.startsWith(`${root}/`));
+		const { meetings, documents } = selectAgentSources(await this.documents(snapshot), snapshot.meetings, allowed);
 		const generation = await publisher.publish({
-			documents: (await this.documents(snapshot)).filter((source) => allowed(source.sourcePath)),
-			meetings: snapshot.meetings.filter((meeting) => allowed(meeting.path)).map((meeting) => ({ id: meeting.id, path: meeting.path, sourceRevision: meeting.sourceRevision, title: meeting.title, projectIds: meeting.projectIds, time: meeting.time, date: meetingDates(meeting.time, this.timezone)[0] })),
+			documents,
+			meetings: meetings.map((meeting) => ({ id: meeting.id, path: meeting.path, sourceRevision: meeting.sourceRevision, title: meeting.title, projectIds: meeting.projectIds, time: meeting.time, date: meetingDates(meeting.time, this.timezone)[0] })),
 			projects: snapshot.projects.filter((project) => allowed(project.path)),
 			authorityRoots: [this.catalog.paths.memory.candidatesDir],
 			relationPath: getMemoryRelationStorePath(this.catalog.paths.systemDir)

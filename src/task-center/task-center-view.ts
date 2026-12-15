@@ -341,6 +341,9 @@ export class EchoNotesTaskCenterView extends ItemView {
 				void this.plugin.reviewMemoryCandidatePath(task.outputPath!);
 			});
 		}
+		if (task.provider === "meetingsense" && task.status === "running" && task.meetingSensePhase !== "saving") {
+			this.createTextAction(actionsEl, "square", "停止本地等待", () => this.plugin.stopMeetingSenseWait(task.id));
+		}
 		if (task.status === "running" && task.localTask?.recoveryId && task.localTask.phase === "transcribing") {
 			this.createTextAction(actionsEl, "pause", "暂停", () => { void this.plugin.pauseTaskCenterLocalTask(task.id); });
 		}

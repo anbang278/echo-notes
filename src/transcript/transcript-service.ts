@@ -1,4 +1,5 @@
 import { App, TFile, TFolder } from "obsidian";
+import { isMeetingSenseTranscript } from "../privacy/meetingsense";
 import type {
 	StreamingTranscriptionState,
 	TranscriptionResult,
@@ -57,6 +58,7 @@ export interface TranscriptInspection {
 	analyses: Record<string,AnalysisState>;
 	warnings: string[];
 	hasCheckpoint: boolean;
+	intranet?: boolean;
 	model?: string;
 }
 
@@ -68,6 +70,7 @@ interface Attempt {
 	signal?: AbortSignal;
 	realtime: boolean;
 	closed: boolean;
+	assertActive?: () => void;
 	durationSeconds?: number;
 }
 
@@ -152,6 +155,7 @@ export class TranscriptService {
 		// Old unmarked migrations created sibling backups. Do not enumerate the Vault or infer identity by name.
 		for (const backup of await this.legacyHistory(path,source)) history.push(backup);
 		return { file, status, model: fields?.model, analyses, history, warnings,
+			...(isMeetingSenseTranscript(content) ? { intranet: true } : {}),
 			hasCheckpoint: hasCheckpoint || validCheckpoint(content,source) };
 	}
 
@@ -208,6 +212,7 @@ export class TranscriptService {
 
 	private assertCurrent(audio: TFile, attempt: Attempt): void {
 		attempt.signal?.throwIfAborted();
+		attempt.assertActive?.();
 		if (this.attempts.get(audio) !== attempt || attempt.closed) throw new Error("转写任务已结束，本次结果未写入。");
 		if (audio.path !== attempt.source.path || this.app.vault.getAbstractFileByPath(audio.path) !== audio ||
 			(!attempt.realtime && (attempt.source.size !== audio.stat.size || attempt.source.mtime !== audio.stat.mtime))) {
@@ -332,6 +337,42 @@ export class TranscriptService {
 	private async finish(audio: TFile, sourceNote: TFile | undefined, result: TranscriptionResult,
 		session?: DualModelProofreadingSession): Promise<TFile> {
 		const attempt = await this.attemptFor(audio);
+		const sealed = await this.renderSuccess(audio,sourceNote,result,attempt,session);
+		const localRequestId = result.localTask?.clientRequestId;
+		return atTranscriptPath(this.app,attempt.path,() => this.commit(audio,attempt,sealed,session,{ localRequestId }));
+	}
+
+	/** Reuse the exact checked output and pre-upload baseline on a local save retry. No network callback is retained. */
+	async prepareMeetingSenseSave(audio: TFile, sourceNote: TFile | undefined, result: TranscriptionResult,
+		assertActive: () => void, onCandidate?: (id: string) => void): Promise<() => Promise<TFile>> {
+		const attempt = await this.attemptFor(audio);
+		this.assertCurrent(audio,attempt);
+		const baseline = attempt.baseline;
+		const sealed = await this.renderSuccess(audio,sourceNote,result,attempt);
+		let prepared: TranscriptEntry | undefined;
+		let saved = false;
+		return () => atTranscriptPath(this.app,attempt.path,async () => {
+			assertActive();
+			if (saved || this.attempts.get(audio) !== attempt) throw new Error("转写任务已结束，请核对当前稿件。");
+			attempt.assertActive = assertActive;
+			attempt.baseline = baseline;
+			attempt.closed = false;
+			try {
+				const file = await this.commit(audio,attempt,sealed,undefined,{
+					prepared, onCandidate: candidate => { prepared = candidate; onCandidate?.(candidate.id); }
+				});
+				saved = true;
+				return file;
+			} finally {
+				attempt.closed = true;
+				attempt.baseline = "";
+				attempt.assertActive = undefined;
+			}
+		});
+	}
+
+	private async renderSuccess(audio: TFile, sourceNote: TFile | undefined, result: TranscriptionResult,
+		attempt: Attempt, session?: DualModelProofreadingSession): Promise<string> {
 		const warnings = validateResult(result,attempt.durationSeconds);
 		const content = renderTranscriptTemplate({
 			app:this.app, audioFile:audio, transcriptPath:attempt.path, sourceNote, result,
@@ -340,8 +381,7 @@ export class TranscriptService {
 		});
 		const sealed = await sealGeneratedBlock(content,warnings,false,session);
 		if (!isRestorable(sealed)) throw new Error("转写正文为空或不完整，已保留原稿。");
-		const localRequestId = result.localTask?.clientRequestId;
-		return atTranscriptPath(this.app,attempt.path,() => this.commit(audio,attempt,sealed,session,{ localRequestId }));
+		return sealed;
 	}
 
 	/** An explicit "keep current" archives the candidate instead of silently deleting it. */
@@ -389,7 +429,7 @@ export class TranscriptService {
 
 	private async commit(audio: TFile, attempt: Attempt, content: string,
 		session: DualModelProofreadingSession | undefined,
-		options: { restoring?: boolean; localRequestId?: string; prepared?: TranscriptEntry }): Promise<TFile> {
+		options: { restoring?: boolean; localRequestId?: string; prepared?: TranscriptEntry; onCandidate?: (entry: TranscriptEntry) => void }): Promise<TFile> {
 		this.assertCurrent(audio,attempt);
 		const { restoring, localRequestId, prepared } = options;
 		const { path,file,baseline } = attempt;
@@ -401,6 +441,7 @@ export class TranscriptService {
 			kind:"candidate", content, session, localRequestId:prepared?.localRequestId ?? localRequestId, baseHash:await sha256(baseline),
 			targetHash:target ? await sha256(target) : undefined
 		});
+		options.onCandidate?.(candidate);
 		try {
 			if (!target || !isRestorable(target) ||
 				(file && (!attempt.realtime && !belongsTo(baseline,attempt.source) ||

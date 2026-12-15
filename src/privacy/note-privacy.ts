@@ -12,7 +12,8 @@ const PRIVATE_NOTE_TAGS = [
 ];
 
 export function shouldSkipAutomationForPrivateNote(markdown: string): boolean {
-	return hasPrivateFrontmatterFlag(markdown) || hasPrivateNoteTag(markdown);
+	const normalized = markdown.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+	return hasPrivateFrontmatterFlag(normalized) || hasPrivateNoteTag(normalized);
 }
 
 function hasPrivateFrontmatterFlag(markdown: string): boolean {
@@ -27,12 +28,12 @@ function hasPrivateFrontmatterFlag(markdown: string): boolean {
 			continue;
 		}
 
-		const key = line.slice(0, separatorIndex).trim();
+		const key = unquoteYamlScalar(line.slice(0, separatorIndex).trim());
 		if (!PRIVACY_FRONTMATTER_KEYS.includes(key)) {
 			continue;
 		}
 
-		return isTruthyYamlScalar(line.slice(separatorIndex + 1).trim());
+		if (isTruthyYamlScalar(line.slice(separatorIndex + 1).replace(/\s+#.*$/, "").trim())) return true;
 	}
 
 	return false;
@@ -58,18 +59,19 @@ function getFrontmatterTags(markdown: string): string[] {
 	for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
 		const line = lines[lineIndex];
 		const separatorIndex = line.indexOf(":");
-		if (separatorIndex === -1 || line.slice(0, separatorIndex).trim() !== "tags") {
+		if (separatorIndex === -1 || unquoteYamlScalar(line.slice(0, separatorIndex).trim()) !== "tags") {
 			continue;
 		}
 
-		const inlineValue = line.slice(separatorIndex + 1).trim();
+		const inlineValue = line.slice(separatorIndex + 1).trim().replace(/\s+#.*$/, "");
 		if (inlineValue) {
 			tags.push(...parseTagValue(inlineValue));
-			continue;
+			if (!inlineValue.startsWith("#")) continue;
 		}
 
 		for (let childIndex = lineIndex + 1; childIndex < lines.length; childIndex += 1) {
 			const childLine = lines[childIndex];
+			if (/^\s*(?:#|$)/.test(childLine)) continue;
 			const listMatch = childLine.match(/^\s*-\s+(.+)$/);
 			if (!listMatch) {
 				break;

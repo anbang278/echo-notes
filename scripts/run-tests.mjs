@@ -32,6 +32,10 @@ execFileSync(process.execPath, ["--test", ".tmp/openai-official-analysis-tests.m
 for (const [name, fixture] of [
 	["transcript-protection-tests", "transcript-obsidian"],
 	["recording-completion-tests", "transcript-obsidian"],
+	["meetingsense-security-tests", "transcript-obsidian"],
+	["meetingsense-settings-tests", "transcript-obsidian"],
+	["meetingsense-provider-tests", "openai-official-obsidian"],
+	["meetingsense-result-tests", "transcript-obsidian"],
 	["siliconflow-pricing-tests", "openai-official-obsidian"]
 ]) {
 	await esbuild.build({

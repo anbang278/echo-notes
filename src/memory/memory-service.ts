@@ -1,5 +1,6 @@
 import { App, normalizePath, parseYaml, stringifyYaml, TFile, TFolder } from "obsidian";
 import { parseCatalogDocument, catalogSha256 } from "../catalog/catalog-document";
+import { assertTranscriptCanBeSent } from "../privacy/meetingsense";
 import { formalBody, hasPendingEdits } from "../transcript/transcript-validation";
 import { matchesAnalysisBody } from "../transcript/analysis-freshness";
 import { readTranscriptTechnicalItem } from "../analysis/analysis-technical";
@@ -342,6 +343,7 @@ export class MemoryService {
 	): Promise<MemoryExtractionResult> {
 		throwIfMemoryTaskAborted(options.signal);
 		const before = await this.app.vault.read(transcriptFile);
+		assertTranscriptCanBeSent(before);
 		const transcriptText = formalBody(before);
 		if (!transcriptText || hasPendingEdits(this.app,transcriptFile,before)) {
 			throw new Error("请先完成转写并保存正文，再提取记忆。");
@@ -351,6 +353,7 @@ export class MemoryService {
 			? await this.resolveMeeting({ transcriptPath: transcriptFile.path, legacyMeetingPath: normalizePath(`${manifest.paths.meetingsDir}/${sanitizeMemoryFileName(transcriptFile.basename)} ${createStableFingerprint(transcriptFile.path).slice(0, 8)}.md`), title: transcriptFile.basename })
 			: undefined;
 		const transcriptContent = await this.app.vault.read(transcriptFile);
+		assertTranscriptCanBeSent(transcriptContent);
 		const sourceProperties = parseCatalogDocument(transcriptContent, { parse: (value) => parseYaml(value) as unknown, stringify: stringifyYaml }).properties;
 		const sourceId = typeof sourceProperties.echo_source_id === "string" ? sourceProperties.echo_source_id : undefined;
 		const sourceRevision = sourceId ? await catalogSha256(transcriptContent.replace(/\r\n/g, "\n")) : undefined;

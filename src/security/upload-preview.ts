@@ -1,9 +1,11 @@
+import { getMeetingSenseBaseUrl } from "./meetingsense-endpoint";
 import { describeSiliconFlowCost } from "../providers/siliconflow-pricing";
 
 export interface UploadPreviewSettings {
 	provider: string;
 	baseUrl: string;
 	model: string;
+	language?: string;
 	auxiliaryModel?: string;
 	durationSeconds?: number;
 	analysisEnabled: boolean;
@@ -34,6 +36,19 @@ export function buildTranscriptionUploadPreview(
 	settings: UploadPreviewSettings,
 	audioFile: UploadPreviewAudioFile
 ): UploadPreview {
+	if (settings.provider === "meetingsense") {
+		return {
+			rows: [
+				{ label: "音频文件", value: audioFile.name },
+				{ label: "文件大小", value: formatFileSize(audioFile.stat.size) },
+				{ label: "转写服务商", value: "MeetingSense（公司内网 Windows 服务）" },
+				{ label: "上传地址", value: getMeetingSenseBaseUrl(settings.baseUrl) ?? "未获准，无法上传" },
+				{ label: "转写模型", value: settings.model },
+				{ label: "语言", value: settings.language === "auto" ? "自动识别" : "中文" }
+			],
+			warnings: ["整场录音将离开本机，自动区分发言人。仅发送音频和转写参数，不发送文件路径、笔记或记忆。转写稿不会自动交给其他服务。"]
+		};
+	}
 	const warnings: string[] = [];
 	if (isInsecureRemoteBaseUrl(settings.baseUrl)) {
 		warnings.push("当前转写 Base URL 使用 HTTP 且不是本地地址，音频可能通过未加密连接发送。");

@@ -3670,7 +3670,8 @@ assert.deepEqual(Object.keys(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS), [
 	"mosi",
 	"ollama",
 	"lm-studio",
-	"local-openai-compatible"
+	"local-openai-compatible",
+	"meetingsense"
 ]);
 assert.deepEqual(Object.keys(ANALYSIS_PROVIDER_LABELS), [
 	"siliconflow",
@@ -6064,6 +6065,8 @@ for (const provider of Object.keys(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS)) {
 					memoryEnhancementEnabled: false
 				}
 			}
+			: provider === "meetingsense"
+				? { ...customConfig, model: "sensevoice-meeting", language: "zh" }
 			: provider === "local-openai-compatible"
 				? { ...customConfig, localEnhancement: { hotwordEnhancementEnabled: false, contextEnhancementEnabled: false } }
 				: customConfig

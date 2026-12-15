@@ -1,5 +1,5 @@
 import type { App, TFile } from "obsidian";
-import { formatSegmentTimeRange } from "../audio/audio-segmenter";
+import { formatSegmentTimeRange, formatSegmentTimestamp } from "../audio/audio-segmenter";
 import type {
 	TranscriptionResult,
 	TranscriptionSegment,
@@ -206,16 +206,21 @@ export function renderTranscriptionSegments(
 export function renderTranscriptionUtterances(
 	utterances: TranscriptionUtterance[],
 	copyLanguage: CopyLanguage,
-	style: AgentPlanSpeakerLabelStyle
+	style: AgentPlanSpeakerLabelStyle,
+	provider?: string
 ): string {
-	const turns = groupConsecutiveSpeakerUtterances(utterances);
+	// MeetingSense already groups speech. Every turn is a playback anchor, even after a long pause.
+	const meetingSense = provider === "meetingsense";
+	const turns = meetingSense ? utterances : groupConsecutiveSpeakerUtterances(utterances);
 	const copy = getLocalizedCopy(copyLanguage);
 	const speakerNumbers = new Map<string, number>();
 
 	return turns
 		.map((turn) => {
 			let speakerLabel: string;
-			if (turn.localSpeaker) {
+			if (meetingSense && !turn.speakerId) {
+				speakerLabel = copyLanguage === "en" ? "Unidentified speaker" : "说话人未识别";
+			} else if (turn.localSpeaker) {
 				speakerLabel = renderLocalSpeakerLabel(turn.localSpeaker, copyLanguage);
 			} else {
 				let speakerNumber = speakerNumbers.get(turn.speakerId);
@@ -227,21 +232,33 @@ export function renderTranscriptionUtterances(
 			}
 			let localizedTimeRange = "";
 			if (
-				style === "speaker-with-time" &&
+				(meetingSense || style === "speaker-with-time") &&
 				turn.startSeconds !== undefined &&
 				turn.endSeconds !== undefined &&
 				turn.endSeconds >= turn.startSeconds
 			) {
-				const formattedTimeRange = formatSegmentTimeRange({
-					startSeconds: turn.startSeconds,
-					endSeconds: turn.endSeconds
-				});
+				const { startSeconds, endSeconds } = turn;
+				const formattedTimeRange = meetingSense
+					? `${preciseTimestamp(startSeconds)}-${preciseTimestamp(endSeconds)}`
+					: formatSegmentTimeRange({ startSeconds, endSeconds });
 				localizedTimeRange =
 					copyLanguage === "en" ? ` (${formattedTimeRange})` : `（${formattedTimeRange}）`;
 			}
-			return `**${speakerLabel}${localizedTimeRange}**\n\n${turn.text}`;
+			return `**${speakerLabel}${localizedTimeRange}**\n\n${meetingSense ? meetingSpeech(turn.text) : turn.text}`;
 		})
 		.join("\n\n");
+}
+
+/** Keep MeetingSense playback anchors at the service's millisecond precision, including overlaps. */
+function preciseTimestamp(seconds: number): string {
+	const [whole, fraction] = seconds.toFixed(3).split(".");
+	return formatSegmentTimestamp(Number(whole)) + ("." + fraction).replace(/\.?0+$/, "");
+}
+
+/** Remote speech must not become an embedded resource, a code fence or a new speaker heading. */
+function meetingSpeech(text: string): string {
+	return text.replace(/<(?=[a-z!/])/gi, "&lt;").replace(/!(?=\[)/g, "&#33;").replace(/%(?=%)/g, "&#37;")
+		.replace(/^([ \t]*)(\*\*|#{1,6}\s|`{3}|~{3})/gm, "$1\\$2");
 }
 
 function renderLocalSpeakerLabel(attribution: NonNullable<TranscriptionUtterance["localSpeaker"]>, language: CopyLanguage): string {
@@ -335,14 +352,14 @@ function renderTranscriptionBody(
 	speakerLabelStyle: AgentPlanSpeakerLabelStyle
 ): string {
 	if (result.utterances && result.utterances.length > 0) {
-		return renderTranscriptionUtterances(result.utterances, copyLanguage, speakerLabelStyle);
+		return renderTranscriptionUtterances(result.utterances, copyLanguage, speakerLabelStyle, result.provider);
 	}
 
 	if (result.segments && result.segments.length > 0) {
 		return renderTranscriptionSegments(result.segments, copyLanguage, speakerLabelStyle);
 	}
 
-	return result.text.trim();
+	return result.provider === "meetingsense" ? meetingSpeech(result.text.trim()) : result.text.trim();
 }
 
 function groupConsecutiveSpeakerUtterances(utterances: TranscriptionUtterance[]): TranscriptionUtterance[] {

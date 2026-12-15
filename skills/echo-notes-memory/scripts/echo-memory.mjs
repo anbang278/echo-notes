@@ -64,6 +64,10 @@ var SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS = [
 ];
 var SILICONFLOW_TRANSCRIPTION_MODELS = SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS.map((option) => option.id);
 
+// src/security/meetingsense-endpoint.ts
+var MEETINGSENSE_MODEL = "sensevoice-meeting";
+var MEETINGSENSE_MAX_BODY_BYTES = 512 * 1024 * 1024;
+
 // src/task-center/task-center-store.ts
 var EMPTY_TASK_CENTER_STATE = {
   schemaVersion: 2,
@@ -149,6 +153,11 @@ var PROVIDER_DEFAULTS = {
     model: LOCAL_OPENAI_TRANSCRIPTION_MODEL,
     language: "auto",
     localEnhancement: { hotwordEnhancementEnabled: false, contextEnhancementEnabled: false }
+  },
+  meetingsense: {
+    baseUrl: "",
+    model: MEETINGSENSE_MODEL,
+    language: "zh"
   }
 };
 var OFFLINE_TRANSCRIPTION_PROVIDER_LABELS = {
@@ -157,7 +166,8 @@ var OFFLINE_TRANSCRIPTION_PROVIDER_LABELS = {
   mosi: "MOSI\uFF08\u53EF\u9009\u8BF4\u8BDD\u4EBA\u5206\u79BB\uFF09",
   ollama: "Ollama",
   "lm-studio": "LM Studio",
-  "local-openai-compatible": "\u672C\u5730\u6A21\u578B\uFF08OpenAI \u517C\u5BB9\uFF09"
+  "local-openai-compatible": "\u672C\u5730\u6A21\u578B\uFF08OpenAI \u517C\u5BB9\uFF09",
+  meetingsense: "MeetingSense\uFF08\u516C\u53F8\u5185\u7F51\uFF09"
 };
 var PROVIDER_LABELS = {
   "volcengine-agentplan": "\u706B\u5C71\u5F15\u64CE AgentPlan",
@@ -1301,9 +1311,9 @@ async function documentItems(document, parsed, revision, query, kind) {
     } else windows.push({ first: hit.index, last: hit.index, matches: [...hit.matches], start: hit.context.start, end: hit.context.end });
   }
   const result = [];
-  for (const window of windows) {
-    const a = parsed.paragraphs[window.first], b = parsed.paragraphs[window.last];
-    const matches = [...new Map(window.matches.map((match) => [`${match.kind}
+  for (const window2 of windows) {
+    const a = parsed.paragraphs[window2.first], b = parsed.paragraphs[window2.last];
+    const matches = [...new Map(window2.matches.map((match) => [`${match.kind}
 ${match.term}`, match])).values()];
     result.push({
       evidenceId: await createEvidenceId(document.sourceId, revision, a.start, b.end),
@@ -1317,9 +1327,9 @@ ${match.term}`, match])).values()];
       projectIds: [...document.projectIds],
       kind,
       quote: parsed.normalizedDocument.slice(a.start, b.end),
-      contextBefore: parsed.normalizedDocument.slice(window.start, a.start),
-      contextAfter: parsed.normalizedDocument.slice(b.end, window.end),
-      contextRange: { start: window.start, end: window.end },
+      contextBefore: parsed.normalizedDocument.slice(window2.start, a.start),
+      contextAfter: parsed.normalizedDocument.slice(b.end, window2.end),
+      contextRange: { start: window2.start, end: window2.end },
       ...a.speaker ? { speaker: a.speaker } : {},
       matches,
       score: matches.reduce((score, match) => score + (match.kind === "phrase" ? 8 : match.kind === "keyword" ? 4 : 1), 0),
@@ -1559,6 +1569,16 @@ function quoteBlock(value) {
 }
 function validInstant(value) {
   return /(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
+}
+
+// src/privacy/meetingsense.ts
+function isMeetingSenseTranscript(content) {
+  const fields = readTranscriptFields(content);
+  if (fields?.provider === "meetingsense" || !fields?.provider && fields?.model === MEETINGSENSE_MODEL) return true;
+  const yaml = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1];
+  if (!yaml) return false;
+  if (/^[ \t]*["']?provider["']?[ \t]*:[ \t]*["']?meetingsense\b/mi.test(yaml)) return true;
+  return !fields?.provider && /^[ \t]*["']?model["']?[ \t]*:[ \t]*["']?sensevoice-meeting\b/mi.test(yaml);
 }
 
 // src/memory/memory-types.ts
@@ -2369,6 +2389,7 @@ var MemoryReader = class {
       const needsText = request.command === "context" || request.command === "export" || request.command === "search" && request.kind === "evidence" || request.command === "read" && request.id === document.sourceId;
       if (!needsText || !kinds.some((kind) => kind === "transcript" || kind === "analysis")) continue;
       const content = await read(document.sourcePath);
+      if (content && isMeetingSenseTranscript(content)) continue;
       const revision = content === null ? null : await agentSha256(normalizedSource(content));
       const sourceCheck = revision === null ? "missing" : revision === generation.sourceRevisions[document.sourcePath] ? "verified" : "changed";
       if (sourceCheck === "changed") throw new AgentMemoryError("SOURCE_CHANGED", "The registered source changed since publication. Open Echo Notes, refresh the catalog and publish a new Agent snapshot before reading its text.", document.sourcePath);

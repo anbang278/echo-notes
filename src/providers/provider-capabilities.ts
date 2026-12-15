@@ -2,6 +2,7 @@ import { isProviderId, type TranscriptionMode, type TranscriptionProviderId } fr
 import { ALIYUN_TRANSCRIPTION_MODELS, isAliyunFiletransModel, LOCAL_OPENAI_TRANSCRIPTION_MODEL, LOCAL_OPENAI_DIARIZATION_MODEL, LOCAL_OPENAI_MOSS_MODEL } from "../settings/settings";
 import { siliconFlowRate } from "./siliconflow-pricing";
 import { SILICONFLOW_TRANSCRIPTION_MODELS } from "./siliconflow-model-catalog";
+import { MEETINGSENSE_MAX_BODY_BYTES, MEETINGSENSE_MAX_SECONDS, MEETINGSENSE_MODEL } from "../security/meetingsense-endpoint";
 
 export type ProviderUploadMode =
 	| "multipart"
@@ -16,10 +17,13 @@ export type ProviderEndpointShape =
 	| "dashscope-async-filetrans"
 	| "agentplan-asr-websocket"
 	| "mosi-transcription"
+	| "meetingsense-transcription"
 	| "custom";
 
 export interface ProviderCapability {
 	maxAudioBytes: number | null;
+	/** Full multipart request, including field headers and boundaries. */
+	maxRequestBodyBytes?: number;
 	maxAudioDurationSeconds?: number;
 	maxBase64DataUrlBytes?: number;
 	supportsChunking: boolean;
@@ -157,6 +161,24 @@ export const TRANSCRIPTION_PROVIDER_CAPABILITIES: Record<TranscriptionProviderId
 		]
 	},
 	...openAICompatibleCapabilities,
+	meetingsense: {
+		maxAudioBytes: null,
+		maxRequestBodyBytes: MEETINGSENSE_MAX_BODY_BYTES,
+		maxAudioDurationSeconds: MEETINGSENSE_MAX_SECONDS,
+		supportsChunking: false,
+		supportsLanguage: true,
+		supportsTimestamp: true,
+		supportsSpeakerDiarization: true,
+		supportsStreaming: false,
+		supportsStreamingUpload: true,
+		uploadMode: "streaming-multipart",
+		endpointShape: "meetingsense-transcription",
+		recommendedModels: [MEETINGSENSE_MODEL],
+		notes: [
+			"仅限公司办公网。桌面端经确认后将整场录音发送至公司 Windows 服务，自动区分发言人并标注时间。",
+			"网关可能另有限制。服务忙时请稍后重试。上传后失联不会自动重发。"
+		]
+	},
 	"local-openai-compatible": {
 		maxAudioBytes: null,
 		supportsChunking: false,
@@ -204,19 +226,23 @@ export function formatProviderCapabilityBytes(bytes: number): string {
 }
 
 export function getProviderCapabilitySummary(capability: ProviderCapability): string[] {
-	const uploadLimit = capability.maxAudioBytes
-		? `单次音频上限：${formatProviderCapabilityBytes(capability.maxAudioBytes)}`
-		: capability.maxBase64DataUrlBytes
-			? `单次编码输入上限：${formatProviderCapabilityBytes(capability.maxBase64DataUrlBytes)}`
-			: "单次音频上限：由服务商决定";
+	const uploadLimit = capability.maxRequestBodyBytes
+		? `单次请求上限：${capability.maxRequestBodyBytes / MB} MiB（含表单）`
+		: capability.maxAudioBytes
+			? `单次音频上限：${formatProviderCapabilityBytes(capability.maxAudioBytes)}`
+			: capability.maxBase64DataUrlBytes
+				? `单次编码输入上限：${formatProviderCapabilityBytes(capability.maxBase64DataUrlBytes)}`
+				: "单次音频上限：由服务商决定";
 	const longAudioSummary =
 		capability.agentPlanConnectionMode === "realtime"
 			? "实时音频：单连接持续发送"
-			: capability.supportsStreamingUpload
-				? "长音频：流式上传，容量由本地服务决定"
-				: capability.supportsChunking
-					? "长音频分段：支持"
-					: "长音频分段：暂不支持";
+			: capability.endpointShape === "meetingsense-transcription"
+				? "长音频：整场流式上传，保持同一场发言人编号"
+				: capability.supportsStreamingUpload
+					? "长音频：流式上传，容量由本地服务决定"
+					: capability.supportsChunking
+						? "长音频分段：支持"
+						: "长音频分段：暂不支持";
 	const durationLimit =
 		capability.maxAudioDurationSeconds !== undefined
 			? `单次时长上限：${formatDurationLimit(capability.maxAudioDurationSeconds)}`

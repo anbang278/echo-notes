@@ -13,7 +13,7 @@ export interface RecordingState {
 export function planCompletion(item: RecordingState, mode: RunMode) {
 	const { inspection, task, busy, needsReview } = item;
 	const valid = inspection.status === "done";
-	const templates = Object.entries(inspection.analyses);
+	const templates = inspection.intranet ? [] : Object.entries(inspection.analyses);
 	const done = templates.filter(([, status]) => valid && status === "done").length;
 	const awaiting = templates.filter(([, status]) => status === "missing" || status === "failed");
 	const review = needsReview || inspection.status === "conflict" || inspection.history.some(

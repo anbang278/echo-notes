@@ -92,7 +92,7 @@ Choose **Local models (OpenAI compatible)** in the offline transcription setting
 - Choose **Real-time transcription** or **Offline transcription** above the Provider setting. Each mode keeps an isolated provider configuration.
 - In real-time mode, Echo Notes captures the microphone independently, immediately creates a WebM recording and `.transcript.md`, and progressively writes provisional text, definite utterances, speakers, and time ranges.
 - If AgentPlan fails, local recording continues and confirmed text is preserved. After stopping, Task Center offers an explicit **Retry with offline provider** action without automatically creating another paid request.
-- Offline mode supports Alibaba Bailian, SiliconFlow, MOSI, Ollama, and LM Studio for audio files already stored in the vault.
+- Offline mode supports Alibaba Bailian, SiliconFlow, MOSI, Ollama, LM Studio, local OpenAI-compatible models and the company intranet MeetingSense service for recordings in the vault.
 - Transcribe the selected audio link in the current note.
 - Scan and transcribe all supported audio links in the current note.
 - Generate a Markdown transcript file with source metadata.
@@ -143,8 +143,10 @@ Offline transcription providers:
 - MOSI with selectable `moss-transcribe` plain transcription or `moss-transcribe-diarize` speaker diarization
 - Ollama through its local OpenAI-compatible `/audio/transcriptions` endpoint
 - LM Studio through its local OpenAI-compatible `/audio/transcriptions` endpoint
+- [Local OpenAI-compatible models](docs/local-model-transcription.md) on the same computer
+- [MeetingSense](docs/meetingsense-intranet-asr.md) on an approved company network, using `sensevoice-meeting` for automatic speaker labels and timestamps
 
-AgentPlan real-time transcription keeps its official `bigmodel_async` Base URL and model read-only. MOSI locks its official Base URL and derives its read-only model from the **Speaker diarization** toggle: enabled uses `moss-transcribe-diarize`, while disabled uses `moss-transcribe`. Other offline-provider defaults remain editable. The settings tab switches language, microphone, and offline-provider fields with the selected mode and shows the relevant endpoint, size, chunking, timestamp, and diarization capabilities.
+AgentPlan real-time transcription keeps its official `bigmodel_async` Base URL and model read-only. MOSI locks its official Base URL and derives its read-only model from the **Speaker diarization** toggle: enabled uses `moss-transcribe-diarize`, while disabled uses `moss-transcribe`. MeetingSense uses a fixed model and an administrator-approved HTTPS address. The settings tab switches language, microphone, and offline-provider fields with the selected mode and shows the relevant endpoint, size, chunking, timestamp, and diarization capabilities.
 
 The settings tab also includes a local "Check transcription configuration" action. It checks API key presence, Base URL format, example URLs, non-local HTTP risks, model hints, endpoint shape, and known capability limits. This check does not upload audio and does not call the provider.
 
@@ -188,6 +190,10 @@ Echo Notes makes network requests only when transcription, AI analysis, or Echo 
 - AI analysis default endpoint: `https://dashscope.aliyuncs.com/compatible-mode/v1`
 - Other AI analysis endpoints use the Base URL configured for the selected analysis provider; OpenAI official, OpenCode Go, and AgentPlan use fixed provider-specific Base URLs.
 - Echo Memory uses the Base URL configured for its separate memory provider and calls the OpenAI-compatible `/chat/completions` endpoint.
+
+**MeetingSense on desktop** requires a local filesystem vault, an approved intranet gateway and your own key. IT supplies the Obsidian process with `ECHO_NOTES_MEETINGSENSE_ORIGINS`, a comma-separated list of exact HTTPS origins without paths or credentials. If the list is empty, the service is unavailable. In Offline transcription, choose MeetingSense. Enter the Base URL under Advanced settings before the personal API key. Changing the destination invalidates that key. Choose Chinese or automatic language detection. No tunnel or speaker count is required.
+
+Configuration checks stay local. On each confirmed request, Echo Notes checks the model and streams the recording directly to the company Windows service as one upload. The pilot accepts a multipart body up to 512 MiB and up to two hours of audio. No temporary audio copy is created by the plugin. The gateway must enforce network access and user isolation, and the service operator must manage retention and cleanup. A busy synchronous service can return 429. If the connection drops after submission, verify the outcome before trying again. Stopping the wait only closes the client connection. Use **Retry saving only** in the same session if a local write fails. Echo Notes excludes MeetingSense transcripts from analysis, proofreading, memory extraction and Agent snapshots. Local vault and sync permissions still apply.
 
 Offline transcription sends the selected audio to the configured offline provider. With MOSI, Echo Notes uploads multipart audio to `api.mosi.cn` through a synchronous non-streaming request. Diarization is optional: enabled mode requests speaker segments and timestamps, while disabled mode requests plain text only. No temporary segment files are created in the vault.
 
@@ -274,7 +280,7 @@ Transcript text.
 1. Open the Echo Notes settings tab.
 2. Choose **Real-time transcription** or **Offline transcription** above Provider. New installs default to offline mode with Alibaba Bailian.
 3. Real-time mode: enter the dedicated AgentPlan API key and choose language, speaker-label style, and microphone. The official Base URL and model are read-only. Microphone permission is requested only when refreshing devices or starting a session.
-4. Offline mode: choose Alibaba Bailian, SiliconFlow, MOSI, Ollama, or LM Studio, then confirm the API key and available provider settings. MOSI's official Base URL is read-only; use **Speaker diarization** to switch its derived read-only model.
+4. Offline mode: choose Alibaba Bailian, SiliconFlow, MOSI, Ollama, LM Studio, a local model or MeetingSense, then confirm the API key and available provider settings. MOSI's official Base URL is read-only; use **Speaker diarization** to switch its derived read-only model.
 5. Choose the copy language for inserted links and generated template labels.
 
 Real-time commands:
@@ -623,7 +629,7 @@ unset SILICONFLOW_API_KEY AGENTPLAN_API_KEY
 
 ## Current Limitations
 
-- Speaker diarization and timestamps are always available for Volcengine AgentPlan real-time transcription, and optional for MOSI offline transcription. They identify speaker numbers, not real names.
+- Volcengine AgentPlan and MeetingSense provide speaker numbers and timestamps. MOSI offers them as an option. Speaker labels are anonymous and specific to each recording.
 - Real-time transcription requires Obsidian desktop and a local filesystem vault.
 - The first real-time release supports start and stop only, not pause/resume. A forced exit can lose at most the last short WebM chunk that had not yet been emitted.
 - Word-level timestamps are not rendered.

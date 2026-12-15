@@ -4,6 +4,8 @@ import { planCompletion, recordingTotals } from "../src/task-center/recording-co
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { TFile } from "./fixtures/transcript-obsidian";
+import { TaskCenterStore, createTaskCenterState } from "../src/task-center/task-center-store";
+import { finishArchivedMeetingSenseSave, publishMeetingSenseTranscript } from "../src/transcript/meetingsense-workflow";
 import { TranscriptService } from "../src/transcript/transcript-service";
 import { AnalysisService } from "../src/analysis/analysis-service";
 import { TRANSCRIPT_MANAGED_END } from "../src/transcript/transcript-content";
@@ -464,4 +466,85 @@ test("本地补保存只关联原请求，重复写入失败不复制候选，�
 	assert.ok(other && other.localRequestId === "other-request");
 	await fresh().keepCurrentVersion(audio, other.id);
 	assert.ok((await fresh().inspect(audio)).history.every(item => item.kind === "history" && !item.localRequestId));
+});
+
+test("MeetingSense 只重试发布同一份已验正文，保留人工修改，禁止把内网稿送入分析", async () => {
+	const { audio, vault, service, analysis, doc, set } = fixture();
+	const transcript = { provider:"meetingsense", model:"sensevoice-meeting", text:"内部发言",
+		utterances: [{ speakerId:"S05", text:"内部发言", startSeconds:0, endSeconds:5 }] };
+	const signal = new AbortController().signal;
+	await service.beginAttempt(audio,signal);
+	const save = await service.prepareMeetingSenseSave(audio,undefined,transcript,() => {});
+	const original = vault.create;
+	vault.create = async () => { throw new Error("storage full"); };
+	await assert.rejects(save(), /storage full/);
+	const first = await service.inspect(audio);
+	assert.equal(first.history.length, 1);
+	await assert.rejects(save(), /storage full/);
+	assert.equal((await service.inspect(audio)).history.length, 1);
+	vault.create = original;
+	const file = await save();
+	assert.ok(doc().includes("内部发言"));
+	assert.equal((await service.inspect(audio)).history.length, 0);
+	await assert.rejects(analysis.readTranscriptText(file), /公司会议稿/);
+	await assert.rejects(save());
+	await service.beginAttempt(audio, signal);
+	const next = await service.prepareMeetingSenseSave(audio, undefined, { ...transcript, text:"二稿", utterances:undefined }, () => {});
+	set(doc() + "\n人工备注");
+	const before = doc();
+	await assert.rejects(next());
+	assert.equal(doc(),before);
+	assert.equal((await service.inspect(audio)).history.filter(h => h.kind === "candidate").length,1);
+});
+
+test("MeetingSense 保留当前稿只结束对应的本地保存重试，不会继续阻拦下次转写", async () => {
+	const { audio, service, doc, set, save, run } = fixture();
+	await save("初稿");
+	await run();
+	set(doc() + "\n人工批注");
+	const before = doc();
+	const tasks = new TaskCenterStore();
+	const taskId = "meeting";
+	const sessionId = "session";
+	tasks.upsertTask({ id: taskId, diagnosticSessionId: sessionId, kind: "transcription", provider: "meetingsense",
+		status: "running", stage: "等待结果", targetPath: "meeting.wav", title: "meeting" });
+	const result = { provider: "meetingsense", model: "sensevoice-meeting", text: "新稿" };
+	await publishMeetingSenseTranscript({
+		taskId, sessionId, tasks, transcripts: service, result, audio, diagnostics: { complete: () => undefined } as never,
+		request: { revision: "example", isCurrent: () => true, assertCurrent: () => undefined },
+		persist: async () => undefined, notify: () => undefined, unloading: () => false,
+		onSaved: async () => { assert.fail("Conflicting publication must not notify completion"); }
+	});
+	const candidate = (await service.inspect(audio)).history.find(item => item.kind === "candidate");
+	assert.ok(candidate);
+	const pending = tasks.getTask(taskId)?.retry;
+	assert.equal(pending?.meetingSenseCandidateId, candidate.id);
+	assert.equal(JSON.stringify(createTaskCenterState(tasks.getTasks())).includes(candidate.id), false);
+	finishArchivedMeetingSenseSave(tasks, taskId, "other");
+	assert.equal(tasks.getTask(taskId)?.status, "paused");
+	await service.keepCurrentVersion(audio, candidate.id);
+	finishArchivedMeetingSenseSave(tasks, taskId, candidate.id);
+	assert.equal(tasks.getTask(taskId)?.status, "cancelled");
+	assert.equal(tasks.getTask(taskId)?.meetingSensePhase, undefined);
+	assert.equal(await tasks.retryTask(taskId), false);
+	await pending?.run();
+	assert.equal(doc(), before);
+	assert.equal(tasks.getTask(taskId)?.status, "cancelled");
+	assert.ok((await service.inspect(audio)).history.every(item => item.kind === "history"));
+});
+
+test("MeetingSense 保存前核对请求代次和目标，过期结果不能写入", async () => {
+	const { audio, service, doc } = fixture();
+	const result = { provider:"meetingsense", model:"sensevoice-meeting", text:"受保护文本" };
+	const controller = new AbortController();
+	await service.beginAttempt(audio,controller.signal);
+	let current = true;
+	const save = await service.prepareMeetingSenseSave(audio,undefined,result,() => { if (!current) throw new Error("expired"); });
+	current = false;
+	await assert.rejects(save(),/expired/);
+	assert.equal(doc(),undefined);
+	current = true;
+	await service.beginAttempt(audio,new AbortController().signal);
+	await assert.rejects(save());
+	assert.equal(doc(),undefined);
 });

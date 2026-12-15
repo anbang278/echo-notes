@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { AgentExportPublisher, MemoryReader, readMemoryProjection, type AgentMemoryStorage } from "../src/agent-memory";
+import { AgentExportPublisher, MemoryReader, readMemoryProjection, selectAgentSources, type AgentMemoryStorage } from "../src/agent-memory";
 import { createEvidenceQuery } from "../src/evidence";
 import type { EvidenceDocument } from "../src/evidence/evidence-types";
 import { renderMemoryCandidate } from "../src/memory/memory-output";
@@ -294,6 +294,39 @@ test("transcript-only source reads never return analysis, technical blocks or ra
 	assert.ok((result.data as { sections: unknown[] }).sections.length > 0);
 	const attempted = await reader.execute({ command: "read", id: "source-1", includeAnalysis: true });
 	assert.doesNotMatch(JSON.stringify(attempted.data), /ANALYSIS_PRIVATE_MARKER/);
+});
+
+test("a broad agent policy still excludes MeetingSense transcripts and their meeting metadata", async () => {
+	const { storage, publisher, reader, doc } = await fixture(false);
+	const restricted = {
+		...doc, sourceId: "intranet-only", meetingId: "meeting-2", sourcePath: "Transcripts/intranet.md",
+		content: doc.content.replace("type: audio-transcript", "type: audio-transcript\nprovider: meetingsense")
+			.replace("采用人工干预入口。", "内网发言不应外发。")
+	};
+	// The prior policy covers the meeting folder and an older attachment, but not the new company transcript.
+	const companion = { ...doc, meetingId: restricted.meetingId };
+	const meeting = { id: restricted.meetingId, path: meetingPath };
+	const selection = selectAgentSources([companion, restricted], [meeting], path => path !== restricted.sourcePath);
+	assert.deepEqual(selection, { documents: [], meetings: [] });
+	assert.deepEqual(selectAgentSources([companion, restricted], [meeting]), selection);
+	assert.deepEqual(selectAgentSources([doc], [meeting], path => path === doc.sourcePath), { documents: [doc], meetings: [] });
+	storage.files.set(restricted.sourcePath, restricted.content);
+	const metadata = storage.files.get(meetingPath)!;
+	await publisher.setPolicy({ enabled: true, sourceKinds: ["transcript", "analysis"], allowedRoots: ["Memory", "Transcripts"] });
+	const generation = await publisher.publish({
+		documents: [doc, restricted], projects: [], authorityRoots: [],
+		meetings: [{ id: restricted.meetingId, path: meetingPath, sourceRevision: revision(metadata), title: "仅供内网的议题", projectIds: [] }]
+	});
+	assert.deepEqual(generation.documents.map(item => item.sourceId), [doc.sourceId]);
+	assert.doesNotMatch(JSON.stringify(generation), /intranet|仅供内网|内网发言/);
+	assert.equal((await reader.execute({ command: "read", id: restricted.sourceId })).status, "error");
+	const response = await reader.execute({ command: "read", id: doc.sourceId });
+	assert.match(JSON.stringify(response.data), /采用人工干预入口/);
+	// Replace a previously allowed source without generating a new snapshot.
+	storage.files.set(doc.sourcePath, restricted.content);
+	const stale = await reader.execute({ command: "read", id: doc.sourceId });
+	assert.equal(stale.status, "error");
+	assert.doesNotMatch(JSON.stringify(stale), /内网发言/);
 });
 
 test("source read with incomplete revised-reading markers fails closed", async () => {

@@ -200,6 +200,9 @@ export type TranscriptionProgress =
 	  };
 
 export interface TranscriptionInput {
+	/** Revalidate the original audio, settings and personal credential at each network boundary. */
+	assertMeetingSenseCurrent?: () => void;
+	beforeMeetingSenseUpload?: () => Promise<void>;
 	/** Per-batch consent remains in memory and is rechecked immediately before every POST. */
 	siliconFlowBilling?: import("./siliconflow-billing").SiliconFlowUploadGuard;
 	audioFile: TFile;

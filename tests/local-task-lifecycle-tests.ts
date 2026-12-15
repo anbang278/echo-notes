@@ -26,7 +26,7 @@ interface TestPlugin {
 	processingAudio: Map<string, Promise<unknown>>;
 	unloading: boolean;
 	loadSettings(): Promise<void>;
-	getApiKey(provider: "local-openai-compatible" | "lm-studio"): string;
+	getApiKey(provider: "local-openai-compatible" | "lm-studio" | "meetingsense"): string;
 	onunload(): void;
 	processAudioToTranscript(audio: unknown, source: unknown, options: Record<string, unknown>): Promise<unknown>;
 	performAudioToTranscript(audio: unknown, source: unknown, options: Record<string, unknown>): Promise<{ analysisEligible: boolean } | null>;
@@ -194,7 +194,7 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 			}
 		});
 		const provider: TranscriptionProvider = {
-			id: "local-openai-compatible",
+			id: "local-openai-compatible", name: "Local test provider",
 			transcribe: async (input) => {
 				events.push("transcribe");
 				if (!options.generic) await input.onLocalCheckpoint?.(sample);
@@ -219,6 +219,46 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 		return { plugin, audio, events, snapshots, provider, run: (resume?: LocalTranscriptionTaskResume) => plugin.performAudioToTranscript(audio, undefined, { resumeLocalTask: resume }) };
 	}
 
+	{
+		// Switching providers or clearing task history must not make a company recording eligible for background upload.
+		const { plugin, audio, events } = fixture({ generic: true });
+		plugin.settings.offlineTranscription = { provider: "siliconflow", model: "fixture", language: "auto", baseUrl: "https://cloud.test" };
+		plugin.transcriptService.getTranscriptFile = () => ({ path: "Fixtures/meeting.transcript.md" });
+		Object.assign(plugin, { app: { vault: { read: async () => "---\nprovider: meetingsense\n---\n" } } });
+		assert.equal(await plugin.processAudioToTranscript(audio, undefined, { allowUploadConfirmation: false }), null);
+		assert.ok(!events.includes("freeze"), "The old transcript must be checked before starting a new provider");
+		assert.equal(plugin.processingAudio.size, 0);
+	}
+	{
+		// Check the actual editor source after consent and before model lookup.
+		const { plugin, audio, events } = fixture({ generic: true });
+		const source = { path: "Fixtures/source.md" };
+		const origin = "https://intranet.test";
+		Object.assign(harness.sandbox.window, { process: { env: { ECHO_NOTES_MEETINGSENSE_ORIGINS: origin } } });
+		plugin.settings.offlineTranscription = { provider: "meetingsense", model: "sensevoice-meeting", language: "zh", baseUrl: origin + "/v1" };
+		let markdown = "![[meeting.wav]]";
+		const requests = new Map();
+		Object.assign(plugin, {
+			meetingSenseRequests: requests, getApiKey: () => "fixture",
+			app: {
+				vault: {
+					adapter: new harness.FileSystemAdapter(),
+					getAbstractFileByPath: (path: string) => path === source.path ? source : path === audio.path ? audio : undefined
+				},
+				secretStorage: { getSecret: () => null }
+			},
+			audioFileService: { resolveAudioFile: (link: string) => link === audio.name ? audio : undefined },
+			currentNoteText: async () => markdown,
+			confirmTranscriptionUpload: async () => { events.push("confirm"); markdown = "![[replacement.wav]]"; return true; }
+		});
+		const start = () => plugin.processAudioToTranscript(audio, source, { audioLinkPath: audio.name });
+		assert.equal(await start(), null);
+		assert.deepEqual(events, ["confirm"]);
+		assert.equal(await start(), null, "A missing original audio reference blocks even a second confirmation");
+		assert.deepEqual(events, ["confirm"]);
+		assert.equal(requests.size, 0);
+		assert.equal(plugin.processingAudio.size, 0);
+	}
 	{
 		const { plugin, audio, events } = fixture({ generic: true });
 		const prior = plugin.taskCenter.upsertTask({ id: taskId, kind: "transcription", title: "meeting", targetPath: audio.path,
@@ -486,7 +526,7 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 	assert.equal(recoveredCancellation.events.includes("transcribe"), false);
 
 	const duplicateCancel = fixture();
-	duplicateCancel.plugin.taskCenter.upsertTask({ id: taskId, kind: "transcription", title: "meeting", status: "running",
+	duplicateCancel.plugin.taskCenter.upsertTask({ id: taskId, targetPath: sample.sourcePath, kind: "transcription", title: "meeting", status: "running",
 		stage: "转写中", provider: "local-openai-compatible", localTask: sample });
 	const cancelStarted = deferred();
 	const cancelFinished = deferred();
@@ -510,7 +550,7 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 	for (const nextGeneration of [replacement, { ...sample, instanceId: "instance-2" }]) {
 		const replacedBeforeTimer = cancellationFixture();
 		await replacedBeforeTimer.plugin.cancelTaskCenterLocalTask(taskId);
-		replacedBeforeTimer.plugin.taskCenter.restartTask({ id: taskId, kind: "transcription", title: "new", status: "running",
+		replacedBeforeTimer.plugin.taskCenter.restartTask({ id: taskId, targetPath: sample.sourcePath, kind: "transcription", title: "new", status: "running",
 			stage: "新任务上传中", provider: "local-openai-compatible", localTask: nextGeneration });
 		await harness.clock.advance(120_000);
 		assert.equal(replacedBeforeTimer.events.filter(event => event === "cancel-server").length, 1, "A stale timer cannot cancel a replacement request or server instance");
@@ -519,7 +559,7 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 	}
 	for (const rejectOldResponse of [false, true]) {
 		const staleCancel = fixture();
-		staleCancel.plugin.taskCenter.upsertTask({ id: taskId, kind: "transcription", title: "old", status: "running",
+		staleCancel.plugin.taskCenter.upsertTask({ id: taskId, targetPath: sample.sourcePath, kind: "transcription", title: "old", status: "running",
 			stage: "转写中", provider: "local-openai-compatible", localTask: sample });
 		const started = deferred();
 		const finished = deferred();
@@ -531,7 +571,7 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 		};
 		const pendingCancel = staleCancel.plugin.cancelTaskCenterLocalTask(taskId);
 		await started.promise;
-		staleCancel.plugin.taskCenter.restartTask({ id: taskId, kind: "transcription", title: "new", status: "running",
+		staleCancel.plugin.taskCenter.restartTask({ id: taskId, targetPath: sample.sourcePath, kind: "transcription", title: "new", status: "running",
 			stage: "新任务上传中", provider: "local-openai-compatible", localTask: replacement });
 		const nextController = new AbortController();
 		staleCancel.plugin.activeTranscriptionControllers.set(taskId, nextController);
@@ -559,7 +599,7 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 	await cleanupStarted.promise;
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(cleanupCalls, 1, "Repeated cleanup shares one remote operation");
-	staleCleanup.plugin.taskCenter.restartTask({ id: taskId, kind: "transcription", title: "new", status: "running",
+	staleCleanup.plugin.taskCenter.restartTask({ id: taskId, targetPath: sample.sourcePath, kind: "transcription", title: "new", status: "running",
 		stage: "新任务上传中", provider: "local-openai-compatible", localTask: replacement });
 	cleanupFinished.resolve();
 	await Promise.all([cleanupFirst, cleanupSecond]);
@@ -605,6 +645,38 @@ export async function runLocalTaskLifecycleTests(): Promise<void> {
 	assert.equal(retries.length, 1, "A changed provider must not silently resume against another configuration");
 	assert.equal(resumption.plugin.taskCenter.getTask(taskId)?.status, "paused");
 
+	for (const provider of ["meetingsense", "local-openai-compatible"] as const) {
+		for (const prior of [undefined, "synthetic-legacy-key", "synthetic-conflict"]) {
+			const migrated = fixture();
+			const slot = "echo-notes-unbound-transcription-history";
+			const secrets = new Map<string, string>([[slot, '["other-history"]']]);
+			if (prior) secrets.set("echo-notes-api-key", prior);
+			const saved: string[] = [];
+			const writes: string[] = [];
+			const origin = "https://intranet.test";
+			Object.assign(harness.sandbox.window, { process: { env: { ECHO_NOTES_MEETINGSENSE_ORIGINS: origin } } });
+			Object.assign(migrated.plugin, {
+				getApiKey: (harness.prototype as TestPlugin).getApiKey,
+				loadData: async () => ({ apiKey: "synthetic-legacy-key",
+					offlineTranscription: { provider, baseUrl: origin + "/v1", language: "zh" } }),
+				saveData: async (settings: EchoNotesSettings) => { saved.push(JSON.stringify(settings)); },
+				app: { secretStorage: {
+					getSecret: (id: string) => secrets.get(id) ?? null,
+					setSecret: (id: string, value: string) => { secrets.set(id, value); writes.push(id); }
+				} }
+			});
+			await migrated.plugin.loadSettings();
+			await migrated.plugin.loadSettings();
+			assert.equal(saved.length, 2, "Each legacy load should write one normalized snapshot");
+			assert.ok(saved.every(value => !value.includes("synthetic-legacy-key")));
+			assert.equal(migrated.plugin.getApiKey(provider), "");
+			assert.equal(migrated.plugin.getApiKey("lm-studio"), "");
+			assert.equal(secrets.get("echo-notes-api-key"), prior);
+			assert.deepEqual(writes, prior === "synthetic-legacy-key" ? [] : [slot]);
+			assert.deepEqual(JSON.parse(secrets.get(slot)!), prior === "synthetic-legacy-key"
+				? ["other-history"] : ["other-history", "synthetic-legacy-key"]);
+		}
+	}
 	for (const provider of ["local-openai-compatible", "lm-studio"] as const) {
 		for (const legacySource of ["settings", "secret-storage"] as const) {
 			for (const targetAlreadySet of [false, true]) {

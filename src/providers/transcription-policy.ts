@@ -1,4 +1,5 @@
 import type { OfflineTranscriptionProviderId } from "../settings/settings";
+import { MEETINGSENSE_MAX_SECONDS } from "../security/meetingsense-endpoint";
 
 const MB = 1024 * 1024;
 
@@ -107,6 +108,14 @@ const EXACT_MODEL_POLICIES: ProviderTranscriptionPolicy[] = [
 ];
 
 const PROVIDER_POLICIES: Partial<Record<OfflineTranscriptionProviderId, ProviderTranscriptionPolicy>> = {
+	meetingsense: {
+		provider: "meetingsense",
+		supportsChunking: false,
+		maxSourceDurationSeconds: MEETINGSENSE_MAX_SECONDS,
+		retryableHttpStatuses: [],
+		retryDelaysMs: [],
+		maxSplitDepth: 0
+	},
 	siliconflow: {
 		...SILICONFLOW_POLICY
 	},

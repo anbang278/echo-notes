@@ -1,3 +1,4 @@
+import { isMeetingSenseTranscript } from "../privacy/meetingsense";
 import { meetingDates } from "../catalog/catalog-time";
 import { currentProjectedMemories, type ProjectedMemory } from "../memory/memory-projection";
 import { readMemoryProjection } from "./memory-projection-reader";
@@ -137,6 +138,8 @@ export class MemoryReader {
 			const needsText = request.command === "context" || request.command === "export" || (request.command === "search" && request.kind === "evidence") || (request.command === "read" && request.id === document.sourceId);
 			if (!needsText || !kinds.some((kind) => kind === "transcript" || kind === "analysis")) continue;
 			const content = await read(document.sourcePath);
+			// A snapshot may predate the intranet restriction. Recheck the saved source when resolving its body.
+			if (content && isMeetingSenseTranscript(content)) continue;
 			const revision = content === null ? null : await agentSha256(normalizedSource(content));
 			const sourceCheck = revision === null ? "missing" : revision === generation.sourceRevisions[document.sourcePath] ? "verified" : "changed";
 			if (sourceCheck === "changed") throw new AgentMemoryError("SOURCE_CHANGED", "The registered source changed since publication. Open Echo Notes, refresh the catalog and publish a new Agent snapshot before reading its text.", document.sourcePath);

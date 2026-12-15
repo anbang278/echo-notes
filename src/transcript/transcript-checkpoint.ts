@@ -28,33 +28,36 @@ export interface TranscriptionCheckpoint extends TranscriptionCheckpointIdentity
 export function createTranscriptionCheckpointIdentity(
 	audioFile: TFile,
 	config: TranscriptionConfig,
-	enhancementFingerprint?: string
+	providerRevision?: string
 ): TranscriptionCheckpointIdentity {
 	return {
 		sourceAudio: createSourceAudioMetadata(audioFile),
 		provider: config.provider,
 		model: config.model,
-		configurationFingerprint: createTranscriptionConfigurationFingerprint(config, enhancementFingerprint)
+		configurationFingerprint: createTranscriptionConfigurationFingerprint(config, providerRevision)
 	};
 }
 
 export function createTranscriptionConfigurationFingerprint(
 	config: TranscriptionConfig,
-	enhancementFingerprint?: string
+	providerRevision?: string
 ): string {
+	const enhancementFingerprint = config.provider === "meetingsense" ? undefined : providerRevision;
 	return createStableFingerprint(JSON.stringify({
 		segmentationVersion: TRANSCRIPTION_SEGMENTATION_VERSION,
 		provider: config.provider,
 		baseUrl: config.baseUrl.trim().replace(/\/+$/, ""),
 		model: config.model.trim(),
 		language: config.language.trim(),
-			aliyunFiletrans: config.aliyunFiletrans
-				? {
-					diarizationEnabled: config.aliyunFiletrans.diarizationEnabled,
-					speakerCount: config.aliyunFiletrans.speakerCount,
-					hotwordEnhancementEnabled: config.aliyunFiletrans.hotwordEnhancementEnabled,
-					contextEnhancementEnabled: config.aliyunFiletrans.contextEnhancementEnabled,
-					enhancementFingerprint
+		// A random SecretStorage revision identifies a binding, never a hash of the API key.
+		credentialRevision: config.provider === "meetingsense" ? providerRevision : undefined,
+		aliyunFiletrans: config.aliyunFiletrans
+			? {
+				diarizationEnabled: config.aliyunFiletrans.diarizationEnabled,
+				speakerCount: config.aliyunFiletrans.speakerCount,
+				hotwordEnhancementEnabled: config.aliyunFiletrans.hotwordEnhancementEnabled,
+				contextEnhancementEnabled: config.aliyunFiletrans.contextEnhancementEnabled,
+				enhancementFingerprint
 			}
 			: undefined,
 		localEnhancement: config.provider === "local-openai-compatible" &&

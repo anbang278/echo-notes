@@ -19,6 +19,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { verifyAliyunUpgrade } from "./verify-aliyun-upgrade.mjs";
+import { verifyMeetingSense } from "./verify-meetingsense.mjs";
 import { verifyLocalAsrLifecycle } from "./verify-local-asr-lifecycle.mjs";
 import { verifyWorkspaceAgentUi, verifyWorkspaceOfflineReader } from "./verify-workspace-agent-ui.mjs";
 import { verifyMeetingWorkspace } from "./verify-workspace-ui.mjs";
@@ -444,7 +445,7 @@ function launchObsidian(profileDir, port) {
 		],
 		{
 			cwd: PROJECT_ROOT,
-			env: process.env,
+			env: { ...process.env, ECHO_NOTES_MEETINGSENSE_ORIGINS: "https://asr.echo-notes.test,https://second.echo-notes.test" },
 			stdio: ["ignore", "pipe", "pipe"]
 		}
 	);
@@ -3478,7 +3479,7 @@ async function verifyTabs(page) {
 	);
 	assert(
 		JSON.stringify(await getSettingOptionValues(page, "服务商")) ===
-			JSON.stringify(["aliyun-bailian", "siliconflow", "mosi", "ollama", "lm-studio", "local-openai-compatible"]),
+			JSON.stringify(["aliyun-bailian", "siliconflow", "mosi", "ollama", "lm-studio", "local-openai-compatible", "meetingsense"]),
 		"离线转写服务商的成员或顺序不正确"
 	);
 	assert(
@@ -6487,7 +6488,20 @@ try {
 	assert(runtimeState.pluginVersion === manifest.version, `宿主插件版本不匹配：${runtimeState.pluginVersion ?? "未找到"}`);
 	assert(runtimeState.audioWorkletAvailable, "Obsidian 宿主的 AudioContext.audioWorklet 不可用");
 	assert(runtimeState.audioWorkletNodeAvailable, "Obsidian 宿主的 AudioWorkletNode 不可用");
-	if (process.argv.includes("--local-asr-only")) {
+	const runMeetingSense = () => verifyMeetingSense(page, {
+		pluginId: PLUGIN_ID, getActiveSetting, getActivePanel, selectSettingOption,
+		setViewportMode, viewports: VIEWPORTS, themes: THEMES, outputDir: OUTPUT_DIR
+	});
+	if (process.argv.includes("--meetingsense-only")) {
+		await setViewportMode(page, VIEWPORTS[0], "light");
+		await openSettings(page);
+		const meetingSense = await runMeetingSense();
+		assert(pageErrors.length === 0, "MeetingSense 验收出现运行时错误");
+		await writeFile(path.join(OUTPUT_DIR, "meetingsense-summary.json"), JSON.stringify({
+			validationScope: "meetingsense-only", pluginVersion: manifest.version, meetingSense, runtimeErrors: pageErrors
+		}, null, "\t"));
+		console.log("MeetingSense 隔离验证通过。交付仍须运行完整 package。");
+	} else if (process.argv.includes("--local-asr-only")) {
 		await setViewportMode(page, VIEWPORTS[0], "light");
 		await openSettings(page);
 		const localAsrLifecycle = await verifyLocalAsrLifecycle(page, {
@@ -6543,6 +6557,7 @@ try {
 	});
 	const localAsrLifecycle = await verifyLocalAsrLifecycle(page, { pluginId: PLUGIN_ID, getActiveSetting, getActivePanel, setViewportMode, viewports: VIEWPORTS, themes: THEMES, outputDir: OUTPUT_DIR });
 	const localOpenAISettings = await verifyLocalOpenAISettings(page);
+	const meetingSense = await runMeetingSense();
 	await verifySiliconFlowUpgradeModal(page);
 	const aliyunUpgrade = await verifyAliyunUpgrade(page, { pluginId: PLUGIN_ID, setViewportMode, viewports: VIEWPORTS, themes: THEMES, outputDir: OUTPUT_DIR });
 	const recordingStorageLayouts = await verifyRecordingStorageSettings(page, {
@@ -6589,6 +6604,7 @@ try {
 		meetingWorkspaceIntegration,
 		semanticChecks: {
 			localOpenAISettings: true,
+			meetingSense: true,
 			localAsrLifecycle: true,
 			recordingStorageSettings: true,
 			recordingStorageIntegration: true,
@@ -6633,6 +6649,7 @@ try {
 		recordingSummaryIntegration,
 		siliconFlowMockChain,
 		localOpenAISettings,
+		meetingSense,
 		aliyunUpgrade,
 		localAsrLifecycle,
 		gettingStartedGuideLayouts: gettingStartedLayouts.guideLayouts,

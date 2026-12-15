@@ -33,6 +33,8 @@ import {
 } from "../providers/provider-capabilities";
 import {
 	diagnoseTranscriptionProviderSettings,
+	validateMeetingSenseAddress,
+	validateMeetingSenseKey,
 	type ProviderDiagnosticItem,
 	type ProviderDiagnosticSeverity
 } from "../providers/provider-diagnostics";
@@ -47,6 +49,7 @@ import {
 } from "../analysis/openai-model-catalog";
 import { diagnoseMemoryProviderSettings } from "../memory/memory-provider";
 import { getSanitizedErrorMessage } from "../security/redaction";
+import { getMeetingSenseBaseUrl } from "../security/meetingsense-endpoint";
 import {
 	clearStatusIndicator,
 	renderStatusIndicator,
@@ -221,6 +224,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	private settingsGuideFinished: (() => void) | null = null;
 	private deferredSaveTimers = new Map<string, number>();
 	private deferredSaveCallbacks = new Map<string, () => Promise<boolean>>();
+	private pendingTranscriptionSaves = new Map<string, Promise<boolean>>();
 	private customTranscriptionModelProvider: OfflineTranscriptionProviderId | null = null;
 	private stopActiveHotkeyCapture: (() => void) | null = null;
 
@@ -888,12 +892,18 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	}
 
 	private renderTranscriptionAutomationSettings(containerEl: HTMLElement): void {
+		const meetingSense = this.plugin.settings.offlineTranscription.provider === "meetingsense";
+		const en = this.plugin.settings.copyLanguage === "en";
+		const manualOnly = en
+			? "MeetingSense requires manual confirmation for each upload. Your other providers keep their settings."
+			: "MeetingSense 需要手动确认上传，后台任务会跳过。其他服务商仍沿用原有设置。";
 		new Setting(containerEl)
 			.setName("手动转写前确认上传")
-			.setDesc("开启后，手动转写会先显示服务商、Base URL、模型和文件大小；自动化转写会跳过需要确认的上传，避免后台发送音频。")
+			.setDesc(meetingSense ? manualOnly : "开启后，手动转写会先显示服务商、Base URL、模型和文件大小；自动化转写会跳过需要确认的上传，避免后台发送音频。")
 			.addToggle((toggle) =>
 				toggle
-					.setValue(this.plugin.settings.confirmBeforeTranscription)
+					.setValue(meetingSense || this.plugin.settings.confirmBeforeTranscription)
+					.setDisabled(meetingSense)
 					.onChange(async (value) => {
 						this.plugin.settings.confirmBeforeTranscription = value;
 						await this.plugin.saveSettings();
@@ -914,10 +924,12 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("自动识别 Markdown 音频链接")
-			.setDesc("监听笔记变更，发现新增音频链接后将音频后台上传到当前转写服务商，并自动生成转写稿和补充链接。带有 Echo Notes 隐私标记的笔记会跳过自动化。")
+			.setDesc(meetingSense ? (en ? "Select the link and transcribe it manually." : "请选中音频链接，手动发起转写。")
+				: "监听笔记变更，发现新增音频链接后将音频后台上传到当前转写服务商，并自动生成转写稿和补充链接。带有 Echo Notes 隐私标记的笔记会跳过自动化。")
 			.addToggle((toggle) =>
 				toggle
-					.setValue(this.plugin.settings.autoTranscribeOnAudioLink)
+					.setValue(!meetingSense && this.plugin.settings.autoTranscribeOnAudioLink)
+					.setDisabled(meetingSense)
 					.onChange(async (value) => {
 						this.plugin.settings.autoTranscribeOnAudioLink = value;
 						await this.plugin.saveSettings();
@@ -926,10 +938,12 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("自动识别新音频文件")
-			.setDesc("监听 Vault 新增音频文件，并在后台上传到当前转写服务商以自动生成转写稿；该模式没有来源笔记隐私标记，也不会回写来源笔记。")
+			.setDesc(meetingSense ? (en ? "New recordings are not uploaded automatically." : "新增录音不会自动上传。")
+				: "监听 Vault 新增音频文件，并在后台上传到当前转写服务商以自动生成转写稿；该模式没有来源笔记隐私标记，也不会回写来源笔记。")
 			.addToggle((toggle) =>
 				toggle
-					.setValue(this.plugin.settings.autoTranscribeOnAudioCreated)
+					.setValue(!meetingSense && this.plugin.settings.autoTranscribeOnAudioCreated)
+					.setDisabled(meetingSense)
 					.onChange(async (value) => {
 						this.plugin.settings.autoTranscribeOnAudioCreated = value;
 						await this.plugin.saveSettings();
@@ -988,6 +1002,11 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					.addOption("offline", "离线转写")
 					.setValue(this.plugin.settings.transcriptionMode)
 					.onChange(async (value) => {
+						if (this.getSelectedTranscriptionConfig().provider === "meetingsense" &&
+							(!await this.flushDeferredTextSaves("transcription-") || !containerEl.isConnected)) {
+							dropdown.setValue(this.plugin.settings.transcriptionMode);
+							return;
+						}
 						this.plugin.settings.transcriptionMode = value === "realtime" ? "realtime" : "offline";
 						await this.plugin.saveSettings();
 						this.refreshSettings();
@@ -1030,6 +1049,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		const isMosi = !isRealtime && config.provider === "mosi";
 		const isAgentPlan = config.provider === "volcengine-agentplan";
 		const isLocalOpenAI = config.provider === "local-openai-compatible";
+		const isMeetingSense = config.provider === "meetingsense";
+		const en = this.plugin.settings.copyLanguage === "en";
 		if (config.provider !== "siliconflow" && !isLocalOpenAI) {
 			this.customTranscriptionModelProvider = null;
 		}
@@ -1040,7 +1061,10 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			.setDesc(
 				isRealtime
 					? "实时转写目前固定使用火山引擎 AgentPlan。"
-					: "选择用于 Vault 中已有音频文件转写的服务商。"
+					: isMeetingSense
+						? (en ? "On the company network, confirm each recording before it is sent to the company Windows service. Transcripts are not forwarded automatically."
+							: "仅限公司办公网。确认后将整场录音上传到公司 Windows 服务，稿件不会自动发送给外部分析或记忆服务。")
+						: "选择用于 Vault 中已有音频文件转写的服务商。"
 			)
 			.addDropdown((dropdown) => {
 				if (isRealtime) {
@@ -1051,31 +1075,56 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				}
 
 				for (const [value, label] of Object.entries(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS)) {
-					dropdown.addOption(value, getProviderOptionLabel(value, label));
-					}
+					dropdown.addOption(value, en && value === "meetingsense" ? "MeetingSense (company intranet)" : getProviderOptionLabel(value, label));
+				}
 				return dropdown
 					.setValue(config.provider)
 					.onChange(async (value) => {
-						if (!isOfflineTranscriptionProviderId(value)) {
-							return;
+						if (!isOfflineTranscriptionProviderId(value) || dropdown.selectEl.disabled) return;
+						const restoreFocus = (isMeetingSense || value === "meetingsense") && dropdown.selectEl.matches(":focus");
+						const controls = Array.from(containerEl.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button"));
+						const disabled = controls.map(control => control.disabled);
+						controls.forEach(control => { control.disabled = true; });
+						let previous: Pick<EchoNotesPlugin["settings"], "offlineTranscription" | "offlineTranscriptionByProvider"> | undefined;
+						try {
+							if (!await this.flushDeferredTextSaves("transcription-") || !containerEl.isConnected) {
+								dropdown.setValue(this.plugin.settings.offlineTranscription.provider);
+								return;
+							}
+							previous = {
+								offlineTranscription: this.plugin.settings.offlineTranscription,
+								offlineTranscriptionByProvider: this.plugin.settings.offlineTranscriptionByProvider
+							};
+							this.customTranscriptionModelProvider = null;
+							switchOfflineTranscriptionProvider(this.plugin.settings, value);
+							await this.plugin.saveSettings();
+							this.refreshSettings();
+						} catch (error) {
+							if (previous && this.plugin.settings.offlineTranscription.provider === value) {
+								Object.assign(this.plugin.settings, previous);
+							}
+							new Notice(`转写服务商保存失败：${getSanitizedErrorMessage(error)}`);
+							this.refreshSettings();
+						} finally {
+							controls.forEach((control, index) => { control.disabled = disabled[index] ?? false; });
+							const owner = dropdown.selectEl.ownerDocument;
+							if (restoreFocus && owner.activeElement === owner.body) {
+								this.settingsContainerEl?.querySelector<HTMLSelectElement>('[data-echo-notes-guide-target="transcription-provider"] select')
+									?.focus({ preventScroll: true });
+							}
 						}
-						if (!await this.flushDeferredTextSaves("transcription-")) {
-							dropdown.setValue(this.plugin.settings.offlineTranscription.provider);
-							return;
-						}
-						this.customTranscriptionModelProvider = null;
-						switchOfflineTranscriptionProvider(this.plugin.settings, value);
-						await this.plugin.saveSettings();
-						this.refreshSettings();
 					});
 			});
 		providerSetting.settingEl.dataset.echoNotesGuideTarget = "transcription-provider";
 
-		const apiKey = this.plugin.getApiKey(config.provider);
+		const apiKey = this.plugin.getApiKey(config.provider, config.baseUrl);
 		const apiKeyDescription = createFragment();
-		apiKeyDescription.appendText(isLocalOpenAI
-			? "本机服务无需认证时可留空。填写后仅保存到当前服务商的 Obsidian SecretStorage，不会复用其他服务商密钥。"
-			: "按服务商隔离保存到 Obsidian SecretStorage，不会写入插件设置文件。");
+		apiKeyDescription.appendText(isMeetingSense
+			? (en ? "Set the approved Base URL below in Advanced settings first. SecretStorage binds your personal key to that address."
+				: "请先在下方「高级配置」填写公司核准的 Base URL。个人密钥由 SecretStorage 保存，更换地址后需重新填写。")
+			: isLocalOpenAI
+				? "本机服务无需认证时可留空。填写后仅保存到当前服务商的 Obsidian SecretStorage，不会复用其他服务商密钥。"
+				: "按服务商隔离保存到 Obsidian SecretStorage，不会写入插件设置文件。");
 		this.appendProviderSignupLink(apiKeyDescription, config.provider);
 		const apiKeySetting = new Setting(containerEl)
 			.setName(isAgentPlan ? "AgentPlan 专属 API Key" : isLocalOpenAI ? "API Key（可选）" : "API Key")
@@ -1085,7 +1134,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		if (isLocalOpenAI && !apiKey) {
 			renderStatusIndicator(apiKeyStatusEl, { tone: "neutral", text: "无需认证时可留空" }, setIcon);
 		}
-		apiKeySetting.addText((text) => {
+		if (!isMeetingSense) apiKeySetting.addText((text) => {
 			text.inputEl.type = "password";
 			text
 				.setPlaceholder(isLocalOpenAI ? "可选：本机服务的 API Key" : "sk-...")
@@ -1096,7 +1145,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			}, (value) => !isLocalOpenAI && value && value.length < 8 ? "API Key 少于 8 个字符，请确认是否完整。" : undefined, apiKeyStatusEl);
 			return text;
 		});
-		apiKeySetting.controlEl.append(apiKeyStatusEl);
+		if (!isMeetingSense) apiKeySetting.controlEl.append(apiKeyStatusEl);
 
 		if (!isRealtime && config.provider === "aliyun-bailian") {
 			new Setting(containerEl)
@@ -1133,6 +1182,12 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					}));
 			}
 
+		} else if (isMeetingSense) {
+			new Setting(containerEl)
+				.setName("转写模型")
+				.setDesc(en ? "SenseVoice automatically separates speakers and returns timestamps. No speaker count is needed."
+					: "SenseVoice 自动区分发言人，保留每段发言的时间范围，无需填写人数。")
+				.addText(text => text.setValue(config.model).setDisabled(true));
 		} else if (!isRealtime && isLocalOpenAI) {
 			this.renderLocalOpenAIModelSetting(containerEl, config);
 		} else if (!isRealtime && config.provider === "siliconflow") {
@@ -1276,7 +1331,9 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		const baseUrlSetting = new Setting(advancedEl)
 			.setName("Base URL")
 			.setDesc(this.getBaseUrlDescription());
-		baseUrlSetting.addText((text) => {
+		if (isMeetingSense) {
+			this.bindMeetingSenseCredentials(baseUrlSetting, apiKeySetting, apiKeyStatusEl, config.baseUrl);
+		} else baseUrlSetting.addText((text) => {
 			text
 				.setPlaceholder(this.getProviderDefaults().baseUrl)
 				.setValue(config.baseUrl)
@@ -1311,19 +1368,26 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		new Setting(advancedEl)
 			.setName("默认转写语言")
 			.setDesc(
-				isLocalOpenAI
-					? "中文为主的会议可选择中文（zh）；auto 会自动判断，中英混合可先比较两者。不会自动改变当前选择。"
-					: isAgentPlan
-					? this.getTranscriptionLanguageDescription()
-					: `${this.getTranscriptionLanguageDescription()} 如需其他代码，可使用下方自定义语言代码。`
+				isMeetingSense
+					? (en ? "Chinese by default. Select auto to detect the language." : "默认中文。选择自动识别后，由服务判断录音语言。")
+					: isLocalOpenAI
+						? "中文为主的会议可选择中文（zh）；auto 会自动判断，中英混合可先比较两者。不会自动改变当前选择。"
+						: isAgentPlan
+							? this.getTranscriptionLanguageDescription()
+							: `${this.getTranscriptionLanguageDescription()} 如需其他代码，可使用下方自定义语言代码。`
 			)
 			.addDropdown((dropdown) => {
-				for (const [value, label] of Object.entries(TRANSCRIPTION_LANGUAGE_LABELS)) {
-					if (!isLocalOpenAI || ["auto", "zh", "en"].includes(value)) dropdown.addOption(value, label);
-				}
-				if (!Object.prototype.hasOwnProperty.call(TRANSCRIPTION_LANGUAGE_LABELS, config.language) ||
-					(isLocalOpenAI && !["auto", "zh", "en"].includes(config.language))) {
-					dropdown.addOption(config.language, `自定义：${config.language}`);
+				if (isMeetingSense) {
+					dropdown.addOption("zh", en ? "Chinese (zh)" : TRANSCRIPTION_LANGUAGE_LABELS.zh);
+					dropdown.addOption("auto", en ? "Automatic (auto)" : TRANSCRIPTION_LANGUAGE_LABELS.auto);
+				} else {
+					for (const [value, label] of Object.entries(TRANSCRIPTION_LANGUAGE_LABELS)) {
+						if (!isLocalOpenAI || ["auto", "zh", "en"].includes(value)) dropdown.addOption(value, label);
+					}
+					if (!Object.prototype.hasOwnProperty.call(TRANSCRIPTION_LANGUAGE_LABELS, config.language) ||
+						(isLocalOpenAI && !["auto", "zh", "en"].includes(config.language))) {
+						dropdown.addOption(config.language, `自定义：${config.language}`);
+					}
 				}
 				return dropdown
 					.setValue(config.language || "auto")
@@ -1332,14 +1396,14 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 						if (current.provider !== config.provider) return;
 						current.language = normalizeTranscriptionLanguageForProvider(current.provider, value || "auto");
 						await this.plugin.saveSettings();
-						if (current.language !== value) {
+						if (isAgentPlan && current.language !== value) {
 							new Notice("AgentPlan 说话人分离仅支持 auto 或中文，已自动切换为 auto。");
 							this.refreshSettings();
 						}
 					});
 			});
 
-		if (!isRealtime && !isAgentPlan) {
+		if (!isRealtime && !isAgentPlan && !isMeetingSense) {
 			const languageSetting = new Setting(advancedEl)
 				.setName("自定义语言代码")
 				.setDesc("填写当前离线服务商支持的语言代码；清空不会改变当前语言。");
@@ -1378,6 +1442,83 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			this.renderTranscriptionRecordingSettings(containerEl);
 		}
 
+	}
+
+	private bindMeetingSenseCredentials(addressSetting: Setting, keySetting: Setting, status: HTMLElement, baseUrl: string): void {
+		const desktop = !Platform.isMobile && this.app.vault.adapter instanceof FileSystemAdapter;
+		const language = this.plugin.settings.copyLanguage;
+		const en = language === "en";
+		const keyId = "transcription-api-key:meetingsense";
+		let keyInput: HTMLInputElement;
+		let boundAddress: string | undefined;
+		const bind = (address: string): void => {
+			boundAddress = desktop ? getMeetingSenseBaseUrl(address) : undefined;
+			keyInput.disabled = !boundAddress;
+			keyInput.removeAttribute("aria-invalid");
+			keyInput.value = boundAddress ? this.plugin.getApiKey("meetingsense", boundAddress) : "";
+			if (boundAddress) {
+				this.setSecretSaveStatus(status, keyInput.value ? "saved" : "empty");
+			} else {
+				renderStatusIndicator(status, {
+					tone: "neutral",
+					text: desktop
+						? (en ? "Save the approved address first" : "请先保存获准的内网地址")
+						: (en ? "Use a local desktop Vault" : "请使用桌面端本地库")
+				}, setIcon);
+			}
+		};
+		keySetting.addText(text => {
+			keyInput = text.inputEl;
+			keyInput.type = "password";
+			keyInput.autocomplete = "off";
+			keyInput.setAttribute("aria-label", en ? "Personal API Key" : "个人 API Key");
+			text.setPlaceholder(en ? "Personal API Key" : "个人 API Key");
+			bind(baseUrl);
+			this.bindDeferredTextSave(keySetting, keyId, keyInput, async value => {
+				const address = boundAddress;
+				if (!address || this.getSelectedTranscriptionConfig().provider !== "meetingsense") return;
+				if (value !== this.plugin.getApiKey("meetingsense", address)) {
+					await this.plugin.saveApiKey("meetingsense", value, address);
+				}
+				if (boundAddress === address) this.setSecretSaveStatus(status, value ? "saved" : "cleared");
+			}, value => validateMeetingSenseKey(value, language), status);
+		});
+		keySetting.controlEl.append(status);
+		addressSetting.addText(text => {
+			text.setValue(baseUrl).setPlaceholder("https://…/v1").setDisabled(!desktop);
+			text.inputEl.setAttribute("aria-label", "Base URL");
+			text.inputEl.addEventListener("input", () => {
+				// Cancel the old key's 80 ms blur write before a different endpoint can be saved.
+				if (!boundAddress || getMeetingSenseBaseUrl(text.inputEl.value) === boundAddress) return;
+				const timer = this.deferredSaveTimers.get(keyId);
+				if (timer !== undefined) window.clearTimeout(timer);
+				this.deferredSaveTimers.delete(keyId);
+				bind("");
+			});
+			this.bindDeferredTextSave(addressSetting, "transcription-base-url", text.inputEl, async value => {
+				const address = value ? getMeetingSenseBaseUrl(value) : "";
+				const current = this.getSelectedTranscriptionConfig();
+				if (!desktop || address === undefined || current.provider !== "meetingsense") return;
+				const previous = current.baseUrl;
+				if (address !== previous) {
+					await this.plugin.saveApiKey("meetingsense", "", previous);
+					const latest = this.getSelectedTranscriptionConfig();
+					if (!text.inputEl.isConnected || text.inputEl.value.trim() !== value ||
+						latest.provider !== "meetingsense" || latest.baseUrl !== previous) return;
+					latest.baseUrl = address;
+					try {
+						await this.plugin.saveSettings();
+					} catch (error) {
+						const active = this.plugin.settings.offlineTranscription;
+						if (active.provider === "meetingsense" && active.baseUrl === address) active.baseUrl = previous;
+						const profile = this.plugin.settings.offlineTranscriptionByProvider.meetingsense;
+						if (profile?.baseUrl === address) profile.baseUrl = previous;
+						throw error;
+					}
+				}
+				if (text.inputEl.isConnected && text.inputEl.value.trim() === value && boundAddress !== address) bind(address);
+			}, value => value ? validateMeetingSenseAddress(value, language) : undefined);
+		});
 	}
 
 	private renderLocalOpenAIModelSetting(containerEl: HTMLElement, config: TranscriptionConfig): void {
@@ -1752,7 +1893,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				id: "fusion",
 				label: "融合转写",
 				description: "双路转写与人工校对",
-				state: this.plugin.settings.dualModelProofreading.enabled ? "已开启" : "未开启"
+				state: config.provider === "meetingsense" ? "当前模型不支持"
+					: this.plugin.settings.dualModelProofreading.enabled ? "已开启" : "未开启"
 			},
 			{
 				id: "speaker",
@@ -1921,6 +2063,13 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 	private renderFusionTranscriptionPanel(containerEl: HTMLElement): void {
 		const config = this.plugin.settings.offlineTranscription;
+		if (config.provider === "meetingsense") {
+			const heading = this.renderCapabilityPanelHeading(containerEl, "融合转写", this.plugin.settings.copyLanguage === "en"
+				? "Only the company service receives this recording. A second model and external proofreading are disabled."
+				: "录音只发送到公司内网服务，不调用第二个模型或外部校对。");
+			this.renderTranscriptionCapabilityStatus(heading, { state: "unsupported", stateLabel: "当前模型不支持" });
+			return;
+		}
 		const feature = this.plugin.settings.dualModelProofreading;
 		const heading = this.renderCapabilityPanelHeading(containerEl, "融合转写", "对同一录音生成两份原始转写，默认阅读主稿；差异在校对面板中人工选择。仅复用 AI 分析连接进行文本校对，不会创建第二套密钥。");
 		const validation = config.provider === "siliconflow"
@@ -1972,6 +2121,13 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		const isMosi = mode !== "realtime" && config.provider === "mosi";
 		const isAgentPlan = config.provider === "volcengine-agentplan";
 		const view = this.getTranscriptionCapabilityViews(config, capability).find((item) => item.id === "speaker")!;
+		if (config.provider === "meetingsense") {
+			const heading = this.renderCapabilityPanelHeading(containerEl, "说话人分离", this.plugin.settings.copyLanguage === "en"
+				? "Speaker numbers and time ranges are included automatically. Speaker numbers apply only to this recording."
+				: "自动区分发言人，并显示每段发言的时间范围。编号仅对本次录音有效。");
+			this.renderTranscriptionCapabilityStatus(heading, view);
+			return;
+		}
 		const heading = this.renderCapabilityPanelHeading(containerEl, "说话人分离", "区分不同发言人，并控制转写稿中的说话人标记。");
 		let enabled = false;
 		if (!capability.supportsSpeakerDiarization) {
@@ -2311,7 +2467,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			capability.supportsSpeakerDiarization,
 			speakerEnabled ? "enabled" : "disabled"
 		);
-		if (config.provider === "volcengine-agentplan" ||
+		if (config.provider === "volcengine-agentplan" || config.provider === "meetingsense" ||
 			(config.provider === "local-openai-compatible" && capability.supportsSpeakerDiarization)) {
 			speaker.state = "fixed";
 			speaker.stateLabel = config.provider === "local-openai-compatible" ? "随模型启用" : "始终开启";
@@ -3468,19 +3624,26 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			.addButton((button) =>
 				button
 					.setButtonText("检查转写配置")
-					.onClick(() => {
-					const config = this.getSelectedTranscriptionConfig();
-					const result = diagnoseTranscriptionProviderSettings(config, this.plugin.getApiKey(config.provider), {
-						isMobile: Platform.isMobile,
-						isFileSystemVault: this.app.vault.adapter instanceof FileSystemAdapter,
-						usage: this.getSelectedTranscriptionMode()
-					});
-					new ProviderDiagnosticsModal(
-						this.app,
-						result.providerLabel,
-						result.canAttemptTranscription,
-						result.items
-					).open();
+					.onClick(async () => {
+						if (this.getSelectedTranscriptionConfig().provider === "meetingsense" &&
+							(!await this.flushDeferredTextSaves("transcription-") || containerEl.querySelector('[aria-invalid="true"]'))) {
+							new Notice(this.plugin.settings.copyLanguage === "en" ? "Check the address and key before continuing." : "请先修正内网地址或密钥并保存。");
+							return;
+						}
+						if (!containerEl.isConnected) return;
+						const config = this.getSelectedTranscriptionConfig();
+						const result = diagnoseTranscriptionProviderSettings(config, this.plugin.getApiKey(config.provider, config.baseUrl), {
+							isMobile: Platform.isMobile,
+							isFileSystemVault: this.app.vault.adapter instanceof FileSystemAdapter,
+							copyLanguage: this.plugin.settings.copyLanguage,
+							usage: this.getSelectedTranscriptionMode()
+						});
+						new ProviderDiagnosticsModal(
+							this.app,
+							result.providerLabel,
+							result.canAttemptTranscription,
+							result.items
+						).open();
 					})
 			);
 	}
@@ -3759,6 +3922,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		validationEl.setAttribute("aria-live", "polite");
 		const renderValidation = (value: string): boolean => {
 			const message = validate?.(value);
+			inputEl.setAttribute("aria-invalid", String(Boolean(message)));
 			if (message) {
 				renderStatusIndicator(validationEl, { tone: "failed", text: message, live: "polite" }, setIcon);
 			} else if (value.trim()) {
@@ -3772,7 +3936,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			}
 			return !message;
 		};
-		const commit = async (): Promise<boolean> => {
+		const write = async (): Promise<boolean> => {
+			if (this.deferredSaveCallbacks.get(key) !== commit) return true;
 			const existing = this.deferredSaveTimers.get(key);
 			if (existing !== undefined) {
 				window.clearTimeout(existing);
@@ -3783,7 +3948,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			if (!renderValidation(value)) return false;
 			try {
 				await save(value);
-				if (!feedbackEl) {
+				if (!feedbackEl && inputEl.value.trim() === value) {
 					renderStatusIndicator(validationEl, {
 						tone: "success",
 						text: value ? "已保存" : "已清除",
@@ -3792,6 +3957,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				}
 				return true;
 			} catch (error) {
+				if (inputEl.value.trim() !== value) return false;
+				inputEl.setAttribute("aria-invalid", "true");
 				renderStatusIndicator(validationEl, {
 					tone: "failed",
 					text: `保存失败：${getSanitizedErrorMessage(error)}`,
@@ -3800,8 +3967,19 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				return false;
 			}
 		};
+		const commit = async (): Promise<boolean> => {
+			if (!key.startsWith("transcription-")) return write();
+			const current = this.pendingTranscriptionSaves.get(key);
+			const pending = current ? current.then(write) : write();
+			this.pendingTranscriptionSaves.set(key, pending);
+			try { return await pending; }
+			finally {
+				if (this.pendingTranscriptionSaves.get(key) === pending) this.pendingTranscriptionSaves.delete(key);
+			}
+		};
 		this.deferredSaveCallbacks.set(key, commit);
 		const schedule = (delay: number): void => {
+			if (!inputEl.isConnected || this.deferredSaveCallbacks.get(key) !== commit) return;
 			const existing = this.deferredSaveTimers.get(key);
 			if (existing !== undefined) {
 				window.clearTimeout(existing);
@@ -3819,6 +3997,11 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	}
 
 	private async flushDeferredTextSaves(prefix: "transcription-" | "analysis-"): Promise<boolean> {
+		if (prefix === "transcription-") {
+			for (const pending of this.pendingTranscriptionSaves.values()) {
+				if (!await pending) return false;
+			}
+		}
 		const keys = [...this.deferredSaveTimers.keys()].filter((key) => key.startsWith(prefix));
 		for (const key of keys) {
 			if (await this.deferredSaveCallbacks.get(key)?.() === false) return false;
@@ -3941,6 +4124,10 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				return "LM Studio OpenAI 兼容基础地址，默认 http://localhost:1234/v1。需确认本地服务支持音频转写接口。";
 			case "local-openai-compatible":
 				return "本机 OpenAI 兼容音频服务地址，默认 http://127.0.0.1:18080/v1。仅支持 localhost、127.0.0.1 或 [::1]；长录音会流式上传，无需手动切分。";
+			case "meetingsense":
+				return this.plugin.settings.copyLanguage === "en"
+					? "Enter the HTTPS address from IT. The /v1 path is added automatically. Changing the address clears the old key."
+					: "填写管理员提供的 HTTPS 地址，插件会自动补齐 /v1。更换地址会清除原密钥。";
 			case "siliconflow":
 				return "硅基流动（SiliconFlow）API 基础地址。";
 			case "mosi":
@@ -4043,6 +4230,8 @@ function getEndpointShapeLabel(endpointShape: string): string {
 			return "AgentPlan ASR WebSocket";
 		case "mosi-transcription":
 			return "MOSI /v1/audio/transcriptions";
+		case "meetingsense-transcription":
+			return "MeetingSense /v1/audio/transcriptions";
 		case "custom":
 			return "专用接口";
 		default:
