@@ -281,6 +281,8 @@ export interface EchoNotesSettings {
 	transcriptionMode: TranscriptionMode;
 	offlineTranscription: TranscriptionConfig<OfflineTranscriptionProviderId>;
 	offlineTranscriptionByProvider: OfflineTranscriptionProfiles;
+	/** Restore the last explicit model choice when returning from another service. */
+	lastLocalTranscriptionProvider: "local-openai-compatible" | "meetingsense";
 	realtimeTranscription: RealtimeTranscriptionConfig;
 	apiKey?: string;
 	agentPlanSpeakerLabelStyle: AgentPlanSpeakerLabelStyle;
@@ -397,15 +399,30 @@ export const MEMORY_PROVIDER_LABELS: Record<MemoryProviderId, string> = {
 	"custom-openai-compatible": "自定义兼容接口（Custom OpenAI-compatible）"
 };
 
-export const OFFLINE_TRANSCRIPTION_PROVIDER_LABELS: Record<OfflineTranscriptionProviderId, string> = {
+/** Only these services appear in the provider dropdown. Runtime identities also drive privacy and credentials. */
+export const OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS = {
 	"aliyun-bailian": "阿里百炼（Alibaba Bailian）",
 	siliconflow: "硅基流动（SiliconFlow）",
 	mosi: "MOSI（可选说话人分离）",
 	ollama: "Ollama",
 	"lm-studio": "LM Studio",
-	"local-openai-compatible": "本地模型（OpenAI 兼容）",
+	"local-openai-compatible": "本地模型（OpenAI 兼容）"
+} satisfies Record<Exclude<OfflineTranscriptionProviderId, "meetingsense">, string>;
+
+export const OFFLINE_TRANSCRIPTION_PROVIDER_LABELS: Record<OfflineTranscriptionProviderId, string> = {
+	...OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS,
 	meetingsense: "MeetingSense（公司内网）"
 };
+
+export function getTranscriptionProviderOption(provider: TranscriptionProviderId) {
+	return provider === "meetingsense" ? "local-openai-compatible" : provider;
+}
+
+export function getLocalModelOption(config: TranscriptionConfig): string {
+	// An existing custom loopback model may also be named sensevoice-meeting.
+	if (config.provider === "meetingsense") return MEETINGSENSE_MODEL;
+	return LOCAL_OPENAI_MODEL_OPTIONS.some(option => option.id === config.model) ? config.model : "__custom__";
+}
 
 export const PROVIDER_LABELS: Record<TranscriptionProviderId, string> = {
 	"volcengine-agentplan": "火山引擎 AgentPlan",
@@ -1083,6 +1100,7 @@ export const DEFAULT_SETTINGS: EchoNotesSettings = {
 		aliyunFiletrans: { ...DEFAULT_ALIYUN_FILETRANS_SETTINGS }
 	},
 	offlineTranscriptionByProvider: {},
+	lastLocalTranscriptionProvider: "local-openai-compatible",
 	realtimeTranscription: {
 		provider: "volcengine-agentplan",
 		baseUrl: AGENTPLAN_ASYNC_BASE_URL,
@@ -1376,6 +1394,11 @@ export function normalizeEchoNotesSettings(rawData: unknown): EchoNotesSettings 
 		settings.offlineTranscription,
 		mosiSpeakerDiarizationEnabled
 	);
+	settings.lastLocalTranscriptionProvider = offlineProvider === "meetingsense" || offlineProvider === "local-openai-compatible"
+		? offlineProvider
+		: raw.lastLocalTranscriptionProvider === "meetingsense" && settings.offlineTranscriptionByProvider.meetingsense
+			? "meetingsense"
+			: "local-openai-compatible";
 	settings.realtimeTranscription = {
 		provider: "volcengine-agentplan",
 		baseUrl: AGENTPLAN_ASYNC_BASE_URL,
@@ -1632,6 +1655,9 @@ export function switchOfflineTranscriptionProvider(
 	settings: EchoNotesSettings,
 	provider: OfflineTranscriptionProviderId
 ): void {
+	if (provider === "local-openai-compatible" || provider === "meetingsense") {
+		settings.lastLocalTranscriptionProvider = provider;
+	}
 	const profiles = normalizeOfflineTranscriptionProfiles(
 		settings.offlineTranscriptionByProvider,
 		settings.offlineTranscription,

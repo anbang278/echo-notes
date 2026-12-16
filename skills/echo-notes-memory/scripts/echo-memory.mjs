@@ -160,13 +160,16 @@ var PROVIDER_DEFAULTS = {
     language: "zh"
   }
 };
-var OFFLINE_TRANSCRIPTION_PROVIDER_LABELS = {
+var OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS = {
   "aliyun-bailian": "\u963F\u91CC\u767E\u70BC\uFF08Alibaba Bailian\uFF09",
   siliconflow: "\u7845\u57FA\u6D41\u52A8\uFF08SiliconFlow\uFF09",
   mosi: "MOSI\uFF08\u53EF\u9009\u8BF4\u8BDD\u4EBA\u5206\u79BB\uFF09",
   ollama: "Ollama",
   "lm-studio": "LM Studio",
-  "local-openai-compatible": "\u672C\u5730\u6A21\u578B\uFF08OpenAI \u517C\u5BB9\uFF09",
+  "local-openai-compatible": "\u672C\u5730\u6A21\u578B\uFF08OpenAI \u517C\u5BB9\uFF09"
+};
+var OFFLINE_TRANSCRIPTION_PROVIDER_LABELS = {
+  ...OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS,
   meetingsense: "MeetingSense\uFF08\u516C\u53F8\u5185\u7F51\uFF09"
 };
 var PROVIDER_LABELS = {
@@ -756,6 +759,7 @@ var DEFAULT_SETTINGS = {
     aliyunFiletrans: { ...DEFAULT_ALIYUN_FILETRANS_SETTINGS }
   },
   offlineTranscriptionByProvider: {},
+  lastLocalTranscriptionProvider: "local-openai-compatible",
   realtimeTranscription: {
     provider: "volcengine-agentplan",
     baseUrl: AGENTPLAN_ASYNC_BASE_URL,

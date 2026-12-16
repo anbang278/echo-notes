@@ -49,7 +49,7 @@ import {
 } from "../analysis/openai-model-catalog";
 import { diagnoseMemoryProviderSettings } from "../memory/memory-provider";
 import { getSanitizedErrorMessage } from "../security/redaction";
-import { getMeetingSenseBaseUrl } from "../security/meetingsense-endpoint";
+import { getMeetingSenseBaseUrl, MEETINGSENSE_MODEL } from "../security/meetingsense-endpoint";
 import {
 	clearStatusIndicator,
 	renderStatusIndicator,
@@ -74,7 +74,7 @@ import {
 	COPY_LANGUAGE_LABELS,
 	DEFAULT_ANALYSIS_TEMPLATE_VERSION,
 	DEFAULT_ANALYSIS_SYSTEM_PROMPT,
-	OFFLINE_TRANSCRIPTION_PROVIDER_LABELS,
+	OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS,
 	PROVIDER_DEFAULTS,
 	PROVIDER_LABELS,
 	TRANSCRIPTION_LANGUAGE_LABELS,
@@ -82,7 +82,9 @@ import {
 	formatHotkey,
 	getAnalysisTemplateCategoryDefinition,
 	groupAnalysisTemplatesByCategory,
+	getLocalModelOption,
 	getOfflineTranscriptionProviderDefaults,
+	getTranscriptionProviderOption,
 	getMosiTranscriptionModel,
 	isAnalysisProviderId,
 	isMemoryProviderId,
@@ -1043,6 +1045,58 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		);
 	}
 
+	/** A local model change can switch transport, so finish saving the old profile before redrawing either selector. */
+	private async changeOfflineSelection(
+		containerEl: HTMLElement,
+		select: HTMLSelectElement,
+		previousValue: string,
+		provider: OfflineTranscriptionProviderId,
+		localModel?: string
+	): Promise<void> {
+		if (select.disabled || !select.isConnected) return;
+		const restoreFocus = select.matches(":focus");
+		const controls = Array.from(containerEl.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button"));
+		const disabled = controls.map(control => control.disabled);
+		controls.forEach(control => { control.disabled = true; });
+		const oldCustom = this.customTranscriptionModelProvider;
+		let previous: Pick<EchoNotesPlugin["settings"], "offlineTranscription" | "offlineTranscriptionByProvider" | "lastLocalTranscriptionProvider"> | undefined;
+		try {
+			if (!await this.flushDeferredTextSaves("transcription-") || !containerEl.isConnected) {
+				select.value = previousValue;
+				return;
+			}
+			const settings = this.plugin.settings;
+			previous = {
+				offlineTranscription: settings.offlineTranscription,
+				offlineTranscriptionByProvider: settings.offlineTranscriptionByProvider,
+				lastLocalTranscriptionProvider: settings.lastLocalTranscriptionProvider
+			};
+			this.customTranscriptionModelProvider = localModel === "__custom__" ? "local-openai-compatible" : null;
+			if (localModel !== "__custom__" || settings.offlineTranscription.provider !== provider) {
+				switchOfflineTranscriptionProvider(settings, provider);
+				if (provider === "local-openai-compatible" && localModel && localModel !== "__custom__") {
+					settings.offlineTranscription.model = localModel;
+				}
+				await this.plugin.saveSettings();
+			}
+			if (containerEl.isConnected) this.refreshSettings();
+		} catch (error) {
+			if (previous && this.plugin.settings.offlineTranscription.provider === provider) {
+				Object.assign(this.plugin.settings, previous);
+				this.customTranscriptionModelProvider = oldCustom;
+			}
+			new Notice(`${localModel ? "转写模型" : "转写服务商"}保存失败：${getSanitizedErrorMessage(error)}`);
+			if (containerEl.isConnected) this.refreshSettings();
+		} finally {
+			controls.forEach((control, index) => { control.disabled = disabled[index] ?? false; });
+			const owner = select.ownerDocument;
+			if (restoreFocus && owner.activeElement === owner.body) {
+				const selector = localModel ? "select[data-local-transcription-model]" : '[data-echo-notes-guide-target="transcription-provider"] select';
+				this.settingsContainerEl?.querySelector<HTMLSelectElement>(selector)?.focus({ preventScroll: true });
+			}
+		}
+	}
+
 	private renderTranscriptionServiceSettings(containerEl: HTMLElement): void {
 		const config = this.getSelectedTranscriptionConfig();
 		const isRealtime = this.getSelectedTranscriptionMode() === "realtime";
@@ -1062,8 +1116,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				isRealtime
 					? "实时转写目前固定使用火山引擎 AgentPlan。"
 					: isMeetingSense
-						? (en ? "On the company network, confirm each recording before it is sent to the company Windows service. Transcripts are not forwarded automatically."
-							: "仅限公司办公网。确认后将整场录音上传到公司 Windows 服务，稿件不会自动发送给外部分析或记忆服务。")
+						? (en ? "SenseVoice requires the company network. Each confirmed recording goes to the company Windows service. Transcripts are not forwarded automatically."
+							: "SenseVoice 仅限公司内网。确认后将整场录音上传到公司 Windows 服务，稿件不会自动发送给外部分析或记忆服务。")
 						: "选择用于 Vault 中已有音频文件转写的服务商。"
 			)
 			.addDropdown((dropdown) => {
@@ -1074,46 +1128,15 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 						.setDisabled(true);
 				}
 
-				for (const [value, label] of Object.entries(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS)) {
-					dropdown.addOption(value, en && value === "meetingsense" ? "MeetingSense (company intranet)" : getProviderOptionLabel(value, label));
+				for (const [value, label] of Object.entries(OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS)) {
+					dropdown.addOption(value, getProviderOptionLabel(value, label));
 				}
-				return dropdown
-					.setValue(config.provider)
-					.onChange(async (value) => {
-						if (!isOfflineTranscriptionProviderId(value) || dropdown.selectEl.disabled) return;
-						const restoreFocus = (isMeetingSense || value === "meetingsense") && dropdown.selectEl.matches(":focus");
-						const controls = Array.from(containerEl.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button"));
-						const disabled = controls.map(control => control.disabled);
-						controls.forEach(control => { control.disabled = true; });
-						let previous: Pick<EchoNotesPlugin["settings"], "offlineTranscription" | "offlineTranscriptionByProvider"> | undefined;
-						try {
-							if (!await this.flushDeferredTextSaves("transcription-") || !containerEl.isConnected) {
-								dropdown.setValue(this.plugin.settings.offlineTranscription.provider);
-								return;
-							}
-							previous = {
-								offlineTranscription: this.plugin.settings.offlineTranscription,
-								offlineTranscriptionByProvider: this.plugin.settings.offlineTranscriptionByProvider
-							};
-							this.customTranscriptionModelProvider = null;
-							switchOfflineTranscriptionProvider(this.plugin.settings, value);
-							await this.plugin.saveSettings();
-							this.refreshSettings();
-						} catch (error) {
-							if (previous && this.plugin.settings.offlineTranscription.provider === value) {
-								Object.assign(this.plugin.settings, previous);
-							}
-							new Notice(`转写服务商保存失败：${getSanitizedErrorMessage(error)}`);
-							this.refreshSettings();
-						} finally {
-							controls.forEach((control, index) => { control.disabled = disabled[index] ?? false; });
-							const owner = dropdown.selectEl.ownerDocument;
-							if (restoreFocus && owner.activeElement === owner.body) {
-								this.settingsContainerEl?.querySelector<HTMLSelectElement>('[data-echo-notes-guide-target="transcription-provider"] select')
-									?.focus({ preventScroll: true });
-							}
-						}
-					});
+				const selected = getTranscriptionProviderOption(config.provider);
+				return dropdown.setValue(selected).onChange(async value => {
+					if (!isOfflineTranscriptionProviderId(value) || value === "meetingsense") return;
+					const provider = value === "local-openai-compatible" ? this.plugin.settings.lastLocalTranscriptionProvider : value;
+					await this.changeOfflineSelection(containerEl, dropdown.selectEl, selected, provider);
+				});
 			});
 		providerSetting.settingEl.dataset.echoNotesGuideTarget = "transcription-provider";
 
@@ -1182,13 +1205,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					}));
 			}
 
-		} else if (isMeetingSense) {
-			new Setting(containerEl)
-				.setName("转写模型")
-				.setDesc(en ? "SenseVoice automatically separates speakers and returns timestamps. No speaker count is needed."
-					: "SenseVoice 自动区分发言人，保留每段发言的时间范围，无需填写人数。")
-				.addText(text => text.setValue(config.model).setDisabled(true));
-		} else if (!isRealtime && isLocalOpenAI) {
+		} else if (!isRealtime && (isLocalOpenAI || isMeetingSense)) {
 			this.renderLocalOpenAIModelSetting(containerEl, config);
 		} else if (!isRealtime && config.provider === "siliconflow") {
 			const isOfficialModel = SILICONFLOW_TRANSCRIPTION_MODELS.some((model) => model === config.model);
@@ -1522,37 +1539,35 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	}
 
 	private renderLocalOpenAIModelSetting(containerEl: HTMLElement, config: TranscriptionConfig): void {
-		const isPreset = LOCAL_OPENAI_MODEL_OPTIONS.some((option) => option.id === config.model);
-		const custom = !isPreset || this.customTranscriptionModelProvider === "local-openai-compatible";
+		const meetingSense = config.provider === "meetingsense";
+		const en = this.plugin.settings.copyLanguage === "en";
+		const option = getLocalModelOption(config);
+		const custom = !meetingSense && (option === "__custom__" || this.customTranscriptionModelProvider === "local-openai-compatible");
+		const selected = custom ? "__custom__" : option;
 		new Setting(containerEl)
 			.setName("转写模型")
-			.setDesc("选择本机已部署的模型。更换模型后请核对服务地址和对应密钥，失败不会自动转至云端。")
-			.addDropdown((dropdown) => {
-				for (const option of LOCAL_OPENAI_MODEL_OPTIONS) dropdown.addOption(option.id, option.label);
+			.setDesc(meetingSense
+				? (en ? "MeetingSense automatically separates speakers and returns timestamps. No speaker count is needed."
+					: "MeetingSense 自动区分发言人，保留每段发言的时间范围，无需填写人数。")
+				: (en ? "Choose a model on this computer or SenseVoice on the company network. Each keeps its own address and key."
+					: "选择本机模型或公司内网的 SenseVoice。本机与内网分别保存地址和密钥。"))
+			.addDropdown(dropdown => {
+				for (const model of LOCAL_OPENAI_MODEL_OPTIONS) dropdown.addOption(model.id, model.label);
+				dropdown.addOption(MEETINGSENSE_MODEL, en ? "SenseVoice (company intranet)" : "SenseVoice（公司内网 · 自动分人）");
 				dropdown.addOption("__custom__", "自定义模型");
-				return dropdown.setValue(custom ? "__custom__" : config.model).onChange(async (value) => {
-					if (value === "__custom__") {
-						this.customTranscriptionModelProvider = "local-openai-compatible";
-						this.refreshSettings();
-						return;
-					}
-					this.customTranscriptionModelProvider = null;
-					const timer = this.deferredSaveTimers.get("transcription-local-custom-model");
-					if (timer !== undefined) window.clearTimeout(timer);
-					this.deferredSaveTimers.delete("transcription-local-custom-model");
-					try {
-						await this.saveLocalOpenAIModel(value);
-					} catch (error) {
-						new Notice(`模型保存失败：${getSanitizedErrorMessage(error)}`);
-					}
-					this.refreshSettings();
+				dropdown.selectEl.dataset.localTranscriptionModel = "true";
+				return dropdown.setValue(selected).onChange(async value => {
+					if (!value) return;
+					const provider = value === MEETINGSENSE_MODEL ? "meetingsense" : "local-openai-compatible";
+					await this.changeOfflineSelection(containerEl, dropdown.selectEl, selected, provider, value);
 				});
 			});
+		if (meetingSense) return;
 		if (custom) {
 			const setting = new Setting(containerEl).setName("自定义转写模型")
 				.setDesc("填写本机服务提供的模型 ID；不会自动下载或切换服务端模型。");
 			setting.addText((text) => {
-				text.setPlaceholder("例如本地服务返回的模型 ID").setValue(isPreset ? "" : config.model);
+				text.setPlaceholder("例如本地服务返回的模型 ID").setValue(option === "__custom__" ? config.model : "");
 				this.bindDeferredTextSave(setting, "transcription-local-custom-model", text.inputEl,
 					async (value) => { await this.saveLocalOpenAIModel(value); this.refreshModelInfo?.(); },
 					(value) => value ? undefined : "模型 ID 不能为空。");

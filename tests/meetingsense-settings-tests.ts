@@ -3,7 +3,10 @@ import test from "node:test";
 import {
 	DEFAULT_SETTINGS,
 	OFFLINE_TRANSCRIPTION_PROVIDER_LABELS,
+	OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS,
+	getLocalModelOption,
 	getOfflineTranscriptionProviderDefaults,
+	getTranscriptionProviderOption,
 	isOfflineTranscriptionProviderId,
 	normalizeEchoNotesSettings,
 	switchOfflineTranscriptionProvider,
@@ -17,6 +20,51 @@ import { isRetryablePolicyStatus, resolveProviderTranscriptionPolicy, shouldPreC
 const origin = "https://meeting.corp.test:9443";
 const expected = { provider: "meetingsense", model: "sensevoice-meeting", language: "zh", baseUrl: "" } as const;
 const configured = { ...expected, baseUrl: origin + "/v1" };
+
+test("The six original services include SenseVoice under Local models without changing 0.6.1 routing", () => {
+	assert.deepEqual(Object.keys(OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS), [
+		"aliyun-bailian", "siliconflow", "mosi", "ollama", "lm-studio", "local-openai-compatible"
+	]);
+	const upgraded = normalizeEchoNotesSettings({ offlineTranscription: configured });
+	assert.equal(getTranscriptionProviderOption(upgraded.offlineTranscription.provider), "local-openai-compatible");
+	assert.equal(getLocalModelOption(upgraded.offlineTranscription), "sensevoice-meeting");
+	assert.deepEqual(upgraded.offlineTranscription, configured);
+	assert.equal(upgraded.lastLocalTranscriptionProvider, "meetingsense");
+	switchOfflineTranscriptionProvider(upgraded, "lm-studio");
+	const reopened = normalizeEchoNotesSettings(JSON.parse(JSON.stringify(upgraded)));
+	assert.equal(reopened.lastLocalTranscriptionProvider, "meetingsense");
+	switchOfflineTranscriptionProvider(reopened, reopened.lastLocalTranscriptionProvider);
+	assert.deepEqual(reopened.offlineTranscription, configured);
+	switchOfflineTranscriptionProvider(reopened, "local-openai-compatible");
+	assert.equal(reopened.lastLocalTranscriptionProvider, "local-openai-compatible");
+	assert.equal(reopened.offlineTranscription.baseUrl, "http://127.0.0.1:18080/v1");
+	assert.equal(getLocalModelOption(reopened.offlineTranscription), "mlx-community/Qwen3-ASR-0.6B-8bit");
+	assert.deepEqual(reopened.offlineTranscriptionByProvider.meetingsense, configured);
+});
+
+test("A custom loopback model with the same ID cannot opt in to the intranet", () => {
+	const local = { provider: "local-openai-compatible", model: "sensevoice-meeting", language: "en", baseUrl: "http://localhost:18999/v1" };
+	const saved = normalizeEchoNotesSettings({
+		offlineTranscription: local, offlineTranscriptionByProvider: { meetingsense: configured },
+		lastLocalTranscriptionProvider: "meetingsense"
+	});
+	assert.equal(getLocalModelOption(saved.offlineTranscription), "__custom__");
+	assert.equal(saved.lastLocalTranscriptionProvider, local.provider);
+	switchOfflineTranscriptionProvider(saved, "siliconflow");
+	const reloaded = normalizeEchoNotesSettings(saved);
+	switchOfflineTranscriptionProvider(reloaded, reloaded.lastLocalTranscriptionProvider);
+	assert.equal(reloaded.offlineTranscription.baseUrl, local.baseUrl);
+	assert.equal(reloaded.offlineTranscription.provider, local.provider);
+	assert.equal(reloaded.offlineTranscription.language, local.language);
+	assert.equal(getLocalModelOption(reloaded.offlineTranscription), "__custom__");
+	for (const raw of [
+		{ lastLocalTranscriptionProvider: "meetingsense" },
+		{ lastLocalTranscriptionProvider: "invalid", offlineTranscriptionByProvider: { meetingsense: configured } },
+		{ offlineTranscriptionByProvider: { meetingsense: configured } }
+	]) {
+		assert.equal(normalizeEchoNotesSettings(raw).lastLocalTranscriptionProvider, local.provider);
+	}
+});
 
 test("MeetingSense is opt-in and switching providers preserves previously selected 0.6 settings", () => {
 	assert.equal(isOfflineTranscriptionProviderId("meetingsense"), true);

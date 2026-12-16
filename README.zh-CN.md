@@ -73,7 +73,7 @@ Echo Notes 不只是一个录音转写插件，也不只是一个会议纪要工
 - 在设置页选择“实时转写”或“离线转写”，两种模式使用相互隔离的 Provider 配置。
 - 实时模式由 Echo Notes 独立采集麦克风，立即创建 WebM 录音附件和 `.transcript.md`，并持续写入临时文字、确定分句、说话人和时间范围。
 - AgentPlan 连接失败时继续保存本地录音和已经确定的正文，停止后可在任务中心手动选择“使用离线 Provider 重试”，不会自动产生第二次调用费用。
-- 离线模式支持阿里百炼、硅基流动、MOSI、Ollama、LM Studio、[本地模型（OpenAI 兼容）](docs/local-model-transcription.md) 和 [MeetingSense（公司内网）](docs/meetingsense-intranet-asr.md)，用于转写 Vault 中已有音频。本地入口支持有界流式上传和 MLX 任务恢复，无 25MiB 客户端限制。
+- 离线模式支持阿里百炼、硅基流动、MOSI、Ollama、LM Studio 和[本地模型（OpenAI 兼容）](docs/local-model-transcription.md)，用于转写 Vault 中已有音频。本机模型支持流式上传和 MLX 任务恢复。使用公司内网时，在同一模型列表选择 [SenseVoice](docs/meetingsense-intranet-asr.md)。
 - 转写当前笔记中选中的音频链接。
 - 扫描并转写当前笔记中的全部支持音频链接。
 - 生成带 source metadata 的 Markdown 转写稿。
@@ -121,16 +121,15 @@ Echo Notes 不只是一个录音转写插件，也不只是一个会议纪要工
 - MOSI（可选说话人分离）：可在普通转写 `moss-transcribe` 与多说话人转写 `moss-transcribe-diarize` 之间切换
 - Ollama：通过本地 OpenAI-compatible `/audio/transcriptions` 端点转写
 - LM Studio：通过本地 OpenAI-compatible `/audio/transcriptions` 端点转写
-- [本地模型（OpenAI 兼容）](docs/local-model-transcription.md) 使用本机回环地址
-- [MeetingSense（公司内网）](docs/meetingsense-intranet-asr.md) 将整场录音传到获准的 Windows 服务，自动区分发言人并保留每段起止时间
+- [本地模型（OpenAI 兼容）](docs/local-model-transcription.md) 可选择本机回环服务上的模型。选择 [SenseVoice（公司内网 · 自动分人）](docs/meetingsense-intranet-asr.md) 时，确认后将整场录音传到公司批准的 Windows 服务，自动区分发言人并保留每段起止时间
 
 AgentPlan 实时转写的官方 `bigmodel_async` Base URL 和模型保持只读。MOSI 的官方 Base URL 也保持只读，模型由“说话人分离”开关自动派生：开启时使用 `moss-transcribe-diarize`，关闭时使用 `moss-transcribe`。MeetingSense 固定使用 `sensevoice-meeting`。设置页会根据当前模式展示相应语言、麦克风或离线 Provider 配置，以及接口形态、大小限制、分段、时间戳和说话人分离能力。
 
-**使用 MeetingSense** 需要桌面端本地库、办公网和个人密钥。管理员先为 Obsidian 进程配置 `ECHO_NOTES_MEETINGSENSE_ORIGINS`，填入获准的 HTTPS 来源，多个来源用英文逗号隔开，不含路径和密钥。未配置时无法上传。在「离线转写 → 转写服务」选择 MeetingSense，先展开「高级配置」填写 Base URL，再填写个人 API Key。更换地址需重新填密钥。语言可选中文或自动识别，无需填人数或启动隧道。
+**使用 MeetingSense** 需要桌面端本地库、办公网和个人密钥。管理员先为 Obsidian 进程配置 `ECHO_NOTES_MEETINGSENSE_ORIGINS`，填入获准的 HTTPS 来源，多个来源用英文逗号隔开，不含路径和密钥。未配置时无法上传。在「离线转写 → 转写服务」将服务商设为「本地模型（OpenAI 兼容）」，转写模型选「SenseVoice（公司内网 · 自动分人）」。先展开「高级配置」填写 Base URL，再填写个人 API Key。更换地址需重新填密钥。语言可选中文或自动识别，无需填人数或启动隧道。
 
 自检只核对本地配置。每次手动确认后才会核验模型并流式上传，整场录音只提交一次。试用协议上限为两小时、含表单开销 512 MiB。插件不另存音频临时副本。网关须限制办公网来源并按用户隔离，服务方须落实文件清理。繁忙时提示稍后重试。上传后失联先核实结果，停止等待只会断开本机连接。写入失败时留在当前会话，通过任务中心「仅重试保存」。公司会议稿暂停分析、校对和记忆外发，并从外部 Agent 快照中排除。请同时核对本地库和同步权限。
 
-本地模型的自动启停位于“转写 → 能力增强 → 本地服务自动启停”；“转写服务”的自定义语言代码下方也提供跳转。粘贴或逐级选择 ASR 安装目录，点击“识别此目录”，核对候选、来源和配置差异后确认填入，再主动启用。保留手动配置入口；应用候选后自动管理保持关闭。浏览、识别、预览、保存和启用均不执行命令或探测服务。
+本机模型的自动启停位于“转写 → 能力增强 → 本地服务自动启停”；“转写服务”的自定义语言代码下方也提供跳转。粘贴或逐级选择 ASR 安装目录，点击“识别此目录”，核对候选、来源和配置差异后确认填入，再主动启用。保留手动配置入口；应用候选后自动管理保持关闭。浏览、识别、预览、保存和启用均不执行命令或探测服务。
 
 识别使用本机规则，不调用 AI、不上传文件、不导入或执行服务代码。仅检索所选目录及三层子目录，最多 1,000 个目录项、单文件 256 KiB、累计 2 MiB、五秒，支持取消并提示不完整结果；跳过依赖、虚拟环境、模型、缓存、日志和隐藏配置目录，不跟随内部软链接（配套 Python 解释器仅核对可用性）。Apple Silicon macOS 上，配套 MLX 启停脚本摘要、服务文件和解释器匹配后，可按安装目录与当前端口生成完整配置。目录自带清单只用于交叉核对，不证明发布者身份。其他服务显示来源线索及文档明确的启动候选，缺失字段需手动补充；填入新候选时，未识别的启停命令留空，避免混用旧安装的命令。Windows/Linux 保留手动配置与线索，移动端仅显示说明。
 
@@ -247,7 +246,7 @@ AgentPlan 与开启说话人分离后的 MOSI 转写稿会显示说话人标签�
 1. 打开 Obsidian 设置中的 Echo Notes。
 2. 在 Provider 上方选择“实时转写”或“离线转写”。新安装默认离线模式和阿里百炼。
 3. 实时模式：填写 AgentPlan 专属 API Key，在“高级能力”中选择语言、说话人标签样式和麦克风；官方 Base URL 与模型只读。只有刷新麦克风或开始录音时才会申请权限。
-4. 离线模式：选择阿里百炼、硅基流动、MOSI、Ollama、LM Studio、本地模型或 MeetingSense，按需填写 API Key 并确认可用配置；在“高级能力”中配置说话人分离、热词增强、上下文增强和核心录音机。MOSI 的官方 Base URL 只读，通过“说话人分离”开关切换自动派生的只读模型。
+4. 离线模式：选择阿里百炼、硅基流动、MOSI、Ollama、LM Studio 或本地模型（含内网 SenseVoice），按需填写 API Key 并确认可用配置；在“高级能力”中配置说话人分离、热词增强、上下文增强和核心录音机。MOSI 的官方 Base URL 只读，通过“说话人分离”开关切换自动派生的只读模型。
 5. 在“文案语言”中选择中文或英文，控制回写链接和生成文稿中的固定文案。
 
 实时命令：

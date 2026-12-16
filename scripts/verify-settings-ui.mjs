@@ -3281,8 +3281,9 @@ async function verifyLocalOpenAISettings(page) {
 			localDefaults.model === "mlx-community/Qwen3-ASR-0.6B-8bit" && localDefaults.language === "auto" && localDefaults.keyEmpty,
 			"本地模型默认值或独立空 Key 不正确");
 		assert(JSON.stringify(await getSettingOptionValues(page, "转写模型")) === JSON.stringify([
-			"mlx-community/Qwen3-ASR-0.6B-8bit", "local/qwen3-asr-0.6b-sortformer-4spk", "OpenMOSS-Team/MOSS-Transcribe-Diarize", "__custom__"
-		]), "本地模型缺少普通、分说话人与自定义选项");
+			"mlx-community/Qwen3-ASR-0.6B-8bit", "local/qwen3-asr-0.6b-sortformer-4spk", "OpenMOSS-Team/MOSS-Transcribe-Diarize",
+			"sensevoice-meeting", "__custom__"
+		]), "本地模型应包含原有模型、内网 SenseVoice 和自定义模型");
 		assert(await (await getActiveSetting(page, "API Key（可选）")).isVisible(), "本地模型未说明 Key 可选");
 		await (await getActiveSetting(page, "转写配置自检")).getByRole("button", { name: "检查转写配置", exact: true }).click();
 		const diagnosticModal = page.locator(".echo-notes-provider-diagnostics-modal");
@@ -3479,7 +3480,7 @@ async function verifyTabs(page) {
 	);
 	assert(
 		JSON.stringify(await getSettingOptionValues(page, "服务商")) ===
-			JSON.stringify(["aliyun-bailian", "siliconflow", "mosi", "ollama", "lm-studio", "local-openai-compatible", "meetingsense"]),
+			JSON.stringify(["aliyun-bailian", "siliconflow", "mosi", "ollama", "lm-studio", "local-openai-compatible"]),
 		"离线转写服务商的成员或顺序不正确"
 	);
 	assert(

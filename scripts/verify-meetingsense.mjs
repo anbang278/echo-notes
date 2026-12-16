@@ -10,6 +10,9 @@ import path from "node:path";
 const origin = "https://asr.echo-notes.test";
 const identity = "isolated-test-meetingsense";
 const model = "sensevoice-meeting";
+const localProvider = "local-openai-compatible";
+const localModel = "mlx-community/Qwen3-ASR-0.6B-8bit";
+const localIdentity = "isolated-loopback-only";
 const seconds = 3600;
 const bytes = seconds * 8000 * 2 + 44;
 
@@ -81,6 +84,7 @@ export async function verifyMeetingSense(page, {
 		await page.evaluate(async ({ pluginId, port, cert }) => {
 			const plugin = window.app.plugins.plugins[pluginId];
 			const previous = structuredClone(plugin.settings);
+			const previousLocalKey = plugin.getApiKey("local-openai-compatible");
 			const tab = plugin.settingTab;
 			const stage = tab.activeSettingsStage, section = tab.activeTranscriptionSettingsSection;
 			const https = window.require("https");
@@ -90,6 +94,7 @@ export async function verifyMeetingSense(page, {
 				restore: async () => {
 					https.request = request;
 					await plugin.saveApiKey("meetingsense", "", plugin.settings.offlineTranscription.baseUrl);
+					await plugin.saveApiKey("local-openai-compatible", previousLocalKey);
 					Object.assign(plugin.settings, previous);
 					await plugin.saveSettings();
 					tab.activeSettingsStage = stage;
@@ -115,14 +120,36 @@ export async function verifyMeetingSense(page, {
 		const setting = name => getActiveSetting(page, name);
 		const select = async name => (await setting(name)).locator('select:not([aria-hidden="true"])');
 		const provider = await select("服务商");
+		const services = await provider.locator("option").evaluateAll(options => options.map(o => o.value));
+		assert.deepEqual(services, ["aliyun-bailian", "siliconflow", "mosi", "ollama", "lm-studio", localProvider]);
 		await provider.focus();
-		await selectSettingOption(page, "服务商", "meetingsense");
+		await selectSettingOption(page, "服务商", localProvider);
 		await page.waitForFunction(() => document.activeElement?.closest('[data-echo-notes-guide-target="transcription-provider"]'));
+		const modelSelect = await select("转写模型");
+		assert.equal(await modelSelect.inputValue(), localModel);
+		assert.match(await modelSelect.locator(`option[value="${model}"]`).textContent(), /SenseVoice.*公司内网.*自动分人/);
+		assert.equal(await getActivePanel(page).locator('[data-capability-tab="local-asr"]').count(), 1);
+		const localKey = (await setting("API Key（可选）")).locator('input[type="password"]');
+		await localKey.fill(localIdentity);
+		await modelSelect.focus();
+		await selectSettingOption(page, "转写模型", model);
+		await page.waitForFunction(() => document.activeElement?.matches("select[data-local-transcription-model]"));
+		const checkSelection = async () => {
+			assert.equal(await provider.inputValue(), localProvider);
+			assert.equal(await modelSelect.inputValue(), model);
+			assert.equal(await provider.locator('option[value="meetingsense"]').count(), 0);
+			assert.match(await (await setting("服务商")).textContent(), /确认后.*上传.*公司 Windows/);
+			assert.equal(await getActivePanel(page).getByText("本地模型能力", { exact: true }).count(), 0);
+			assert.equal(await getActivePanel(page).locator('[data-capability-tab="local-asr"]').count(), 0);
+			assert.equal(await page.evaluate(() => window.echoTestMeetingSense.plugin.settings.offlineTranscription.provider), "meetingsense");
+		};
+		await checkSelection();
 		const key = (await setting("API Key")).locator('input[type="password"]');
 		assert(await key.isDisabled(), "未配置获准地址时不能使用个人密钥");
-		const fixedModel = (await setting("转写模型")).locator("input");
-		assert.equal(await fixedModel.inputValue(), model);
-		assert(await fixedModel.isDisabled());
+		assert.equal(await key.inputValue(), "", "不能复用本机密钥");
+		await getActivePanel(page).locator('.echo-notes-settings-section-panel[id$="-transcription-service"]').screenshot({
+			path: path.join(outputDir, "meetingsense-local-model.png")
+		});
 		const base = (await setting("Base URL")).locator("input");
 		if (!await base.isVisible()) await base.locator("xpath=ancestor::details[1]/summary").click();
 		const language = await select("默认转写语言");
@@ -149,7 +176,58 @@ export async function verifyMeetingSense(page, {
 		await setKey("isolated-first-identity");
 		await setUrl("https://second.echo-notes.test");
 		await setUrl(origin);
-		await setKey(identity);
+		// Switch immediately with an outstanding key write, then reload from the isolated vault.
+		await key.fill(identity);
+		await selectSettingOption(page, "转写模型", localModel);
+		assert.equal(await modelSelect.inputValue(), localModel);
+		assert.equal(await localKey.inputValue(), localIdentity);
+		assert.equal(await (await setting("Base URL")).locator("input").inputValue(), "http://127.0.0.1:18080/v1");
+		await selectSettingOption(page, "转写模型", model);
+		await checkSelection();
+		assert.equal(await key.inputValue(), identity);
+		await selectSettingOption(page, "服务商", "lm-studio");
+		await page.evaluate(async () => {
+			const p = window.echoTestMeetingSense.plugin;
+			await p.loadSettings();
+			p.settingTab.showDestination("transcription-service");
+		});
+		await selectSettingOption(page, "服务商", localProvider);
+		await checkSelection();
+		assert.equal(await key.inputValue(), identity);
+		assert.equal(await base.inputValue(), origin + "/v1");
+		assert.equal(await language.inputValue(), "auto");
+		// A failed selection change must restore both the visible picker and the upload destination.
+		await page.evaluate(() => {
+			const p = window.echoTestMeetingSense.plugin;
+			const save = p.saveSettings;
+			p.saveSettings = async function() {
+				p.saveSettings = save;
+				throw new Error("isolated model switch failure");
+			};
+		});
+		await selectSettingOption(page, "转写模型", "__custom__");
+		await checkSelection();
+		assert.equal(await key.inputValue(), identity);
+		const failedSwitch = page.locator(".notice").filter({ hasText: "isolated model switch failure" });
+		await failedSwitch.waitFor({ state: "visible" });
+		await selectSettingOption(page, "转写模型", "__custom__");
+		assert.equal(await localKey.inputValue(), localIdentity);
+		const customModel = (await setting("自定义转写模型")).locator("input");
+		await customModel.fill(model);
+		await selectSettingOption(page, "转写模型", model);
+		await selectSettingOption(page, "转写模型", "__custom__");
+		assert.equal(await customModel.inputValue(), model);
+		assert.equal(await page.evaluate(() => window.echoTestMeetingSense.plugin.settings.offlineTranscription.provider), localProvider);
+		await selectSettingOption(page, "转写模型", model);
+		await page.evaluate(async () => {
+			const p = window.echoTestMeetingSense.plugin;
+			await p.loadSettings();
+			p.settingTab.showDestination("transcription-service");
+		});
+		await checkSelection();
+		assert.equal(await key.inputValue(), identity);
+		if (!await base.isVisible()) await base.locator("xpath=ancestor::details[1]/summary").click();
+		await failedSwitch.waitFor({ state: "hidden", timeout: 10000 });
 		const layouts = [];
 		for (const viewport of viewports) {
 			for (const theme of themes) {
@@ -275,7 +353,9 @@ export async function verifyMeetingSense(page, {
 		assert.deepEqual(result, { analysisBlocked: true, memoryBlocked: true, diagnosticsSafe: true, status: "success", attempts: 2, backlink: true, complete: true, sixSpeakers: true, privateContentExcluded: true, released: true });
 		assert.deepEqual(gateway.requests.map(r => r.method), ["GET", "POST"]);
 		assert(gateway.requests.every(r => r.authorized) && gateway.requests[1].validForm, "请求字段、授权、文件长度或表单有误");
-		return { layouts, privateWhileConfirmingBlocked: true, isolatedTls: true, localCheckRequests: 0, syntheticSeconds: seconds, fileBytes: bytes,
+		return { layouts, services, selectedService: localProvider, selectedModel: model, modelProfileIsolation: true,
+			switchRollback: true, restoredAfterReload: true, sameNameCustomStaysLocal: true, keyboardFocusRestored: true,
+			privateWhileConfirmingBlocked: true, isolatedTls: true, localCheckRequests: 0, syntheticSeconds: seconds, fileBytes: bytes,
 			uploadRequests: 1, multipartBytes: gateway.requests[1].received, saveOnlyRetry: true, ...result };
 	} finally {
 		await gateway.close();
