@@ -127,7 +127,7 @@ export async function verifyMeetingSense(page, {
 		await page.waitForFunction(() => document.activeElement?.closest('[data-echo-notes-guide-target="transcription-provider"]'));
 		const modelSelect = await select("转写模型");
 		assert.equal(await modelSelect.inputValue(), localModel);
-		assert.match(await modelSelect.locator(`option[value="${model}"]`).textContent(), /SenseVoice.*公司内网.*自动分人/);
+		assert.equal(await modelSelect.locator(`option[value="${model}"]`).textContent(), "SenseVoice");
 		assert.equal(await getActivePanel(page).locator('[data-capability-tab="local-asr"]').count(), 1);
 		const localKey = (await setting("API Key（可选）")).locator('input[type="password"]');
 		await localKey.fill(localIdentity);

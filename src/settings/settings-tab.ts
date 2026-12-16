@@ -1553,7 +1553,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					: "选择本机模型或公司内网的 SenseVoice。本机与内网分别保存地址和密钥。"))
 			.addDropdown(dropdown => {
 				for (const model of LOCAL_OPENAI_MODEL_OPTIONS) dropdown.addOption(model.id, model.label);
-				dropdown.addOption(MEETINGSENSE_MODEL, en ? "SenseVoice (company intranet)" : "SenseVoice（公司内网 · 自动分人）");
+				dropdown.addOption(MEETINGSENSE_MODEL, "SenseVoice");
 				dropdown.addOption("__custom__", "自定义模型");
 				dropdown.selectEl.dataset.localTranscriptionModel = "true";
 				return dropdown.setValue(selected).onChange(async value => {

@@ -121,11 +121,11 @@ Echo Notes 不只是一个录音转写插件，也不只是一个会议纪要工
 - MOSI（可选说话人分离）：可在普通转写 `moss-transcribe` 与多说话人转写 `moss-transcribe-diarize` 之间切换
 - Ollama：通过本地 OpenAI-compatible `/audio/transcriptions` 端点转写
 - LM Studio：通过本地 OpenAI-compatible `/audio/transcriptions` 端点转写
-- [本地模型（OpenAI 兼容）](docs/local-model-transcription.md) 可选择本机回环服务上的模型。选择 [SenseVoice（公司内网 · 自动分人）](docs/meetingsense-intranet-asr.md) 时，确认后将整场录音传到公司批准的 Windows 服务，自动区分发言人并保留每段起止时间
+- [本地模型（OpenAI 兼容）](docs/local-model-transcription.md) 可选择本机回环服务上的模型。选择 [SenseVoice](docs/meetingsense-intranet-asr.md) 时，确认后将整场录音传到公司批准的 Windows 服务，自动区分发言人并保留每段起止时间
 
 AgentPlan 实时转写的官方 `bigmodel_async` Base URL 和模型保持只读。MOSI 的官方 Base URL 也保持只读，模型由“说话人分离”开关自动派生：开启时使用 `moss-transcribe-diarize`，关闭时使用 `moss-transcribe`。MeetingSense 固定使用 `sensevoice-meeting`。设置页会根据当前模式展示相应语言、麦克风或离线 Provider 配置，以及接口形态、大小限制、分段、时间戳和说话人分离能力。
 
-**使用 MeetingSense** 需要桌面端本地库、办公网和个人密钥。管理员先为 Obsidian 进程配置 `ECHO_NOTES_MEETINGSENSE_ORIGINS`，填入获准的 HTTPS 来源，多个来源用英文逗号隔开，不含路径和密钥。未配置时无法上传。在「离线转写 → 转写服务」将服务商设为「本地模型（OpenAI 兼容）」，转写模型选「SenseVoice（公司内网 · 自动分人）」。先展开「高级配置」填写 Base URL，再填写个人 API Key。更换地址需重新填密钥。语言可选中文或自动识别，无需填人数或启动隧道。
+**使用 MeetingSense** 需要桌面端本地库、办公网和个人密钥。管理员先为 Obsidian 进程配置 `ECHO_NOTES_MEETINGSENSE_ORIGINS`，填入获准的 HTTPS 来源，多个来源用英文逗号隔开，不含路径和密钥。未配置时无法上传。在「离线转写 → 转写服务」将服务商设为「本地模型（OpenAI 兼容）」，转写模型选「SenseVoice」。先展开「高级配置」填写 Base URL，再填写个人 API Key。更换地址需重新填密钥。语言可选中文或自动识别，无需填人数或启动隧道。
 
 自检只核对本地配置。每次手动确认后才会核验模型并流式上传，整场录音只提交一次。试用协议上限为两小时、含表单开销 512 MiB。插件不另存音频临时副本。网关须限制办公网来源并按用户隔离，服务方须落实文件清理。繁忙时提示稍后重试。上传后失联先核实结果，停止等待只会断开本机连接。写入失败时留在当前会话，通过任务中心「仅重试保存」。公司会议稿暂停分析、校对和记忆外发，并从外部 Agent 快照中排除。请同时核对本地库和同步权限。
 

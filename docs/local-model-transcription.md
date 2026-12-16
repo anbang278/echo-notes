@@ -3,7 +3,7 @@
 在「录音转写 → 离线转写 → 转写服务」选择 **本地模型（OpenAI 兼容）**，再选择「转写模型」。
 
 - **本机转写**可使用 Qwen3、MOSS 或自定义模型，配置见下文。
-- **SenseVoice（公司内网 · 自动分人）** 使用 [MeetingSense 内网服务](meetingsense-intranet-asr.md)。录音经确认后上传到获准的公司 Windows 服务。内网地址、语言和个人密钥独立保存，切回本机模型会恢复本机配置。
+- **SenseVoice** 使用 [MeetingSense 内网服务](meetingsense-intranet-asr.md)。录音经确认后上传到获准的公司 Windows 服务。内网地址、语言和个人密钥独立保存，切回本机模型会恢复本机配置。
 
 ## 本机模型配置
 
