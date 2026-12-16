@@ -8,6 +8,7 @@ const PROJECT_BRANDS = [
 	"Echo Memory",
 	"AgentPlan",
 	"MOSI",
+	"SenseVoice",
 	"Audio recorder",
 	"Task Center",
 	"SecretStorage",
