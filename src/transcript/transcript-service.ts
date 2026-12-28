@@ -71,6 +71,7 @@ interface Attempt {
 	realtime: boolean;
 	closed: boolean;
 	assertActive?: () => void;
+	assertBeforeCommit?: () => Promise<void>;
 	durationSeconds?: number;
 }
 
@@ -176,12 +177,18 @@ export class TranscriptService {
 		return versions;
 	}
 
-	async beginAttempt(audioFile: TFile, signal?: AbortSignal): Promise<void> {
+	async beginAttempt(
+		audioFile: TFile,
+		signal?: AbortSignal,
+		guards?: { assertActive?: () => void; assertBeforeCommit?: () => Promise<void> }
+	): Promise<void> {
 		const file = this.getTranscriptFile(audioFile);
 		const path = file?.path ?? this.getTranscriptPath(audioFile);
 		const attempt: Attempt = {
 			file, path, source:createSourceAudioMetadata(audioFile), signal,
-			baseline:"", realtime:false, closed:false
+			realtime:false, closed:false, baseline:"",
+			assertActive: guards?.assertActive,
+			assertBeforeCommit: guards?.assertBeforeCommit
 		};
 		this.attempts.set(audioFile,attempt);
 		attempt.baseline = file ? await this.app.vault.read(file) : "";
@@ -431,6 +438,10 @@ export class TranscriptService {
 		session: DualModelProofreadingSession | undefined,
 		options: { restoring?: boolean; localRequestId?: string; prepared?: TranscriptEntry; onCandidate?: (entry: TranscriptEntry) => void }): Promise<TFile> {
 		this.assertCurrent(audio,attempt);
+		if (attempt.assertBeforeCommit) {
+			await attempt.assertBeforeCommit();
+			this.assertCurrent(audio,attempt);
+		}
 		const { restoring, localRequestId, prepared } = options;
 		const { path,file,baseline } = attempt;
 		const merged = file ? mergeManagedTranscriptDocument(baseline,content) : content;

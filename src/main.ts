@@ -7,7 +7,7 @@ import { LocalRecordingQueue, readableFailure, savedProgress, planCompletion, ty
 import { readAudioDurationSeconds } from "./audio/bounded-duration";
 import { createSiliconFlowBilling, describeSiliconFlowCost, SiliconFlowBillingError } from "./providers/siliconflow-billing-modal";
 import { createTranscriptionConfigurationFingerprint } from "./transcript/transcript-checkpoint";
-import { readTranscriptSourceReferences } from "./transcript/transcript-source-metadata";
+import { readTranscriptFields, readTranscriptSourceReferences } from "./transcript/transcript-source-metadata";
 import { MeetingWorkspaceService } from "./workspace/meeting-workspace-service";
 import { ECHO_NOTES_MEETING_VIEW_TYPE, MeetingWorkspaceView } from "./workspace/meeting-workspace-view";
 import {
@@ -197,6 +197,10 @@ import {
 import { formatLocalProgress, mergeLocalCheckpoint, LOCAL_TRANSCRIPT_SAVE_STAGE } from "./providers/local-task-lifecycle";
 import { diagnoseTranscriptionProviderSettings } from "./providers/provider-diagnostics";
 import {
+	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
+	getGoogleTranscribeControlledErrorMessage,
+	isControlledGoogleTranscribeErrorMessage,
+	shouldStopBatchOnTranscriptionError,
 	shouldWriteFailedTranscript,
 	TranscriptionError,
 	type TranscriptionResult,
@@ -227,6 +231,7 @@ import {
 import {
 	ALIYUN_FILETRANS_MODEL,
 	ALIYUN_FILETRANS_V30_MODEL,
+	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	cloneHotkey,
 	isAliyunFiletransModel,
 	formatHotkey,
@@ -239,6 +244,15 @@ import {
 	type EchoNotesSettings,
 	type TranscriptionProviderId
 } from "./settings/settings";
+import {
+	GOOGLE_TRANSCRIBE_GUARD_NOTICES,
+	canRetryWithGoogleGuard,
+	captureGeminiTranscribeRequest,
+	getGoogleTranscribeAutoSkipMessage,
+	isValidGoogleTranscribeConfig,
+	requiresPerFileUploadConfirmation,
+	type GeminiTranscribeRequest
+} from "./security/gemini-transcribe-guard";
 import { getSanitizedErrorMessage, sanitizeLogValue } from "./security/redaction";
 import { redactAnalysisInputText } from "./security/content-redaction";
 import {
@@ -254,6 +268,7 @@ import {
 } from "./security/provider-secrets";
 import {
 	buildTranscriptionUploadPreview,
+	getTranscriptionUploadConfirmCopy,
 	type UploadPreviewAudioFile
 } from "./security/upload-preview";
 import {
@@ -333,7 +348,9 @@ interface ProcessAudioResult {
 	transcriptFile: TFile;
 	intranet?: boolean;
 	analysisEligible: boolean;
+	analysisBlockedByConfirmation?: boolean;
 	diagnosticChainId: string;
+	stopBatchReason?: string;
 }
 
 interface TranscriptionUpgradeContext {
@@ -341,10 +358,12 @@ interface TranscriptionUpgradeContext {
 	decided?: boolean;
 	config?: EchoNotesSettings["offlineTranscription"];
 	cancelled?: boolean;
+	stopBatchReason?: string;
 }
 
 interface ProcessAudioOptions {
 	meetingSense?: MeetingSenseRequest;
+	geminiTranscribe?: GeminiTranscribeRequest;
 	checkMeetingSources?: () => Promise<boolean>;
 	auxiliaryOnly?: string;
 	queuedToken?: EchoNotesTask["queuedLocal"];
@@ -469,6 +488,9 @@ export default class EchoNotesPlugin extends Plugin {
 	private editorService = new EditorService();
 	private processingAudio = new Map<string, Promise<ProcessAudioResult | null>>();
 	private readonly meetingSenseRequests = new Map<string, MeetingSenseRequest>();
+	private geminiRequests?: Map<string, GeminiTranscribeRequest>;
+	private activeUploadConfirmModals?: Set<TranscriptionUploadConfirmModal>;
+	private lastGoogleAutoSkipNoticeAt = 0;
 	private siliconFlowUpgradePending: Promise<SiliconFlowUpgradeDecision | null> | null = null;
 	private siliconFlowUpgradeModal: SiliconFlowModelUpgradeModal | null = null;
 	private siliconFlowUpgradeRollback: (() => void) | null = null;
@@ -610,6 +632,11 @@ export default class EchoNotesPlugin extends Plugin {
 		this.aliyunUpgradeRollback = null;
 		this.aliyunUpgradeModal?.abort();
 		this.aliyunUpgradeModal = null;
+		for (const modal of this.activeUploadConfirmModals ?? []) {
+			modal.close();
+		}
+		this.activeUploadConfirmModals?.clear();
+		this.geminiRequests?.clear();
 		this.realtimeStartingStream?.getTracks().forEach((track) => track.stop());
 		this.coreRecordingStorageAdapter?.dispose();
 		if (this.persistentStateTimer !== null) {
@@ -765,7 +792,9 @@ export default class EchoNotesPlugin extends Plugin {
 				applicationLanguage: navigator.language || "unknown",
 				sessions,
 				tasks: selectedTasks.map((item) => ({
-					id: item.provider === "meetingsense" ? item.diagnosticSessionId ?? "meetingsense" : item.id,
+					id: item.provider === "meetingsense" || item.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
+						? item.diagnosticSessionId ?? item.provider
+						: item.id,
 					kind: item.kind,
 					status: item.status,
 					provider: item.provider,
@@ -1081,6 +1110,14 @@ export default class EchoNotesPlugin extends Plugin {
 		const task = this.taskCenter.getTask(taskId);
 		if (task?.provider !== "meetingsense" || task.status !== "running" || task.meetingSensePhase === "saving") return;
 		this.activeTranscriptionControllers.get(taskId)?.abort(new TranscriptionError("cancelled", "已停止本地等待。"));
+	}
+
+	cancelGoogleTranscribeTask(taskId: string): void {
+		const task = this.taskCenter.getTask(taskId);
+		if (task?.provider !== GOOGLE_TRANSCRIBE_PROVIDER_ID || task.status !== "running") return;
+		this.activeTranscriptionControllers.get(taskId)?.abort(
+			new TranscriptionError("cancelled", GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS.cancelled)
+		);
 	}
 
 	async retryTaskCenterTask(taskId: string): Promise<boolean> {
@@ -2461,6 +2498,9 @@ export default class EchoNotesPlugin extends Plugin {
 			if (active.provider !== provider || baseUrl !== undefined && active.baseUrl !== baseUrl) return "";
 			return readMeetingSenseCredential(this.app.secretStorage, active.baseUrl)?.apiKey ?? "";
 		}
+		if (provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+			return this.app.secretStorage.getSecret(getTranscriptionApiKeySecretId(provider)) ?? "";
+		}
 		const key = this.app.secretStorage.getSecret(getTranscriptionApiKeySecretId(provider));
 		return key ?? (provider === "local-openai-compatible" ? "" : this.settings.apiKey ?? "");
 	}
@@ -2482,6 +2522,12 @@ export default class EchoNotesPlugin extends Plugin {
 			throw new Error(`无法写入 Obsidian SecretStorage：${getSanitizedErrorMessage(error)}`, { cause: error });
 		}
 		if (this.settings.apiKey !== undefined) {
+			if (provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+				const legacy = typeof this.settings.apiKey === "string" ? this.settings.apiKey.trim() : "";
+				if (legacy && this.app.secretStorage.getSecret(LEGACY_API_KEY_SECRET_ID)?.trim() !== legacy) {
+					preserveUnboundTranscriptionKey(this.app.secretStorage, legacy);
+				}
+			}
 			delete this.settings.apiKey;
 			await this.saveSettings();
 		} else {
@@ -3399,7 +3445,9 @@ export default class EchoNotesPlugin extends Plugin {
 		const capability = local ? (config.model === LOCAL_OPENAI_MOSS_MODEL && /:18082\/v1\/?$/.test(config.baseUrl)
 			? "本地 MOSS · 单次 30 分钟、256 MiB，长会议请切换到支持分段的服务。"
 			: isEligibleLocalMlxEndpoint(config.baseUrl) ? "在本机处理，执行前核验服务的分段和断点能力。" : "在本机处理，标准接口未声明分段和断点能力。")
-			: "音频将上传到 " + config.provider + "。";
+			: config.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
+				? "音频将逐文件确认后上传至 Google Gemini Transcribe 1（美国可用，中国大陆地区暂未开放；免费服务内容可能用于产品改进与人工审阅，付费项目可能产生费用；超过 15 分钟本地分段上传）。"
+				: "音频将上传到 " + config.provider + "。";
 		return [config.model, seconds ? Math.ceil(seconds / 60) + " 分钟待转写" : "", capability,
 			describeSiliconFlowCost(config, dual.enabled && !validateDualModelConfiguration(config.model, dual.auxiliaryModel) ? dual.auxiliaryModel : undefined, seconds)
 		].filter(Boolean).join("\n");
@@ -3491,6 +3539,7 @@ export default class EchoNotesPlugin extends Plugin {
 					}
 				});
 				if (result?.intranet) return;
+				if (result?.analysisBlockedByConfirmation) return;
 				if (!result?.analysisEligible) { skipped++; return; }
 				transcript = result.transcriptFile;
 				chain = result.diagnosticChainId;
@@ -3504,10 +3553,23 @@ export default class EchoNotesPlugin extends Plugin {
 			if (templates.length) await this.runAnalysisBatch(transcript, templates, chain, undefined, false);
 		};
 		const safeRun = async (row: RecordingRow) => {
+			if (upgrade.stopBatchReason) { skipped++; return; }
 			try { await process(row); } catch (error) { skipped++; new Notice(row.file.name + " · " + readableFailure(getErrorMessage(error))); }
 		};
 		if (config.provider === "local-openai-compatible") await Promise.all(rows.map(safeRun));
-		else for (const row of rows) await safeRun(row);
+		else {
+			for (let index = 0; index < rows.length; index++) {
+				if (upgrade.stopBatchReason) {
+					skipped += rows.length - index;
+					break;
+				}
+				await safeRun(rows[index]);
+			}
+		}
+		if (upgrade.stopBatchReason) {
+			new Notice(`已停止本批后续录音上传，已完成结果已保留：${upgrade.stopBatchReason}`);
+			return `已触发限额或验证保护并停止后续上传（${skipped} 场未执行或需核对）：${upgrade.stopBatchReason}`;
+		}
 		return "已重新检查 " + rows.length + " 场" + (skipped ? " · " + skipped + " 场未执行或需核对" : "") + "，请以清单中的实际保存状态为准。";
 	}
 
@@ -3610,6 +3672,9 @@ export default class EchoNotesPlugin extends Plugin {
 		if (asr && running && asr.provider === "local-openai-compatible" && asr.localTask?.phase !== "saving" && asr.stage !== LOCAL_TRANSCRIPT_SAVE_STAGE) {
 			if (asr.localTask?.recoveryId && asr.localTask.phase === "transcribing") add("暂停", () => this.pauseTaskCenterLocalTask(asr.id));
 			add("取消", () => this.cancelTaskCenterLocalTask(asr.id));
+		}
+		if (asr && running && asr.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+			add("停止后续上传", () => this.cancelGoogleTranscribeTask(asr.id));
 		}
 		if (running && asr.remoteTask?.status === "PENDING") add("取消", () => this.cancelTaskCenterRemoteTask(asr.id));
 		if (problem && asr.retry) add(asr.retry.label, () => this.retryTaskCenterTask(asr.id));
@@ -3760,8 +3825,8 @@ export default class EchoNotesPlugin extends Plugin {
 
 	private async migrateApiKeyToSecretStorage(): Promise<void> {
 		const provider = getSelectedTranscriptionConfig(this.settings).provider;
-		// A newly added local provider must never inherit an unidentified legacy cloud credential.
-		if (provider === "local-openai-compatible" || provider === "meetingsense") {
+		// A newly added isolated provider must never inherit an unidentified legacy cloud credential.
+		if (provider === "local-openai-compatible" || provider === "meetingsense" || provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
 			if (this.settings.apiKey !== undefined) {
 				const legacy = typeof this.settings.apiKey === "string" ? this.settings.apiKey.trim() : "";
 				if (legacy && this.app.secretStorage.getSecret(LEGACY_API_KEY_SECRET_ID)?.trim() !== legacy) {
@@ -3831,6 +3896,10 @@ export default class EchoNotesPlugin extends Plugin {
 						return;
 					}
 					if (file.stat.ctime < this.loadedAt) {
+						return;
+					}
+					if (this.settings.offlineTranscription.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+						this.notifyGoogleAutoTranscribeSkipped();
 						return;
 					}
 					const pendingSource = this.coreRecordingStorageAdapter?.getPendingSource(file.path);
@@ -3993,7 +4062,7 @@ export default class EchoNotesPlugin extends Plugin {
 			batchUpgradeDecision.billing = this.billingFor(batchConfig, files, true);
 		}
 		const process = async (task: typeof unique[number]) => {
-			if (batchUpgradeDecision.cancelled) return;
+			if (batchUpgradeDecision.cancelled || batchUpgradeDecision.stopBatchReason) return;
 			try {
 				const templates = [...new Map(audioTasks.filter(t => t.audioFile === task.audioFile)
 					.flatMap(t => t.analysisTemplates).map(t => [t.id,t])).values()];
@@ -4006,19 +4075,45 @@ export default class EchoNotesPlugin extends Plugin {
 						return linkResult;
 					}
 				});
+				if (result?.stopBatchReason && !batchUpgradeDecision.stopBatchReason) {
+					batchUpgradeDecision.stopBatchReason = result.stopBatchReason;
+				}
 				if (result?.analysisEligible) this.startAnalysisTasks(result.transcriptFile, templates, result.diagnosticChainId);
-				if (result?.analysisEligible || result?.intranet) completed++;
+				if (result?.analysisEligible || result?.intranet || result?.analysisBlockedByConfirmation) completed++;
 			} catch (error) {
+				if (shouldStopBatchOnTranscriptionError(batchConfig.provider, error) && !batchUpgradeDecision.stopBatchReason) {
+					batchUpgradeDecision.stopBatchReason =
+						error instanceof TranscriptionError && isControlledGoogleTranscribeErrorMessage(error.message)
+							? error.message
+							: error instanceof TranscriptionError
+								? getGoogleTranscribeControlledErrorMessage(error.code)
+								: getGoogleTranscribeControlledErrorMessage("api_error");
+				}
 				new Notice(task.audioFile.name + " · " + readableFailure(getErrorMessage(error)));
 			}
 		};
+		let stoppedRemaining = 0;
 		if (batchConfig.provider === "local-openai-compatible") await Promise.all(unique.map(process));
-		else for (const task of unique) await process(task);
+		else {
+			for (let index = 0; index < unique.length; index++) {
+				if (batchUpgradeDecision.stopBatchReason) {
+					stoppedRemaining = unique.length - index;
+					break;
+				}
+				await process(unique[index]);
+			}
+		}
 
 		const linked = Array.from(linkResults.values());
 		const inserted = linked.filter((result) => result.status === "inserted").length;
 		const alreadyPresent = linked.filter((result) => result.status === "already-present").length;
 		const unlinked = linked.filter((result) => result.status === "skipped" || result.status === "failed").length;
+		if (batchUpgradeDecision.stopBatchReason) {
+			new Notice(
+				`已停止本批后续上传（已完成 ${completed} 个，跳过剩余 ${stoppedRemaining} 个）：${batchUpgradeDecision.stopBatchReason}`
+			);
+			return "processed";
+		}
 		new Notice(`Echo Notes 处理完成：${completed} 个音频，已插入 ${inserted} 个，已有 ${alreadyPresent} 个，未回链 ${unlinked} 个。`);
 		return "processed";
 	}
@@ -4252,27 +4347,56 @@ export default class EchoNotesPlugin extends Plugin {
 	): Promise<ProcessAudioResult | null> {
 		const config = options.modelUpgrade?.config ?? this.getTranscriptionUpgradeConfig();
 		const intranet = config.provider === "meetingsense";
+		const google = config.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
 		const activeMeeting = this.meetingSenseRequests?.get(audioFile.path);
-		// Never let background automation join, initiate or redirect an intranet upload.
+		const activeGemini = this.geminiRequests?.get(audioFile.path);
+		// Never let background automation join, initiate or redirect an intranet or Google upload.
 		if (intranet && (options.allowUploadConfirmation === false || options.resumeRemoteTask || options.resumeLocalTask || options.auxiliaryOnly)) return null;
+		if (google) {
+			if (options.allowUploadConfirmation === false) {
+				this.notifyGoogleAutoTranscribeSkipped();
+				return null;
+			}
+			if (options.resumeRemoteTask || options.resumeLocalTask || options.auxiliaryOnly) {
+				new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.unsupportedCrossProviderMode);
+				return null;
+			}
+		}
+		const previousBeforeInFlight = this.taskCenter.getTask(createTaskId("transcription", audioFile.path));
+		if (previousBeforeInFlight?.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && options.allowUploadConfirmation === false) {
+			this.notifyGoogleAutoTranscribeSkipped();
+			return null;
+		}
 		const inFlightTranscription = this.processingAudio.get(audioFile.path);
 		if (inFlightTranscription) {
 			if (intranet !== Boolean(activeMeeting) || activeMeeting && !activeMeeting.isCurrent()) {
 				new Notice("此录音正在使用其他配置处理，请等待当前任务结束。");
 				return null;
 			}
+			if (google !== Boolean(activeGemini)) {
+				new Notice("此录音正在使用其他服务配置处理，请等待当前任务结束。");
+				return null;
+			}
+			if (google && activeGemini) {
+				if (!activeGemini.isConfirmed() || !activeGemini.isCurrentSync()) {
+					new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.pendingOrChangedInFlight);
+					return null;
+				}
+				if (!await this.canUploadGeminiSource(audioFile, sourceNote, options)) return null;
+			}
 			if (intranet && !await this.canUploadMeetingSource(audioFile, sourceNote, options)) return null;
 			new Notice(`音频正在转写中：${audioFile.name}`);
 			const result = await inFlightTranscription;
 			if (activeMeeting && !activeMeeting.isCurrent()) return null;
-			if (result?.analysisEligible || result?.intranet) {
+			if (activeGemini && !activeGemini.isCurrentSync()) return null;
+			if (result?.analysisEligible || result?.intranet || result?.analysisBlockedByConfirmation) {
 				try { await options.onTranscriptFileReady?.(result.transcriptFile, true); }
 				catch { new Notice("转写稿已保存，请核对来源链接。"); }
 			}
 			return result;
 		}
 
-		const previous = this.taskCenter.getTask(createTaskId("transcription", audioFile.path));
+		const previous = previousBeforeInFlight;
 		if (previous?.meetingSensePhase === "saving") {
 			new Notice("公司会议已完成识别，请先在任务中心重试保存或从历史版本核对。");
 			return null;
@@ -4315,6 +4439,31 @@ export default class EchoNotesPlugin extends Plugin {
 			options.meetingSense = captureMeetingSenseRequest(this.app, audioFile, config, () => this.settings.offlineTranscription, () => this.unloading);
 			this.meetingSenseRequests.set(path, options.meetingSense);
 		}
+		if (google) {
+			const googleConfig = { ...config };
+			const expectedSourceNotePath = sourceNote?.path;
+			if (options.modelUpgrade) {
+				options.modelUpgrade.config ??= googleConfig;
+			} else {
+				options = { ...options, modelUpgrade: { config: googleConfig } };
+			}
+			options.geminiTranscribe = captureGeminiTranscribeRequest({
+				app: this.app,
+				audio: audioFile,
+				config: googleConfig,
+				getCurrentConfig: () => this.settings.offlineTranscription,
+				getCurrentApiKey: () => this.getApiKey(GOOGLE_TRANSCRIBE_PROVIDER_ID),
+				getCurrentAnalysisConfig: () => ({
+					enabled: this.settings.analysisEnabled,
+					provider: this.settings.analysisProvider,
+					baseUrl: this.settings.analysisBaseUrl,
+					model: this.settings.analysisModel
+				}),
+				isUnloading: () => this.unloading,
+				checkSource: () => this.canUploadGeminiSource(audioFile, sourceNote, options, true, expectedSourceNotePath)
+			});
+			(this.geminiRequests ??= new Map()).set(path, options.geminiTranscribe);
+		}
 		const queued = local && !options.resumeLocalTask && !options.resumeRemoteTask;
 		if (queued) {
 			options.queuedToken = { fingerprint: identity, size, mtime, force: !!options.forceTranscription, missingOnly: !!options.checkBeforeStart };
@@ -4333,6 +4482,7 @@ export default class EchoNotesPlugin extends Plugin {
 				if (options.checkBeforeStart && !await options.checkBeforeStart()) return null;
 				if (options.meetingSense && (!options.meetingSense.isCurrent() || !await this.canUploadMeetingSource(audioFile, sourceNote, options))) return null;
 				if (intranet !== (this.settings.offlineTranscription.provider === "meetingsense")) return null;
+				if (google !== (this.settings.offlineTranscription.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID)) return null;
 				if (local && (identity !== createTranscriptionConfigurationFingerprint(this.settings.offlineTranscription)
 					|| audioFile.path !== path || audioFile.stat.mtime !== mtime || audioFile.stat.size !== size
 					|| this.app.vault.getAbstractFileByPath(path) !== audioFile)) throw new Error("音频或本地配置已变化，请核对后继续。");
@@ -4356,8 +4506,113 @@ export default class EchoNotesPlugin extends Plugin {
 			if (this.processingAudio.get(path) === processingPromise) {
 				this.processingAudio.delete(path);
 				if (intranet) this.meetingSenseRequests.delete(path);
+				if (google) this.geminiRequests?.delete(path);
 			}
 		}
+	}
+
+	private notifyGoogleAutoTranscribeSkipped(): void {
+		const now = Date.now();
+		if (now - this.lastGoogleAutoSkipNoticeAt < 3000) {
+			return;
+		}
+		this.lastGoogleAutoSkipNoticeAt = now;
+		new Notice(getGoogleTranscribeAutoSkipMessage(this.settings.copyLanguage));
+	}
+
+	private async canUploadGeminiSource(
+		audio: TFile,
+		note: TFile | undefined,
+		options: ProcessAudioOptions,
+		silent = false,
+		expectedNotePath?: string
+	): Promise<boolean> {
+		try {
+			if (note) {
+				const targetPath = expectedNotePath ?? note.path;
+				if (note.path !== targetPath || this.app.vault.getAbstractFileByPath(targetPath) !== note) {
+					if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.sourceNoteMissingOrMoved);
+					return false;
+				}
+				const content = await this.currentNoteText(note);
+				if (shouldSkipAutomationForPrivateNote(content)) {
+					if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.sourceNotePrivate);
+					return false;
+				}
+				if (!parseAudioLinks(content).some((match) => this.audioFileService.resolveAudioFile(match.linkPath, note) === audio)) {
+					if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.sourceLinkRemoved);
+					return false;
+				}
+			} else if (options.audioLinkPath) {
+				if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.sourceNoteUnverifiable);
+				return false;
+			} else {
+				const existing = this.transcriptService.getTranscriptFile(audio);
+				if (existing) {
+					const existingContent = await this.app.vault.read(existing);
+					const fields = readTranscriptFields(existingContent);
+					if (/^---\r?\n/.test(existingContent) && !fields) {
+						if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.transcriptMetadataCorrupt);
+						return false;
+					}
+					const refs = readTranscriptSourceReferences(existingContent);
+					const declaredSourceNote = refs.sourceNoteLinkPath || fields?.source_note?.trim();
+					if (declaredSourceNote) {
+						const linkedSource = this.resolveDeclaredSourceNote(refs.sourceNoteLinkPath ?? declaredSourceNote, existing.path);
+						if (!linkedSource) {
+							if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.declaredSourceMissing);
+							return false;
+						}
+						const linkedContent = await this.currentNoteText(linkedSource);
+						if (shouldSkipAutomationForPrivateNote(linkedContent)) {
+							if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.declaredSourcePrivate);
+							return false;
+						}
+						if (!parseAudioLinks(linkedContent).some((match) => this.audioFileService.resolveAudioFile(match.linkPath, linkedSource) === audio)) {
+							if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.declaredSourceLinkRemoved);
+							return false;
+						}
+					}
+				}
+				// Even when no note was passed directly, block upload if any resolved referencing note is marked private.
+				const resolvedLinks = this.app.metadataCache?.resolvedLinks;
+				if (resolvedLinks) {
+					for (const [notePath, targets] of Object.entries(resolvedLinks)) {
+						if (!targets || !(audio.path in targets)) continue;
+						const refFile = this.app.vault.getAbstractFileByPath(notePath);
+						if (refFile instanceof TFile && this.isScannableMarkdown(refFile)) {
+							const refContent = await this.currentNoteText(refFile);
+							if (shouldSkipAutomationForPrivateNote(refContent)) {
+								if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.vaultReferencingNotePrivate);
+								return false;
+							}
+						}
+					}
+				}
+			}
+			if (options.checkMeetingSources && !(await options.checkMeetingSources())) {
+				if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.sourceVerificationFailed);
+				return false;
+			}
+			return true;
+		} catch {
+			if (!silent) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.sourceGenericBlocked);
+			return false;
+		}
+	}
+
+	private resolveDeclaredSourceNote(linkPath: string, fromPath: string): TFile | null {
+		const trimmed = linkPath.trim();
+		if (!trimmed) return null;
+		const resolved = this.app.metadataCache?.getFirstLinkpathDest?.(trimmed, fromPath);
+		if (resolved instanceof TFile) return resolved;
+		const direct = this.app.vault.getAbstractFileByPath(trimmed);
+		if (direct instanceof TFile) return direct;
+		if (!trimmed.endsWith(".md")) {
+			const withMd = this.app.vault.getAbstractFileByPath(`${trimmed}.md`);
+			if (withMd instanceof TFile) return withMd;
+		}
+		return null;
 	}
 
 	private async canUploadMeetingSource(audio: TFile, note: TFile | undefined, options: ProcessAudioOptions): Promise<boolean> {
@@ -4389,7 +4644,9 @@ export default class EchoNotesPlugin extends Plugin {
 				: undefined
 		});
 		const meeting = options.meetingSense;
+		const gemini = options.geminiTranscribe;
 		if ((transcriptionConfig.provider === "meetingsense") !== Boolean(meeting) || meeting && !meeting.isCurrent()) return null;
+		if ((transcriptionConfig.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) !== Boolean(gemini)) return null;
 		if (options.resumeRemoteTask) {
 			const taskId = createTaskId("transcription", audioFile.path);
 			const model = this.taskCenter.getTask(taskId)?.model || ALIYUN_FILETRANS_V30_MODEL;
@@ -4496,7 +4753,7 @@ export default class EchoNotesPlugin extends Plugin {
 						audioFile,
 						transcriptionConfig.provider,
 						transcriptionConfig.model,
-						isAliyunFiletrans || meeting ? checkpointIdentity.configurationFingerprint : undefined
+						isAliyunFiletrans || meeting || gemini ? checkpointIdentity.configurationFingerprint : undefined
 					)
 				: null;
 		const isCurrentAttempt = () => !this.unloading && (!meeting || meeting.isCurrent()) && (!options.queuedToken ||
@@ -4600,27 +4857,60 @@ export default class EchoNotesPlugin extends Plugin {
 				return null;
 			}
 		}
-		if ((meeting || this.settings.confirmBeforeTranscription) && !options.resumeRemoteTask && !options.resumeLocalTask) {
+		if (gemini) {
+			if (!isValidGoogleTranscribeConfig(transcriptionConfig)) {
+				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "google-invalid-config" });
+				new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.invalidConfig);
+				return null;
+			}
+			const check = diagnoseTranscriptionProviderSettings(transcriptionConfig, apiKeySnapshot, {
+				usage: "offline", isMobile: Platform.isMobile, isFileSystemVault: this.app.vault.adapter instanceof FileSystemAdapter
+			});
+			if (!check.canAttemptTranscription || !await this.canUploadGeminiSource(audioFile, sourceNote, options)) {
+				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "google-preflight" });
+				if (!check.canAttemptTranscription) new Notice(check.items.filter(item => item.severity === "error").map(item => item.detail).join("\n"));
+				return null;
+			}
+		}
+		if (requiresPerFileUploadConfirmation(transcriptionConfig.provider, this.settings.confirmBeforeTranscription) && !options.resumeRemoteTask && !options.resumeLocalTask) {
 			if (options.allowUploadConfirmation === false) {
 				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "upload-confirmation-required" });
-				new Notice("已跳过自动转写：当前开启了手动转写前确认上传。");
+				if (gemini) {
+					this.notifyGoogleAutoTranscribeSkipped();
+				} else {
+					new Notice("已跳过自动转写：当前开启了手动转写前确认上传。");
+				}
 				return null;
 			}
 
-			const confirmed = await this.confirmTranscriptionUpload(audioFile, {
+			const confirmSettings: EchoNotesSettings = {
 				...this.settings,
 				offlineTranscription: transcriptionConfig
-			});
+			};
+			const confirmedAnalysisSnapshot = {
+				enabled: confirmSettings.analysisEnabled,
+				provider: confirmSettings.analysisProvider,
+				baseUrl: confirmSettings.analysisBaseUrl,
+				model: confirmSettings.analysisModel
+			};
+			const confirmed = await this.confirmTranscriptionUpload(audioFile, confirmSettings);
 			if (!confirmed) {
 				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "user-cancelled-upload" });
 				new Notice(`已取消转写：${audioFile.name}`);
 				return null;
 			}
+			gemini?.markConfirmed(confirmedAnalysisSnapshot);
 		}
 
 		if (!isCurrentAttempt() || !this.matchesOfflineConfiguration(transcriptionConfig)
 			|| this.getApiKey(transcriptionConfig.provider) !== apiKeySnapshot) {
 			this.diagnostics.complete(diagnostic.id, "skipped", { reason: "queue-cancelled-or-changed" });
+			if (gemini && !this.unloading) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.configChangedAfterConfirm);
+			return null;
+		}
+		if (gemini && (!gemini.isCurrentSync() || !await this.canUploadGeminiSource(audioFile, sourceNote, options))) {
+			this.diagnostics.complete(diagnostic.id, "skipped", { reason: "google-guard-changed" });
+			if (!this.unloading) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.guardChangedAfterConfirm);
 			return null;
 		}
 		if (meeting && !await this.canUploadMeetingSource(audioFile, sourceNote, options)) {
@@ -4675,6 +4965,7 @@ export default class EchoNotesPlugin extends Plugin {
 		});
 		const transcriptionController = new AbortController();
 		this.activeTranscriptionControllers.set(transcriptionTaskId, transcriptionController);
+		gemini?.bindSignal(transcriptionController.signal);
 
 		let completedSegments: TranscriptionSegment[] = [];
 		let streamingState: StreamingTranscriptionState | undefined;
@@ -4696,7 +4987,16 @@ export default class EchoNotesPlugin extends Plugin {
 		};
 		try {
 			await this.markGettingStartedRunning("transcription", audioFile.path);
-			await transcriptService.beginAttempt(audioFile, transcriptionController.signal);
+			await transcriptService.beginAttempt(
+				audioFile,
+				transcriptionController.signal,
+				gemini
+					? {
+						assertActive: gemini.assertCurrentSync,
+						assertBeforeCommit: gemini.assertCurrent
+					}
+					: undefined
+			);
 			if (usesMemoryEnhancement) {
 				if (!this.settings.memoryInitialized) {
 					throw new Error("当前已开启 Echo Memory 转写增强，但 Echo Memory 尚未初始化。请先初始化或关闭该开关。");
@@ -4781,6 +5081,7 @@ export default class EchoNotesPlugin extends Plugin {
 			new Notice(`开始准备转写音频：${audioFile.name}`);
 			const handleProgress = async (progress: TranscriptionProgress): Promise<void> => {
 				transcriptionController.signal.throwIfAborted();
+				if (gemini) await gemini.assertCurrent();
 				this.recordTranscriptionDiagnosticProgress(diagnostic.id, progress);
 				if (progress.type === "local-asr-progress") {
 					if (!transcriptionController.signal.aborted && !this.taskCenter.getTask(transcriptionTaskId)?.localTask?.cancelRequested) {
@@ -5001,6 +5302,7 @@ export default class EchoNotesPlugin extends Plugin {
 			const result: TranscriptionResult = partial ? { ...partial.primary } : await provider.transcribe({
 				...billing.input("primary"),
 				assertMeetingSenseCurrent: meeting?.assertCurrent,
+				assertGeminiCurrent: gemini?.assertCurrent,
 				beforeMeetingSenseUpload: meeting ? async () => {
 					meeting.assertCurrent();
 					transcriptionController.signal.throwIfAborted();
@@ -5144,6 +5446,7 @@ export default class EchoNotesPlugin extends Plugin {
 					transcriptionController.signal.throwIfAborted();
 				}
 				transcriptionController.signal.throwIfAborted();
+				if (gemini) await gemini.assertCurrent();
 				transcriptFile = await transcriptService.writeSuccessTranscript(audioFile, sourceNote, result);
 				await notifyTranscriptFileReady(transcriptFile, true);
 			}
@@ -5173,12 +5476,33 @@ export default class EchoNotesPlugin extends Plugin {
 			}
 			await localAsrLease?.release(this.taskCenter.getTask(transcriptionTaskId)?.localTask ? "server-work-pending" : "safe-terminal", transcriptionTaskId);
 			this.activeTranscriptionControllers.delete(transcriptionTaskId);
-			if (transcriptionController.signal.aborted) return null;
+			if (transcriptionController.signal.aborted && !gemini) return null;
 			this.diagnostics.complete(diagnostic.id, "success", {
 				traceId: result.traceId,
 				segmentCount: result.segments?.length ?? 0
 			});
 			await this.markGettingStartedTranscriptionSuccess(audioFile.path, transcriptFile.path);
+			if (gemini) {
+				if (this.unloading || transcriptionController.signal.aborted) {
+					return { transcriptFile, analysisEligible: false, analysisBlockedByConfirmation: true, diagnosticChainId: diagnostic.chainId };
+				}
+				const analysisApproval = gemini.isApprovedAnalysisTargetCurrent();
+				if (analysisApproval.reason === "analysis-enabled-after-confirm") {
+					new Notice(`转写完成并已保留转写稿：${audioFile.name}。由于确认上传后开启了 AI 分析，本次未自动外发分析，请核对后手动触发。`);
+					return { transcriptFile, analysisEligible: false, analysisBlockedByConfirmation: true, diagnosticChainId: diagnostic.chainId };
+				}
+				if (analysisApproval.reason === "analysis-target-changed") {
+					new Notice(`转写完成并已保留转写稿：${audioFile.name}。由于 AI 分析服务或模型与上传确认时不一致，本次未自动外发给新目标，请核对后手动触发。`);
+					return { transcriptFile, analysisEligible: false, analysisBlockedByConfirmation: true, diagnosticChainId: diagnostic.chainId };
+				}
+				new Notice(`转写完成：${audioFile.name}`);
+				return {
+					transcriptFile,
+					analysisEligible: !partial && analysisApproval.allowed,
+					analysisBlockedByConfirmation: !analysisApproval.allowed,
+					diagnosticChainId: diagnostic.chainId
+				};
+			}
 			new Notice(`转写完成：${audioFile.name}`);
 			return { transcriptFile, analysisEligible: !partial, diagnosticChainId: diagnostic.chainId };
 		} catch (error) {
@@ -5268,8 +5592,48 @@ export default class EchoNotesPlugin extends Plugin {
 				await releaseLocalAsrLease("safe-terminal");
 				return null;
 			}
-			const message = readableFailure(getErrorMessage(error));
+			const stopBatch = shouldStopBatchOnTranscriptionError(transcriptionConfig.provider, error);
+			const message = gemini
+				? error instanceof TranscriptionError && isControlledGoogleTranscribeErrorMessage(error.message)
+					? error.message
+					: error instanceof TranscriptionError
+						? getGoogleTranscribeControlledErrorMessage(error.code)
+						: getGoogleTranscribeControlledErrorMessage("api_error")
+				: readableFailure(getErrorMessage(error));
+			if (gemini && stopBatch && options.modelUpgrade && !options.modelUpgrade.stopBatchReason) {
+				options.modelUpgrade.stopBatchReason = message;
+			}
 			const traceId = error instanceof TranscriptionError ? error.traceId ?? streamingState?.traceId : streamingState?.traceId;
+			if (
+				gemini &&
+				(this.unloading ||
+					transcriptionController.signal.aborted ||
+					(error instanceof TranscriptionError &&
+						(error.code === "cancelled" ||
+							error.code === "source_changed" ||
+							error.code === "local_configuration_changed")))
+			) {
+				const cancelled =
+					this.unloading ||
+					transcriptionController.signal.aborted ||
+					(error instanceof TranscriptionError && error.code === "cancelled");
+				this.taskCenter.updateTask(transcriptionTaskId, {
+					status: cancelled ? "cancelled" : "failed",
+					stage: cancelled ? "已取消 Google 转写" : "配置或来源已变化，已中止 Google 转写",
+					error: message,
+					traceId,
+					completedAt: Date.now()
+				});
+				this.diagnostics.complete(diagnostic.id, cancelled ? "skipped" : "failed", {
+					reason: error instanceof TranscriptionError ? error.code : "cancelled",
+					traceId
+				});
+				if (!this.unloading) {
+					new Notice(message);
+				}
+				await releaseLocalAsrLease("safe-terminal");
+				return null;
+			}
 			this.taskCenter.updateTask(transcriptionTaskId, {
 				status: error instanceof SiliconFlowBillingError ? "paused" : "failed",
 				stage: error instanceof SiliconFlowBillingError ? "费用待确认" : "转写失败",
@@ -5280,7 +5644,7 @@ export default class EchoNotesPlugin extends Plugin {
 			this.diagnostics.complete(diagnostic.id, "failed", {
 				error: message,
 				traceId,
-				errorCategory: classifyDiagnosticError(error)
+				errorCategory: error instanceof TranscriptionError ? error.code : classifyDiagnosticError(error)
 			});
 			await this.markGettingStartedFailure("transcription", audioFile.path, transcriptionTaskId);
 			new Notice(getTaskFailureNotice("transcription", message));
@@ -5289,6 +5653,7 @@ export default class EchoNotesPlugin extends Plugin {
 
 			if (
 				diagnosticsPassed &&
+				(!gemini || !existingTranscript || completedSegments.length > 0 || !stopBatch) &&
 				(completedSegments.length > 0 || streamingState?.text.trim() || shouldWriteFailedTranscript(error))
 			) {
 				try {
@@ -5306,7 +5671,12 @@ export default class EchoNotesPlugin extends Plugin {
 					this.taskCenter.updateTask(transcriptionTaskId, {
 						outputPath: transcriptFile.path
 					});
-					return { transcriptFile, analysisEligible: false, diagnosticChainId: diagnostic.chainId };
+					return {
+						transcriptFile,
+						analysisEligible: false,
+						diagnosticChainId: diagnostic.chainId,
+						...(gemini && stopBatch ? { stopBatchReason: message } : {})
+					};
 				} catch (writeError) {
 					new Notice(`写入失败 transcript 时出错：${getErrorMessage(writeError)}`);
 				}
@@ -5358,6 +5728,37 @@ export default class EchoNotesPlugin extends Plugin {
 				|| (sourcePath && (!sourceNote || !sourceContent || shouldSkipAutomationForPrivateNote(sourceContent)
 					|| audioLinkPath && !parseAudioLinks(sourceContent).some(match => this.audioFileService.resolveAudioFile(match.linkPath, sourceNote) === audioFile)))) {
 				new Notice("服务商或来源笔记已变化。请从原笔记核对后发起转写。");
+				return;
+			}
+		}
+		if (previousTask?.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID || config.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+			const existingTranscriptFile = this.transcriptService.getTranscriptFile(audioFile);
+			const existingTranscriptProvider = existingTranscriptFile
+				? readTranscriptFields(await this.app.vault.read(existingTranscriptFile))?.provider
+				: undefined;
+			const allowed = canRetryWithGoogleGuard({
+				previousTaskProvider: previousTask?.provider,
+				existingTranscriptProvider,
+				hasPreviousTask: Boolean(previousTask),
+				previousTaskCurrent: Boolean(previousTask && this.taskCenter.getTask(previousTask.id) === previousTask),
+				currentConfig: config,
+				hasResumeRemoteTask: Boolean(resumeRemoteTask),
+				hasResumeLocalTask: Boolean(resumeLocalTask)
+			});
+			if (!allowed || !this.matchesOfflineConfiguration(config)) {
+				new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.crossProviderRetryBlocked);
+				return;
+			}
+			if (
+				sourcePath &&
+				(!sourceNote ||
+					sourceContent === undefined ||
+					shouldSkipAutomationForPrivateNote(sourceContent) ||
+					!parseAudioLinks(sourceContent).some(
+						(match) => this.audioFileService.resolveAudioFile(match.linkPath, sourceNote) === audioFile
+					))
+			) {
+				new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.sourceGenericBlocked);
 				return;
 			}
 		}
@@ -6684,6 +7085,10 @@ export default class EchoNotesPlugin extends Plugin {
 		if (matches.length === 0) {
 			return;
 		}
+		if (this.settings.offlineTranscription.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+			this.notifyGoogleAutoTranscribeSkipped();
+			return;
+		}
 
 		const fingerprints = createAudioLinkFingerprints(file.path, matches);
 		for (const [index, audioMatch] of matches.entries()) {
@@ -6728,8 +7133,15 @@ export default class EchoNotesPlugin extends Plugin {
 	}
 
 	private async confirmTranscriptionUpload(audioFile: TFile, settings: EchoNotesSettings): Promise<boolean> {
+		if (this.unloading) return false;
+		const modals = (this.activeUploadConfirmModals ??= new Set());
 		return new Promise((resolve) => {
-			new TranscriptionUploadConfirmModal(this.app, settings, audioFile, resolve).open();
+			const modal = new TranscriptionUploadConfirmModal(this.app, settings, audioFile, (confirmed) => {
+				modals.delete(modal);
+				resolve(this.unloading ? false : confirmed);
+			});
+			modals.add(modal);
+			modal.open();
 		});
 	}
 
@@ -7080,16 +7492,21 @@ class TranscriptionUploadConfirmModal extends Modal {
 		const { contentEl } = this;
 		contentEl.empty();
 		contentEl.addClass("echo-notes-upload-confirm-modal");
-		this.titleEl.setText("确认上传音频");
+		const dialogCopy = getTranscriptionUploadConfirmCopy(
+			this.settings.offlineTranscription.provider,
+			this.settings.copyLanguage
+		);
+		this.titleEl.setText(dialogCopy.title);
 
 		contentEl.createEl("p", {
-			text: "Echo Notes 将把以下音频发送给你配置的转写服务商。确认后才会开始上传。"
+			text: dialogCopy.lead
 		});
 
 		const preview = buildTranscriptionUploadPreview(
 			{
 				...this.settings.offlineTranscription,
 				auxiliaryModel: this.settings.dualModelProofreading.enabled ? this.settings.dualModelProofreading.auxiliaryModel : undefined,
+				copyLanguage: this.settings.copyLanguage,
 				analysisEnabled: this.settings.analysisEnabled,
 				analysisProvider: this.settings.analysisProvider,
 				analysisBaseUrl: this.settings.analysisBaseUrl,
@@ -7106,7 +7523,7 @@ class TranscriptionUploadConfirmModal extends Modal {
 
 		if (preview.warnings.length > 0) {
 			const warningEl = contentEl.createDiv({ cls: "echo-notes-upload-preview-warning" });
-			warningEl.createDiv({ cls: "echo-notes-upload-preview-warning-title", text: "风险提示" });
+			warningEl.createDiv({ cls: "echo-notes-upload-preview-warning-title", text: dialogCopy.warningsTitle });
 			const listEl = warningEl.createEl("ul");
 			for (const warning of preview.warnings) {
 				listEl.createEl("li", { text: warning });
@@ -7116,14 +7533,14 @@ class TranscriptionUploadConfirmModal extends Modal {
 		new Setting(contentEl)
 			.addButton((button) =>
 				button
-					.setButtonText("取消")
+					.setButtonText(dialogCopy.cancelLabel)
 					.onClick(() => {
 						this.resolve(false);
 					})
 			)
 			.addButton((button) =>
 				button
-					.setButtonText("确认上传")
+					.setButtonText(dialogCopy.confirmLabel)
 					.setCta()
 					.onClick(() => {
 						this.resolve(true);

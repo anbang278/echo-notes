@@ -3,6 +3,10 @@ import { getMeetingSenseBaseUrl, isMeetingSenseKey, MEETINGSENSE_MODEL, normaliz
 import type { CopyLanguage, TranscriptionConfig } from "../settings/settings";
 import {
 	AGENTPLAN_ASYNC_BASE_URL,
+	GOOGLE_TRANSCRIBE_BASE_URL,
+	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
+	GOOGLE_TRANSCRIBE_LANGUAGES,
+	GOOGLE_TRANSCRIBE_MODEL,
 	MOSI_PLAIN_TRANSCRIPTION_MODEL,
 	MOSI_TRANSCRIPTION_BASE_URL,
 	MOSI_TRANSCRIPTION_MODEL,
@@ -96,12 +100,127 @@ function diagnoseMeetingSense(
 	};
 }
 
+export function validateGoogleTranscribeApiKey(value: string, language: CopyLanguage = "zh"): string | undefined {
+	const trimmed = value.trim();
+	if (!trimmed) {
+		return undefined;
+	}
+	for (const char of trimmed) {
+		const code = char.charCodeAt(0);
+		if (code <= 32 || code === 127 || /\s/.test(char)) {
+			return language === "en"
+				? "API Key cannot contain whitespace, line breaks, or control characters."
+				: "API Key 不能包含空白、换行或控制字符，请检查后重新粘贴。";
+		}
+	}
+	return undefined;
+}
+
+function diagnoseGoogleTranscribe(
+	settings: TranscriptionConfig,
+	apiKey: string,
+	options: ProviderDiagnosticOptions
+): ProviderDiagnosticResult {
+	const en = options.copyLanguage === "en";
+	const items: ProviderDiagnosticItem[] = [];
+	const trimmedApiKey = apiKey.trim();
+	const trimmedBaseUrl = settings.baseUrl.trim();
+	const trimmedModel = settings.model.trim();
+	const trimmedLanguage = settings.language.trim();
+
+	if (options.usage === "realtime") {
+		items.push({
+			severity: "error",
+			title: en ? "Offline file transcription only" : "仅支持离线文件转写",
+			detail: en
+				? "Google Gemini Transcribe 1 transcribes existing Vault audio files and is not used for real-time microphone sessions."
+				: "Google Gemini Transcribe 1 仅用于转写 Vault 中已有的录音文件，不支持麦克风实时转写。"
+		});
+	}
+
+	const keyFormatError = validateGoogleTranscribeApiKey(trimmedApiKey, options.copyLanguage);
+	if (!trimmedApiKey) {
+		items.push({
+			severity: "error",
+			title: en ? "API Key missing" : "API Key 缺失",
+			detail: en
+				? "Enter a dedicated Google AI Studio API Key for Google Gemini Transcribe 1. Keys are stored in Obsidian SecretStorage."
+				: "请先配置 Google Gemini Transcribe 1 专属的 Google AI Studio API Key。密钥按服务商隔离保存在 Obsidian SecretStorage。"
+		});
+	} else if (keyFormatError) {
+		items.push({
+			severity: "error",
+			title: en ? "Invalid API Key format" : "API Key 格式无效",
+			detail: keyFormatError
+		});
+	}
+
+	if (trimmedBaseUrl !== GOOGLE_TRANSCRIBE_BASE_URL) {
+		items.push({
+			severity: "error",
+			title: en ? "Base URL mismatch" : "Google Base URL 不匹配",
+			detail: en
+				? `Google Gemini Transcribe 1 is fixed to the official endpoint ${GOOGLE_TRANSCRIBE_BASE_URL}.`
+				: `Google Gemini Transcribe 1 固定使用官方地址 ${GOOGLE_TRANSCRIBE_BASE_URL}，不可修改。`
+		});
+	}
+
+	if (trimmedModel !== GOOGLE_TRANSCRIBE_MODEL) {
+		items.push({
+			severity: "error",
+			title: en ? "Model mismatch" : "Google 转写模型不匹配",
+			detail: en
+				? `Google Gemini Transcribe 1 is fixed to ${GOOGLE_TRANSCRIBE_MODEL}.`
+				: `Google Gemini Transcribe 1 固定使用模型 ${GOOGLE_TRANSCRIBE_MODEL}。`
+		});
+	}
+
+	if (!(GOOGLE_TRANSCRIBE_LANGUAGES as readonly string[]).includes(trimmedLanguage)) {
+		items.push({
+			severity: "error",
+			title: en ? "Unsupported language setting" : "语言配置不受支持",
+			detail: en
+				? "Choose Automatic (auto), Chinese (zh), or English (en)."
+				: "仅支持自动识别（auto）、简体中文普通话（zh）或英语（en）。"
+		});
+	}
+
+	items.push({
+		severity: "info",
+		title: en ? "Local check only (no network calls)" : "仅检查本地配置（不联网）",
+		detail: en
+			? "This check makes no Google API request and consumes no quota. Echo Notes cannot determine project tier, remaining quota, or billing from an API Key alone."
+			: "自检不向 Google 发起网络请求，也不会消耗额度。本地无法仅凭 API Key 判断项目层级、剩余额度或实际账单。"
+	});
+	items.push({
+		severity: "info",
+		title: en ? "Availability, billing, and privacy" : "地区、计费与隐私提醒",
+		detail: en
+			? "Available in the US; not currently available in mainland China. Free on projects eligible for Google's Free Tier; Paid Tier or billing-enabled projects may incur charges (using a dedicated Free Tier API Key is recommended). Each file requires manual confirmation; under unpaid terms audio and outputs may be used to improve products and reviewed by humans—do not upload personal, sensitive, or confidential content."
+			: "美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目免费，付费或已开通计费的项目可能产生费用（建议使用专用 Free Tier API Key）。每次上传需手动逐文件确认；免费条款下提交音频和结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
+	});
+	items.push({
+		severity: "info",
+		title: en ? "Segmentation and speaker limits" : "分段与发言人限制",
+		detail: en
+			? "Always uses verbatim transcription, word timestamps, and anonymous diarization (up to 15 minutes and 8 speakers per segment; longer recordings are split locally and speaker labels reset per segment)."
+			: "固定开启逐字转写、词级时间戳和匿名发言人分离；单段最长 15 分钟、最多 8 位发言人，长录音会在本地分段上传，发言人编号仅在段内有效。"
+	});
+
+	return {
+		providerLabel: GOOGLE_TRANSCRIBE_DISPLAY_NAME,
+		canAttemptTranscription: !items.some((item) => item.severity === "error"),
+		items
+	};
+}
+
 export function diagnoseTranscriptionProviderSettings(
 	settings: TranscriptionConfig,
 	apiKey: string,
 	options: ProviderDiagnosticOptions = {}
 ): ProviderDiagnosticResult {
 	if (settings.provider === "meetingsense") return diagnoseMeetingSense(settings, apiKey, options);
+	if (settings.provider === "google-transcribe") return diagnoseGoogleTranscribe(settings, apiKey, options);
 	const items: ProviderDiagnosticItem[] = [];
 	const usage = options.usage ?? "offline";
 	const providerId = isProviderId(settings.provider) ? settings.provider : "aliyun-bailian";

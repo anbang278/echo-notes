@@ -21,9 +21,9 @@ const origin = "https://meeting.corp.test:9443";
 const expected = { provider: "meetingsense", model: "sensevoice-meeting", language: "zh", baseUrl: "" } as const;
 const configured = { ...expected, baseUrl: origin + "/v1" };
 
-test("The six original services include SenseVoice under Local models without changing 0.6.1 routing", () => {
+test("The offline services include Google Gemini Transcribe 1 and keep SenseVoice under Local models without changing routing", () => {
 	assert.deepEqual(Object.keys(OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS), [
-		"aliyun-bailian", "siliconflow", "mosi", "ollama", "lm-studio", "local-openai-compatible"
+		"aliyun-bailian", "siliconflow", "mosi", "google-transcribe", "ollama", "lm-studio", "local-openai-compatible"
 	]);
 	const upgraded = normalizeEchoNotesSettings({ offlineTranscription: configured });
 	assert.equal(getTranscriptionProviderOption(upgraded.offlineTranscription.provider), "local-openai-compatible");
@@ -71,7 +71,7 @@ test("MeetingSense is opt-in and switching providers preserves previously select
 	assert.equal(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS.meetingsense, "MeetingSense（公司内网）");
 	assert.deepEqual({ provider: "meetingsense", ...getOfflineTranscriptionProviderDefaults("meetingsense") }, expected);
 	assert.equal(normalizeEchoNotesSettings(undefined).offlineTranscription.provider, DEFAULT_SETTINGS.offlineTranscription.provider);
-	for (const provider of ["aliyun-bailian", "siliconflow", "local-openai-compatible", "mosi", "lm-studio", "ollama"] as const) {
+	for (const provider of ["aliyun-bailian", "siliconflow", "google-transcribe", "local-openai-compatible", "mosi", "lm-studio", "ollama"] as const) {
 		const original = normalizeEchoNotesSettings({
 			offlineTranscription: { provider, ...getOfflineTranscriptionProviderDefaults(provider) },
 			dualModelProofreading: { enabled: true }

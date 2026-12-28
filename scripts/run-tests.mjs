@@ -36,7 +36,10 @@ for (const [name, fixture] of [
 	["meetingsense-settings-tests", "transcript-obsidian"],
 	["meetingsense-provider-tests", "openai-official-obsidian"],
 	["meetingsense-result-tests", "transcript-obsidian"],
-	["siliconflow-pricing-tests", "openai-official-obsidian"]
+	["siliconflow-pricing-tests", "openai-official-obsidian"],
+	["gemini-provider-tests", "openai-official-obsidian"],
+	["gemini-settings-tests", "transcript-obsidian"],
+	["gemini-guard-tests", "gemini-guard-obsidian"]
 ]) {
 	await esbuild.build({
 		entryPoints: ["tests/" + name + ".ts"], bundle: true, format: "esm", platform: "node",

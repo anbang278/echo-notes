@@ -109,6 +109,11 @@ var LOCAL_OPENAI_BASE_URL = "http://127.0.0.1:18080/v1";
 var LOCAL_OPENAI_TRANSCRIPTION_MODEL = "mlx-community/Qwen3-ASR-0.6B-8bit";
 var MOSI_TRANSCRIPTION_BASE_URL = "https://api.mosi.cn/v1";
 var MOSI_TRANSCRIPTION_MODEL = "moss-transcribe-diarize";
+var GOOGLE_TRANSCRIBE_DISPLAY_NAME = "Google Gemini Transcribe 1";
+var GOOGLE_TRANSCRIBE_BASE_URL = "https://generativelanguage.googleapis.com";
+var GOOGLE_TRANSCRIBE_MODEL = "gemini-transcribe-1";
+var GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS = 15 * 60;
+var GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS = 14 * 60;
 var ALIYUN_FILETRANS_MODEL = "qwen-audio-3.1-asr-flash-filetrans";
 var DEFAULT_ALIYUN_FILETRANS_SETTINGS = {
   diarizationEnabled: true,
@@ -138,6 +143,11 @@ var PROVIDER_DEFAULTS = {
     model: MOSI_TRANSCRIPTION_MODEL,
     language: "auto"
   },
+  "google-transcribe": {
+    baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+    model: GOOGLE_TRANSCRIBE_MODEL,
+    language: "auto"
+  },
   ollama: {
     baseUrl: "http://localhost:11434/v1",
     model: "whisper-1",
@@ -164,6 +174,7 @@ var OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS = {
   "aliyun-bailian": "\u963F\u91CC\u767E\u70BC\uFF08Alibaba Bailian\uFF09",
   siliconflow: "\u7845\u57FA\u6D41\u52A8\uFF08SiliconFlow\uFF09",
   mosi: "MOSI\uFF08\u53EF\u9009\u8BF4\u8BDD\u4EBA\u5206\u79BB\uFF09",
+  "google-transcribe": GOOGLE_TRANSCRIBE_DISPLAY_NAME,
   ollama: "Ollama",
   "lm-studio": "LM Studio",
   "local-openai-compatible": "\u672C\u5730\u6A21\u578B\uFF08OpenAI \u517C\u5BB9\uFF09"

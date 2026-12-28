@@ -5,6 +5,7 @@ import {
 	type TranscriptionConfig
 } from "../settings/settings";
 import { AliyunBailianQwenAsrProvider } from "./aliyun-bailian-provider";
+import { GeminiTranscribeProvider } from "./gemini-transcribe-provider";
 import { LocalOpenAICompatibleProvider } from "./local-openai-compatible-provider";
 import { MeetingSenseProvider } from "./meetingsense-provider";
 import { MosiTranscriptionProvider } from "./mosi-provider";
@@ -28,6 +29,8 @@ export function createTranscriptionProvider(
 			return new SiliconFlowTeleSpeechProvider(app, settings, apiKey);
 		case "mosi":
 			return new MosiTranscriptionProvider(app, settings, apiKey);
+		case "google-transcribe":
+			return new GeminiTranscribeProvider(app, settings, apiKey);
 		case "ollama":
 		case "lm-studio":
 			return new OpenAICompatibleAudioProvider(

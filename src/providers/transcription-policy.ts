@@ -1,5 +1,13 @@
 import type { OfflineTranscriptionProviderId } from "../settings/settings";
 import { MEETINGSENSE_MAX_SECONDS } from "../security/meetingsense-endpoint";
+import {
+	GOOGLE_TRANSCRIBE_MAX_DIRECT_BINARY_BYTES,
+	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_PROVIDER_ID,
+	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS
+} from "./gemini-transcribe-protocol";
 
 const MB = 1024 * 1024;
 
@@ -56,6 +64,18 @@ const MOSI_POLICY: Omit<ProviderTranscriptionPolicy, "model"> = {
 	maxSplitDepth: 4
 };
 
+const GOOGLE_TRANSCRIBE_POLICY: Omit<ProviderTranscriptionPolicy, "model"> = {
+	provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+	supportsChunking: true,
+	maxSourceBytes: GOOGLE_TRANSCRIBE_MAX_DIRECT_BINARY_BYTES,
+	maxSourceDurationSeconds: GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
+	targetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+	minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
+	retryableHttpStatuses: [],
+	retryDelaysMs: [],
+	maxSplitDepth: 0
+};
+
 const EXACT_MODEL_POLICIES: ProviderTranscriptionPolicy[] = [
 	{
 		provider: "siliconflow",
@@ -104,6 +124,10 @@ const EXACT_MODEL_POLICIES: ProviderTranscriptionPolicy[] = [
 	{
 		...MOSI_POLICY,
 		model: "moss-transcribe-diarize"
+	},
+	{
+		...GOOGLE_TRANSCRIBE_POLICY,
+		model: GOOGLE_TRANSCRIBE_MODEL
 	}
 ];
 
@@ -130,6 +154,9 @@ const PROVIDER_POLICIES: Partial<Record<OfflineTranscriptionProviderId, Provider
 	},
 	mosi: {
 		...MOSI_POLICY
+	},
+	"google-transcribe": {
+		...GOOGLE_TRANSCRIBE_POLICY
 	}
 };
 

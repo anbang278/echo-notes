@@ -121,7 +121,7 @@ export async function verifyMeetingSense(page, {
 		const select = async name => (await setting(name)).locator('select:not([aria-hidden="true"])');
 		const provider = await select("服务商");
 		const services = await provider.locator("option").evaluateAll(options => options.map(o => o.value));
-		assert.deepEqual(services, ["aliyun-bailian", "siliconflow", "mosi", "ollama", "lm-studio", localProvider]);
+		assert.deepEqual(services, ["aliyun-bailian", "siliconflow", "mosi", "google-transcribe", "ollama", "lm-studio", localProvider]);
 		await provider.focus();
 		await selectSettingOption(page, "服务商", localProvider);
 		await page.waitForFunction(() => document.activeElement?.closest('[data-echo-notes-guide-target="transcription-provider"]'));

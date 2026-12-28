@@ -33,6 +33,7 @@ import {
 } from "../providers/provider-capabilities";
 import {
 	diagnoseTranscriptionProviderSettings,
+	validateGoogleTranscribeApiKey,
 	validateMeetingSenseAddress,
 	validateMeetingSenseKey,
 	type ProviderDiagnosticItem,
@@ -74,6 +75,11 @@ import {
 	COPY_LANGUAGE_LABELS,
 	DEFAULT_ANALYSIS_TEMPLATE_VERSION,
 	DEFAULT_ANALYSIS_SYSTEM_PROMPT,
+	GOOGLE_TRANSCRIBE_API_KEYS_URL,
+	GOOGLE_TRANSCRIBE_BASE_URL,
+	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_PROJECTS_URL,
+	GOOGLE_TRANSCRIBE_RATE_LIMIT_URL,
 	OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS,
 	PROVIDER_DEFAULTS,
 	PROVIDER_LABELS,
@@ -89,6 +95,7 @@ import {
 	isAnalysisProviderId,
 	isMemoryProviderId,
 	isOfflineTranscriptionProviderId,
+	normalizeGoogleTranscribeLanguage,
 	normalizeTranscriptionLanguageForProvider,
 	switchOfflineTranscriptionProvider,
 	validateLocalOpenAIBaseUrl,
@@ -888,25 +895,34 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.copyLanguage = value as CopyLanguage;
 						await this.plugin.saveSettings();
+						this.refreshSettings();
 					})
 			);
 
 	}
 
 	private renderTranscriptionAutomationSettings(containerEl: HTMLElement): void {
-		const meetingSense = this.plugin.settings.offlineTranscription.provider === "meetingsense";
+		const provider = this.plugin.settings.offlineTranscription.provider;
+		const meetingSense = provider === "meetingsense";
+		const googleTranscribe = provider === "google-transcribe";
+		const manualUploadOnly = meetingSense || googleTranscribe;
 		const en = this.plugin.settings.copyLanguage === "en";
-		const manualOnly = en
-			? "MeetingSense requires manual confirmation for each upload. Your other providers keep their settings."
-			: "MeetingSense 需要手动确认上传，后台任务会跳过。其他服务商仍沿用原有设置。";
+		const manualOnly = meetingSense
+			? (en
+				? "MeetingSense requires manual confirmation for each upload. Your other providers keep their settings."
+				: "MeetingSense 需要手动确认上传，后台任务会跳过。其他服务商仍沿用原有设置。")
+			: (en
+				? "Google Gemini Transcribe 1 requires manual confirmation for each file before upload. Background automation is skipped. Switching to another provider restores your previous setting."
+				: "Google Gemini Transcribe 1 每次外发前必须逐文件手动确认，后台自动任务会跳过。切换到其他服务商后会恢复你原有的设置。");
 		new Setting(containerEl)
 			.setName("手动转写前确认上传")
-			.setDesc(meetingSense ? manualOnly : "开启后，手动转写会先显示服务商、Base URL、模型和文件大小；自动化转写会跳过需要确认的上传，避免后台发送音频。")
+			.setDesc(manualUploadOnly ? manualOnly : "开启后，手动转写会先显示服务商、Base URL、模型和文件大小；自动化转写会跳过需要确认的上传，避免后台发送音频。")
 			.addToggle((toggle) =>
 				toggle
-					.setValue(meetingSense || this.plugin.settings.confirmBeforeTranscription)
-					.setDisabled(meetingSense)
+					.setValue(manualUploadOnly || this.plugin.settings.confirmBeforeTranscription)
+					.setDisabled(manualUploadOnly)
 					.onChange(async (value) => {
+						if (manualUploadOnly) return;
 						this.plugin.settings.confirmBeforeTranscription = value;
 						await this.plugin.saveSettings();
 					})
@@ -926,13 +942,21 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("自动识别 Markdown 音频链接")
-			.setDesc(meetingSense ? (en ? "Select the link and transcribe it manually." : "请选中音频链接，手动发起转写。")
-				: "监听笔记变更，发现新增音频链接后将音频后台上传到当前转写服务商，并自动生成转写稿和补充链接。带有 Echo Notes 隐私标记的笔记会跳过自动化。")
+			.setDesc(
+				meetingSense
+					? (en ? "Select the link and transcribe it manually." : "请选中音频链接，手动发起转写。")
+					: googleTranscribe
+						? (en
+							? "Google Gemini Transcribe 1 does not run background uploads. Select the audio link and transcribe it manually. Switching away restores your previous setting."
+							: "Google Gemini Transcribe 1 不支持后台自动上传；请选中音频链接后手动发起转写。切换到其他服务商后会恢复原有设置。")
+						: "监听笔记变更，发现新增音频链接后将音频后台上传到当前转写服务商，并自动生成转写稿和补充链接。带有 Echo Notes 隐私标记的笔记会跳过自动化。"
+			)
 			.addToggle((toggle) =>
 				toggle
-					.setValue(!meetingSense && this.plugin.settings.autoTranscribeOnAudioLink)
-					.setDisabled(meetingSense)
+					.setValue(!manualUploadOnly && this.plugin.settings.autoTranscribeOnAudioLink)
+					.setDisabled(manualUploadOnly)
 					.onChange(async (value) => {
+						if (manualUploadOnly) return;
 						this.plugin.settings.autoTranscribeOnAudioLink = value;
 						await this.plugin.saveSettings();
 					})
@@ -940,13 +964,21 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("自动识别新音频文件")
-			.setDesc(meetingSense ? (en ? "New recordings are not uploaded automatically." : "新增录音不会自动上传。")
-				: "监听 Vault 新增音频文件，并在后台上传到当前转写服务商以自动生成转写稿；该模式没有来源笔记隐私标记，也不会回写来源笔记。")
+			.setDesc(
+				meetingSense
+					? (en ? "New recordings are not uploaded automatically." : "新增录音不会自动上传。")
+					: googleTranscribe
+						? (en
+							? "New recordings are not uploaded automatically to Google. Transcribe each file manually after confirmation. Switching away restores your previous setting."
+							: "新增录音不会自动上传到 Google；请在确认后手动逐文件发起转写。切换到其他服务商后会恢复原有设置。")
+						: "监听 Vault 新增音频文件，并在后台上传到当前转写服务商以自动生成转写稿；该模式没有来源笔记隐私标记，也不会回写来源笔记。"
+			)
 			.addToggle((toggle) =>
 				toggle
-					.setValue(!meetingSense && this.plugin.settings.autoTranscribeOnAudioCreated)
-					.setDisabled(meetingSense)
+					.setValue(!manualUploadOnly && this.plugin.settings.autoTranscribeOnAudioCreated)
+					.setDisabled(manualUploadOnly)
 					.onChange(async (value) => {
+						if (manualUploadOnly) return;
 						this.plugin.settings.autoTranscribeOnAudioCreated = value;
 						await this.plugin.saveSettings();
 					})
@@ -1004,7 +1036,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					.addOption("offline", "离线转写")
 					.setValue(this.plugin.settings.transcriptionMode)
 					.onChange(async (value) => {
-						if (this.getSelectedTranscriptionConfig().provider === "meetingsense" &&
+						const activeProvider = this.getSelectedTranscriptionConfig().provider;
+						if ((activeProvider === "meetingsense" || activeProvider === "google-transcribe") &&
 							(!await this.flushDeferredTextSaves("transcription-") || !containerEl.isConnected)) {
 							dropdown.setValue(this.plugin.settings.transcriptionMode);
 							return;
@@ -1101,6 +1134,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		const config = this.getSelectedTranscriptionConfig();
 		const isRealtime = this.getSelectedTranscriptionMode() === "realtime";
 		const isMosi = !isRealtime && config.provider === "mosi";
+		const isGoogleTranscribe = !isRealtime && config.provider === "google-transcribe";
 		const isAgentPlan = config.provider === "volcengine-agentplan";
 		const isLocalOpenAI = config.provider === "local-openai-compatible";
 		const isMeetingSense = config.provider === "meetingsense";
@@ -1118,7 +1152,11 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					: isMeetingSense
 						? (en ? "SenseVoice requires the company network. Each confirmed recording goes to the company Windows service. Transcripts are not forwarded automatically."
 							: "SenseVoice 仅限公司内网。确认后将整场录音上传到公司 Windows 服务，稿件不会自动发送给外部分析或记忆服务。")
-						: "选择用于 Vault 中已有音频文件转写的服务商。"
+						: isGoogleTranscribe
+							? (en
+								? "Manually transcribes existing recordings with per-file confirmation before upload."
+								: "手动逐文件转写已有录音，每次外发前必须确认。")
+							: "选择用于 Vault 中已有音频文件转写的服务商。"
 			)
 			.addDropdown((dropdown) => {
 				if (isRealtime) {
@@ -1140,14 +1178,22 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			});
 		providerSetting.settingEl.dataset.echoNotesGuideTarget = "transcription-provider";
 
+		if (isGoogleTranscribe) {
+			this.renderGoogleTranscribeNotice(containerEl, en);
+		}
+
 		const apiKey = this.plugin.getApiKey(config.provider, config.baseUrl);
 		const apiKeyDescription = createFragment();
 		apiKeyDescription.appendText(isMeetingSense
 			? (en ? "Set the approved Base URL below in Advanced settings first. SecretStorage binds your personal key to that address."
 				: "请先在下方「高级配置」填写公司核准的 Base URL。个人密钥由 SecretStorage 保存，更换地址后需重新填写。")
-			: isLocalOpenAI
-				? "本机服务无需认证时可留空。填写后仅保存到当前服务商的 Obsidian SecretStorage，不会复用其他服务商密钥。"
-				: "按服务商隔离保存到 Obsidian SecretStorage，不会写入插件设置文件。");
+			: isGoogleTranscribe
+				? (en
+					? "Stored exclusively for Google Gemini Transcribe 1 in Obsidian SecretStorage. Never written to plugin settings or shared with other providers."
+					: "仅用于 Google Gemini Transcribe 1，独立保存到 Obsidian SecretStorage，不会写入插件设置文件，也不会复用其他服务商或旧分析密钥。")
+				: isLocalOpenAI
+					? "本机服务无需认证时可留空。填写后仅保存到当前服务商的 Obsidian SecretStorage，不会复用其他服务商密钥。"
+					: "按服务商隔离保存到 Obsidian SecretStorage，不会写入插件设置文件。");
 		this.appendProviderSignupLink(apiKeyDescription, config.provider);
 		const apiKeySetting = new Setting(containerEl)
 			.setName(isAgentPlan ? "AgentPlan 专属 API Key" : isLocalOpenAI ? "API Key（可选）" : "API Key")
@@ -1159,13 +1205,23 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		}
 		if (!isMeetingSense) apiKeySetting.addText((text) => {
 			text.inputEl.type = "password";
+			if (isGoogleTranscribe) {
+				text.inputEl.autocomplete = "off";
+			}
 			text
-				.setPlaceholder(isLocalOpenAI ? "可选：本机服务的 API Key" : "sk-...")
+				.setPlaceholder(isLocalOpenAI ? "可选：本机服务的 API Key" : isGoogleTranscribe ? "Google AI Studio API Key" : "sk-...")
 				.setValue(apiKey);
 			this.bindDeferredTextSave(apiKeySetting, `transcription-api-key:${config.provider}`, text.inputEl, async (value) => {
+				if (this.getSelectedTranscriptionConfig().provider !== config.provider) return;
 				await this.plugin.saveApiKey(config.provider, value);
 				this.setSecretSaveStatus(apiKeyStatusEl, value ? "saved" : "cleared");
-			}, (value) => !isLocalOpenAI && value && value.length < 8 ? "API Key 少于 8 个字符，请确认是否完整。" : undefined, apiKeyStatusEl);
+			}, (value) => {
+				if (!value) return undefined;
+				if (isGoogleTranscribe) {
+					return validateGoogleTranscribeApiKey(value, this.plugin.settings.copyLanguage);
+				}
+				return !isLocalOpenAI && value.length < 8 ? "API Key 少于 8 个字符，请确认是否完整。" : undefined;
+			}, apiKeyStatusEl);
 			return text;
 		});
 		if (!isMeetingSense) apiKeySetting.controlEl.append(apiKeyStatusEl);
@@ -1315,14 +1371,19 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 							? this.plugin.settings.mosiSpeakerDiarizationEnabled
 								? "已开启说话人分离，固定使用 moss-transcribe-diarize。"
 								: "已关闭说话人分离，固定使用普通转写模型 moss-transcribe。"
-							: "离线转写模型名称。"
+							: isGoogleTranscribe
+								? (en
+									? `Fixed to ${GOOGLE_TRANSCRIBE_MODEL} (verbatim text, word timestamps, and anonymous speaker diarization; up to 15 minutes and 8 speakers per segment).`
+									: `固定使用 ${GOOGLE_TRANSCRIBE_MODEL}（逐字转写、词级时间戳与匿名发言人分离，单段最长 15 分钟、最多 8 位发言人）。`)
+								: "离线转写模型名称。"
 				);
 			modelSetting.addText((text) => {
+				const fixedModel = isRealtime || isMosi || isAgentPlan || isGoogleTranscribe;
 				text
 					.setPlaceholder(this.getProviderDefaults().model)
-					.setValue(config.model)
-					.setDisabled(isRealtime || isMosi || isAgentPlan);
-				if (!isRealtime && !isMosi && !isAgentPlan) {
+					.setValue(isGoogleTranscribe ? GOOGLE_TRANSCRIBE_MODEL : config.model)
+					.setDisabled(fixedModel);
+				if (!fixedModel) {
 					this.bindDeferredTextSave(
 						modelSetting,
 						"transcription-model",
@@ -1351,11 +1412,12 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		if (isMeetingSense) {
 			this.bindMeetingSenseCredentials(baseUrlSetting, apiKeySetting, apiKeyStatusEl, config.baseUrl);
 		} else baseUrlSetting.addText((text) => {
+			const fixedBaseUrl = isRealtime || isMosi || isAgentPlan || isGoogleTranscribe;
 			text
 				.setPlaceholder(this.getProviderDefaults().baseUrl)
-				.setValue(config.baseUrl)
-				.setDisabled(isRealtime || isMosi || isAgentPlan);
-			if (!isRealtime && !isMosi && !isAgentPlan) {
+				.setValue(isGoogleTranscribe ? GOOGLE_TRANSCRIBE_BASE_URL : config.baseUrl)
+				.setDisabled(fixedBaseUrl);
+			if (!fixedBaseUrl) {
 				this.bindDeferredTextSave(
 					baseUrlSetting,
 					"transcription-base-url",
@@ -1387,16 +1449,24 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			.setDesc(
 				isMeetingSense
 					? (en ? "Chinese by default. Select auto to detect the language." : "默认中文。选择自动识别后，由服务判断录音语言。")
-					: isLocalOpenAI
-						? "中文为主的会议可选择中文（zh）；auto 会自动判断，中英混合可先比较两者。不会自动改变当前选择。"
-						: isAgentPlan
-							? this.getTranscriptionLanguageDescription()
-							: `${this.getTranscriptionLanguageDescription()} 如需其他代码，可使用下方自定义语言代码。`
+					: isGoogleTranscribe
+						? (en
+							? "Automatic detection (auto) by default; supports Simplified Mandarin Chinese (zh) and English (en)."
+							: "默认自动识别（auto）；支持简体中文普通话（zh）和英语（en）。")
+						: isLocalOpenAI
+							? "中文为主的会议可选择中文（zh）；auto 会自动判断，中英混合可先比较两者。不会自动改变当前选择。"
+							: isAgentPlan
+								? this.getTranscriptionLanguageDescription()
+								: `${this.getTranscriptionLanguageDescription()} 如需其他代码，可使用下方自定义语言代码。`
 			)
 			.addDropdown((dropdown) => {
 				if (isMeetingSense) {
 					dropdown.addOption("zh", en ? "Chinese (zh)" : TRANSCRIPTION_LANGUAGE_LABELS.zh);
 					dropdown.addOption("auto", en ? "Automatic (auto)" : TRANSCRIPTION_LANGUAGE_LABELS.auto);
+				} else if (isGoogleTranscribe) {
+					dropdown.addOption("auto", en ? "Automatic (auto)" : TRANSCRIPTION_LANGUAGE_LABELS.auto);
+					dropdown.addOption("zh", en ? "Chinese (zh)" : TRANSCRIPTION_LANGUAGE_LABELS.zh);
+					dropdown.addOption("en", en ? "English (en)" : TRANSCRIPTION_LANGUAGE_LABELS.en);
 				} else {
 					for (const [value, label] of Object.entries(TRANSCRIPTION_LANGUAGE_LABELS)) {
 						if (!isLocalOpenAI || ["auto", "zh", "en"].includes(value)) dropdown.addOption(value, label);
@@ -1407,7 +1477,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					}
 				}
 				return dropdown
-					.setValue(config.language || "auto")
+					.setValue(isGoogleTranscribe ? normalizeGoogleTranscribeLanguage(config.language) : config.language || "auto")
 					.onChange(async (value) => {
 						const current = this.getSelectedTranscriptionConfig();
 						if (current.provider !== config.provider) return;
@@ -1420,7 +1490,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					});
 			});
 
-		if (!isRealtime && !isAgentPlan && !isMeetingSense) {
+		if (!isRealtime && !isAgentPlan && !isMeetingSense && !isGoogleTranscribe) {
 			const languageSetting = new Setting(advancedEl)
 				.setName("自定义语言代码")
 				.setDesc("填写当前离线服务商支持的语言代码；清空不会改变当前语言。");
@@ -1459,6 +1529,61 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			this.renderTranscriptionRecordingSettings(containerEl);
 		}
 
+	}
+
+	private renderGoogleTranscribeNotice(containerEl: HTMLElement, en: boolean): void {
+		const calloutEl = containerEl.createDiv({
+			cls: "echo-notes-settings-fusion-callout",
+			attr: { role: "note", "data-google-transcribe-notice": "true" }
+		});
+		calloutEl.createEl("strong", {
+			text: en
+				? "Google Gemini Transcribe 1 notice"
+				: "Google Gemini Transcribe 1 使用说明"
+		});
+		const listEl = calloutEl.createEl("ul");
+		const points = en
+			? [
+				"Available in the US; not currently available in mainland China.",
+				"Free on projects eligible for Google's Free Tier; Paid Tier or billing-enabled projects may incur charges. Tier, quota, and billing cannot be determined from an API Key alone. Using a dedicated Free Tier API Key is recommended.",
+				"Under Google's unpaid service terms, submitted audio and outputs may be used to improve products and may be reviewed by humans. Do not upload personal, sensitive, or confidential content.",
+				"Always uses verbatim transcription, word timestamps, and anonymous speaker diarization (up to 15 minutes and 8 speakers per segment). Longer recordings are split into segments, and speaker numbers reset per segment."
+			]
+			: [
+				"美国可用，中国大陆地区暂未开放。",
+				"符合 Google Free Tier 条件的项目免费，付费或已开通计费的项目可能产生费用；无法仅凭 API Key 判断层级、额度或账单。建议使用专用 Free Tier API Key。",
+				"免费服务条款下，提交的音频和转写结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。",
+				"固定逐字转写、词级时间戳和匿名发言人分离；单段最长 15 分钟、最多 8 位发言人，长录音自动分段上传，发言人编号仅在段内有效。"
+			];
+		for (const point of points) {
+			listEl.createEl("li", { text: point });
+		}
+		const linksEl = calloutEl.createEl("p");
+		linksEl.appendText(en ? "Official AI Studio portals: " : "官方管理入口：");
+		const portals = en
+			? [
+				{ text: "API Keys", href: GOOGLE_TRANSCRIBE_API_KEYS_URL },
+				{ text: "Projects (check tier)", href: GOOGLE_TRANSCRIBE_PROJECTS_URL },
+				{ text: "Rate Limit (check quota)", href: GOOGLE_TRANSCRIBE_RATE_LIMIT_URL }
+			]
+			: [
+				{ text: "API Keys", href: GOOGLE_TRANSCRIBE_API_KEYS_URL },
+				{ text: "Projects（核对层级）", href: GOOGLE_TRANSCRIBE_PROJECTS_URL },
+				{ text: "Rate Limit（查看配额）", href: GOOGLE_TRANSCRIBE_RATE_LIMIT_URL }
+			];
+		portals.forEach((portal, index) => {
+			if (index > 0) {
+				linksEl.appendText(" · ");
+			}
+			linksEl.createEl("a", {
+				text: portal.text,
+				attr: {
+					href: portal.href,
+					target: "_blank",
+					rel: "noopener noreferrer"
+				}
+			});
+		});
 	}
 
 	private bindMeetingSenseCredentials(addressSetting: Setting, keySetting: Setting, status: HTMLElement, baseUrl: string): void {
@@ -1908,7 +2033,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				id: "fusion",
 				label: "融合转写",
 				description: "双路转写与人工校对",
-				state: config.provider === "meetingsense" ? "当前模型不支持"
+				state: config.provider === "meetingsense" || config.provider === "google-transcribe" ? "当前模型不支持"
 					: this.plugin.settings.dualModelProofreading.enabled ? "已开启" : "未开启"
 			},
 			{
@@ -2078,10 +2203,18 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 	private renderFusionTranscriptionPanel(containerEl: HTMLElement): void {
 		const config = this.plugin.settings.offlineTranscription;
-		if (config.provider === "meetingsense") {
-			const heading = this.renderCapabilityPanelHeading(containerEl, "融合转写", this.plugin.settings.copyLanguage === "en"
-				? "Only the company service receives this recording. A second model and external proofreading are disabled."
-				: "录音只发送到公司内网服务，不调用第二个模型或外部校对。");
+		if (config.provider === "meetingsense" || config.provider === "google-transcribe") {
+			const heading = this.renderCapabilityPanelHeading(
+				containerEl,
+				"融合转写",
+				config.provider === "meetingsense"
+					? (this.plugin.settings.copyLanguage === "en"
+						? "Only the company service receives this recording. A second model and external proofreading are disabled."
+						: "录音只发送到公司内网服务，不调用第二个模型或外部校对。")
+					: (this.plugin.settings.copyLanguage === "en"
+						? "Dual-model fusion transcription is not supported for Google Gemini Transcribe 1."
+						: "Google Gemini Transcribe 1 不支持双模型融合转写。")
+			);
 			this.renderTranscriptionCapabilityStatus(heading, { state: "unsupported", stateLabel: "当前模型不支持" });
 			return;
 		}
@@ -2158,7 +2291,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				await this.plugin.saveSettings();
 				this.refreshSettings();
 			}));
-		} else if (isAgentPlan || config.provider === "local-openai-compatible") {
+		} else if (isAgentPlan || config.provider === "local-openai-compatible" || config.provider === "google-transcribe") {
 			enabled = true;
 			this.renderTranscriptionCapabilityStatus(heading, view);
 		} else if (config.provider === "aliyun-bailian" && isAliyunFiletransModel(config.model)) {
@@ -2462,6 +2595,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		const filetrans = isAliyunFiletrans ? config.aliyunFiletrans : undefined;
 		const enhancementFlags = config.provider === "local-openai-compatible" ? config.localEnhancement : filetrans;
 		const speakerEnabled = config.provider === "volcengine-agentplan" ||
+			config.provider === "google-transcribe" ||
 			(config.provider === "local-openai-compatible" && (config.model === LOCAL_OPENAI_DIARIZATION_MODEL || config.model === LOCAL_OPENAI_MOSS_MODEL)) ||
 			(config.provider === "mosi" && this.plugin.settings.mosiSpeakerDiarizationEnabled) ||
 			Boolean(filetrans?.diarizationEnabled);
@@ -2482,7 +2616,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			capability.supportsSpeakerDiarization,
 			speakerEnabled ? "enabled" : "disabled"
 		);
-		if (config.provider === "volcengine-agentplan" || config.provider === "meetingsense" ||
+		if (config.provider === "volcengine-agentplan" || config.provider === "meetingsense" || config.provider === "google-transcribe" ||
 			(config.provider === "local-openai-compatible" && capability.supportsSpeakerDiarization)) {
 			speaker.state = "fixed";
 			speaker.stateLabel = config.provider === "local-openai-compatible" ? "随模型启用" : "始终开启";
@@ -3640,9 +3774,15 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				button
 					.setButtonText("检查转写配置")
 					.onClick(async () => {
-						if (this.getSelectedTranscriptionConfig().provider === "meetingsense" &&
+						const currentProvider = this.getSelectedTranscriptionConfig().provider;
+						if (currentProvider === "meetingsense" &&
 							(!await this.flushDeferredTextSaves("transcription-") || containerEl.querySelector('[aria-invalid="true"]'))) {
 							new Notice(this.plugin.settings.copyLanguage === "en" ? "Check the address and key before continuing." : "请先修正内网地址或密钥并保存。");
+							return;
+						}
+						if (currentProvider === "google-transcribe" &&
+							(!await this.flushDeferredTextSaves("transcription-") || containerEl.querySelector('[aria-invalid="true"]'))) {
+							new Notice(this.plugin.settings.copyLanguage === "en" ? "Check the API Key before continuing." : "请先修正 API Key 并保存。");
 							return;
 						}
 						if (!containerEl.isConnected) return;
@@ -4147,6 +4287,10 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				return "硅基流动（SiliconFlow）API 基础地址。";
 			case "mosi":
 				return "MOSI 官方转写 API 基础地址；普通转写与说话人分离共用该只读地址。";
+			case "google-transcribe":
+				return this.plugin.settings.copyLanguage === "en"
+					? "Fixed official Google Gemini Developer API endpoint (read-only). Uses native generateContent inline audio requests."
+					: "Google Gemini Developer API 官方固定地址（只读），仅使用原生 generateContent 内联音频接口，不可修改。";
 			default:
 				return "该服务商的基础地址。";
 		}
@@ -4187,12 +4331,17 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					text: "打开 MOSI API Key 管理",
 					href: "https://platform.mosi.cn/app/api-keys"
 				}
-				: provider === "siliconflow"
+				: provider === "google-transcribe"
 					? {
-						text: "获取硅基流动 API Key",
-						href: "https://cloud.siliconflow.cn/i/uTf2euFF"
+						text: this.plugin.settings.copyLanguage === "en" ? "Manage Google AI Studio API Keys" : "管理 Google AI Studio API Keys",
+						href: GOOGLE_TRANSCRIBE_API_KEYS_URL
 					}
-					: null;
+					: provider === "siliconflow"
+						? {
+							text: "获取硅基流动 API Key",
+							href: "https://cloud.siliconflow.cn/i/uTf2euFF"
+						}
+						: null;
 		if (!linkConfig) {
 			return;
 		}
@@ -4224,6 +4373,8 @@ function getUploadModeLabel(uploadMode: string): string {
 			return "流式 multipart（已有音频文件）";
 		case "base64-data-url":
 			return "Base64 Data URL";
+		case "inline-base64":
+			return "内联 Base64 JSON";
 		case "temporary-oss-url":
 			return "百炼临时 OSS URL";
 		case "websocket-stream":
@@ -4245,6 +4396,8 @@ function getEndpointShapeLabel(endpointShape: string): string {
 			return "AgentPlan ASR WebSocket";
 		case "mosi-transcription":
 			return "MOSI /v1/audio/transcriptions";
+		case "gemini-generate-content":
+			return "Gemini /v1beta/models/gemini-transcribe-1:generateContent";
 		case "meetingsense-transcription":
 			return "MeetingSense /v1/audio/transcriptions";
 		case "custom":

@@ -27,10 +27,13 @@ export type OfflineTranscriptionProviderId =
 	| "aliyun-bailian"
 	| "siliconflow"
 	| "mosi"
+	| "google-transcribe"
 	| "ollama"
 	| "lm-studio"
 	| "local-openai-compatible"
 	| "meetingsense";
+
+export type GoogleTranscribeLanguage = "auto" | "zh" | "en";
 
 export type AnalysisProviderId =
 	| "siliconflow"
@@ -153,6 +156,20 @@ export const MOSI_TRANSCRIPTION_MODEL = "moss-transcribe-diarize";
 export const MOSI_TRANSCRIPTION_VERSION = "moss-transcribe-diarize-20260325";
 export const MOSI_PLAIN_TRANSCRIPTION_MODEL = "moss-transcribe";
 export const MOSI_PLAIN_TRANSCRIPTION_VERSION = "moss-transcribe-v1";
+export const GOOGLE_TRANSCRIBE_PROVIDER_ID = "google-transcribe" as const;
+export const GOOGLE_TRANSCRIBE_DISPLAY_NAME = "Google Gemini Transcribe 1";
+export const GOOGLE_TRANSCRIBE_BASE_URL = "https://generativelanguage.googleapis.com";
+export const GOOGLE_TRANSCRIBE_MODEL = "gemini-transcribe-1";
+export const GOOGLE_TRANSCRIBE_LANGUAGES = ["auto", "zh", "en"] as const satisfies readonly GoogleTranscribeLanguage[];
+export const GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS = 15 * 60;
+export const GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS = 14 * 60;
+export const GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS = 30;
+/** Google 内联请求体硬限 100 MB（十进制 100,000,000 字节，含 Base64 与 JSON 包装）。 */
+export const GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES = 100_000_000;
+export const GOOGLE_TRANSCRIBE_MAX_SPEAKERS = 8;
+export const GOOGLE_TRANSCRIBE_API_KEYS_URL = "https://aistudio.google.com/api-keys";
+export const GOOGLE_TRANSCRIBE_PROJECTS_URL = "https://aistudio.google.com/projects";
+export const GOOGLE_TRANSCRIBE_RATE_LIMIT_URL = "https://aistudio.google.com/rate-limit";
 export const ALIYUN_FILETRANS_MODEL = "qwen-audio-3.1-asr-flash-filetrans";
 export const ALIYUN_FILETRANS_V30_MODEL = "qwen-audio-3.0-asr-flash-filetrans";
 export const ALIYUN_LEGACY_ASR_MODEL = "qwen3-asr-flash";
@@ -352,6 +369,11 @@ export const PROVIDER_DEFAULTS: Record<TranscriptionProviderId, Omit<Transcripti
 		model: MOSI_TRANSCRIPTION_MODEL,
 		language: "auto"
 	},
+	"google-transcribe": {
+		baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+		model: GOOGLE_TRANSCRIBE_MODEL,
+		language: "auto"
+	},
 	ollama: {
 		baseUrl: "http://localhost:11434/v1",
 		model: "whisper-1",
@@ -404,6 +426,7 @@ export const OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS = {
 	"aliyun-bailian": "阿里百炼（Alibaba Bailian）",
 	siliconflow: "硅基流动（SiliconFlow）",
 	mosi: "MOSI（可选说话人分离）",
+	"google-transcribe": GOOGLE_TRANSCRIBE_DISPLAY_NAME,
 	ollama: "Ollama",
 	"lm-studio": "LM Studio",
 	"local-openai-compatible": "本地模型（OpenAI 兼容）"
@@ -1295,6 +1318,15 @@ export function isOfflineTranscriptionProviderId(value: string): value is Offlin
 	return Boolean(Object.prototype.hasOwnProperty.call(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS, value));
 }
 
+export function isGoogleTranscribeProviderId(value: string): value is typeof GOOGLE_TRANSCRIBE_PROVIDER_ID {
+	return value === GOOGLE_TRANSCRIBE_PROVIDER_ID;
+}
+
+export function normalizeGoogleTranscribeLanguage(language: string): GoogleTranscribeLanguage {
+	const normalized = language.trim();
+	return normalized === "zh" || normalized === "en" || normalized === "auto" ? normalized : "auto";
+}
+
 export function isAnalysisProviderId(value: string): value is AnalysisProviderId {
 	return Boolean(Object.prototype.hasOwnProperty.call(ANALYSIS_PROVIDER_LABELS, value));
 }
@@ -1354,8 +1386,8 @@ export function normalizeEchoNotesSettings(rawData: unknown): EchoNotesSettings 
 	const offlineDefaultModel = offlineProvider === "aliyun-bailian" && Object.keys(raw).length > 0
 		? ALIYUN_FILETRANS_V30_MODEL
 		: offlineDefaults.model;
-	// This provider never existed in the legacy global configuration.
-	settings.offlineTranscription = offlineProvider === "meetingsense"
+	// These providers never existed in the legacy global configuration.
+	settings.offlineTranscription = offlineProvider === "meetingsense" || offlineProvider === "google-transcribe"
 		? normalizeOfflineProviderConfig(offlineProvider, nestedOffline, mosiSpeakerDiarizationEnabled)
 		: {
 			provider: offlineProvider,
@@ -1708,6 +1740,14 @@ function normalizeOfflineProviderConfig<Provider extends OfflineTranscriptionPro
 			language: normalizeTranscriptionLanguageForProvider(provider, typeof raw.language === "string" ? raw.language : "")
 		};
 	}
+	if (provider === "google-transcribe") {
+		return {
+			provider,
+			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+			model: GOOGLE_TRANSCRIBE_MODEL,
+			language: normalizeGoogleTranscribeLanguage(typeof raw.language === "string" ? raw.language : "")
+		};
+	}
 	return {
 		provider,
 		baseUrl: normalizeConfigString(raw.baseUrl, undefined, defaults.baseUrl),
@@ -1764,6 +1804,7 @@ export function normalizeTranscriptionLanguageForProvider(
 	language: string
 ): string {
 	if (provider === "meetingsense") return language.trim() === "auto" ? "auto" : "zh";
+	if (provider === "google-transcribe") return normalizeGoogleTranscribeLanguage(language);
 	const normalized = language.trim() || "auto";
 	if (
 		provider === "volcengine-agentplan" &&

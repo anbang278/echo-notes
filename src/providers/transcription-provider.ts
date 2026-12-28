@@ -203,6 +203,8 @@ export interface TranscriptionInput {
 	/** Revalidate the original audio, settings and personal credential at each network boundary. */
 	assertMeetingSenseCurrent?: () => void;
 	beforeMeetingSenseUpload?: () => Promise<void>;
+	/** Revalidate file identity, privacy, settings, key snapshot, cancellation and plugin lifecycle around every Google request. */
+	assertGeminiCurrent?: () => Promise<void>;
 	/** Per-batch consent remains in memory and is rechecked immediately before every POST. */
 	siliconFlowBilling?: import("./siliconflow-billing").SiliconFlowUploadGuard;
 	audioFile: TFile;
@@ -258,6 +260,8 @@ export type TranscriptionErrorCode =
 	| "file_too_large"
 	| "audio_decode_error"
 	| "authentication_failed"
+	| "free_tier_verification_required"
+	| "region_unavailable"
 	| "rate_limited"
 	| "quota_exceeded"
 	| "invalid_model"
@@ -265,17 +269,29 @@ export type TranscriptionErrorCode =
 	| "invalid_response"
 	| "network_error";
 
+export interface TranscriptionErrorOptions {
+	stopBatch?: boolean;
+}
+
 export class TranscriptionError extends Error {
 	code: TranscriptionErrorCode;
 	traceId?: string;
 	httpStatus?: number;
+	stopBatch?: boolean;
 
-	constructor(code: TranscriptionErrorCode, message: string, traceId?: string, httpStatus?: number) {
+	constructor(
+		code: TranscriptionErrorCode,
+		message: string,
+		traceId?: string,
+		httpStatus?: number,
+		options?: TranscriptionErrorOptions
+	) {
 		super(sanitizeSensitiveText(message));
 		this.name = "TranscriptionError";
 		this.code = code;
 		this.traceId = traceId;
 		this.httpStatus = httpStatus;
+		this.stopBatch = options?.stopBatch;
 	}
 }
 
@@ -325,6 +341,58 @@ export function classifyHttpTranscriptionError(status: number, responseText: str
 	return "api_error";
 }
 
+export const GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS = {
+	missing_api_key: "未配置 Google API Key，请先在设置中保存 API Key 后再试。",
+	authentication_failed: "Google 认证或权限校验失败，请检查 API Key 与项目权限后手动重试。",
+	free_tier_verification_required: "当前 Google 项目需要完成免费层验证（FREE_TIER_VERIFICATION_REQUIRED），请前往 AI Studio 项目页完成验证后再手动重试。",
+	region_unavailable: "当前区域暂不支持 Gemini Developer API（美国可用，中国大陆地区暂未开放），已停止后续上传。",
+	rate_limited: "已触发 Google 请求频率限制（429），已停止继续上传并保留已完成分段，请稍后手动重试。",
+	quota_exceeded: "当前 Google 项目额度不足或存在计费风险，已停止继续上传并保留已完成分段，请在 AI Studio 配额页核对。",
+	file_too_large: "单段音频请求体积超限（413），请转换或压缩音频后重试。",
+	invalid_model: "模型 gemini-transcribe-1 不可用或配置异常，请核对官方服务状态后重试。",
+	audio_decode_error: "音频无法在本机安全解码为 16kHz 单声道 WAV，请先转换为常见音频格式后再试。",
+	invalid_response: "Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿。",
+	network_error: "无法连接 Google 转写服务或请求超时，已保留已完成分段；已发出的请求不保证可撤销，请检查网络后手动重试。",
+	api_error: "Google 转写服务暂时不可用或返回异常，已保留已完成分段，请稍后手动重试。",
+	cancelled: "已停止本地等待并取消 Google 转写任务；已发出的请求不保证可撤销。",
+	source_changed: "录音文件或来源笔记为私密或已变化，已中止 Google 转写并保留原稿。",
+	local_configuration_changed: "Google 转写配置、语言、确认状态或 API Key 已变化，已中止旧请求，请重新核对后发起。"
+} as const satisfies Partial<Record<TranscriptionErrorCode, string>>;
+
+const CONTROLLED_GOOGLE_TRANSCRIBE_ERROR_MESSAGES = new Set<string>(
+	Object.values(GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS)
+);
+const CONTROLLED_GOOGLE_SEGMENT_ERROR_PATTERN =
+	/^分段 \d+\/\d+（\d{2}:\d{2}(?::\d{2})?-\d{2}:\d{2}(?::\d{2})?）转写失败：(.+)$/;
+
+export function getGoogleTranscribeControlledErrorMessage(code: TranscriptionErrorCode): string {
+	return (GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS as Partial<Record<TranscriptionErrorCode, string>>)[code]
+		?? GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS.api_error;
+}
+
+export function isControlledGoogleTranscribeErrorMessage(message: string): boolean {
+	if (CONTROLLED_GOOGLE_TRANSCRIBE_ERROR_MESSAGES.has(message)) {
+		return true;
+	}
+	const segmentMatch = CONTROLLED_GOOGLE_SEGMENT_ERROR_PATTERN.exec(message);
+	return Boolean(segmentMatch && CONTROLLED_GOOGLE_TRANSCRIBE_ERROR_MESSAGES.has(segmentMatch[1]));
+}
+
+/** Batch stop-on-limit protection applies exclusively to google-transcribe; never alter other providers. */
+export function shouldStopBatchOnTranscriptionError(provider: string | undefined, error: unknown): boolean {
+	if (provider !== "google-transcribe" || !(error instanceof TranscriptionError)) {
+		return false;
+	}
+
+	return (
+		error.stopBatch === true ||
+		error.code === "rate_limited" ||
+		error.code === "quota_exceeded" ||
+		error.code === "free_tier_verification_required" ||
+		error.code === "region_unavailable"
+	);
+}
+
 export function shouldWriteFailedTranscript(error: unknown): boolean {
 	if (!(error instanceof TranscriptionError)) {
 		return true;
@@ -334,6 +402,8 @@ export function shouldWriteFailedTranscript(error: unknown): boolean {
 		error.code === "audio_decode_error" ||
 		error.code === "file_too_large" ||
 		error.code === "authentication_failed" ||
+		error.code === "free_tier_verification_required" ||
+		error.code === "region_unavailable" ||
 		error.code === "rate_limited" ||
 		error.code === "quota_exceeded" ||
 		error.code === "invalid_model" ||

@@ -3668,6 +3668,7 @@ assert.deepEqual(Object.keys(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS), [
 	"aliyun-bailian",
 	"siliconflow",
 	"mosi",
+	"google-transcribe",
 	"ollama",
 	"lm-studio",
 	"local-openai-compatible",
@@ -6067,6 +6068,13 @@ for (const provider of Object.keys(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS)) {
 			}
 			: provider === "meetingsense"
 				? { ...customConfig, model: "sensevoice-meeting", language: "zh" }
+			: provider === "google-transcribe"
+				? {
+					provider: "google-transcribe",
+					baseUrl: "https://generativelanguage.googleapis.com",
+					model: "gemini-transcribe-1",
+					language: "auto"
+				}
 			: provider === "local-openai-compatible"
 				? { ...customConfig, localEnhancement: { hotwordEnhancementEnabled: false, contextEnhancementEnabled: false } }
 				: customConfig

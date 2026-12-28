@@ -259,7 +259,7 @@ export function sanitizeDiagnosticData(value: Record<string, unknown> | undefine
 }
 
 function sanitizeValue(value: unknown, key: string): DiagnosticValue | undefined {
-	if (/authorization|api.?key|token|secret|password|credential|base64|audio.?data|prompt|content|body|path|file.?name|vault/i.test(key)) {
+	if (/authorization|api.?key|x-goog-api-key|token|secret|password|credential|base64|audio.?data|inline.?data|raw.?response|response.?text|prompt|content|body|path|file.?name|vault/i.test(key)) {
 		return undefined;
 	}
 	if (typeof value === "string") {

@@ -1,5 +1,6 @@
 import type { EchoNotesTask } from "./task-center-store";
 import type { TranscriptService } from "../transcript/transcript-service";
+import { isControlledGoogleTranscribeErrorMessage } from "../providers/transcription-provider";
 
 export type Inspection = Awaited<ReturnType<TranscriptService["inspect"]>>;
 export type RunMode = "all" | "transcript" | "minutes";
@@ -70,6 +71,9 @@ export function savedProgress(task: EchoNotesTask) {
 }
 
 export function readableFailure(message: string, analysis = false): string {
+	if (!analysis && isControlledGoogleTranscribeErrorMessage(message)) {
+		return message;
+	}
 	if (/\b40[13]\b|unauthori[sz]ed|invalid api[ _-]?key|鉴权失败|认证失败/i.test(message))
 		return analysis ? "会议纪要生成失败，请检查 AI 分析服务的密钥和权限。转写正文已保存。" : "转写服务未通过身份验证，请检查转写密钥和权限。";
 	if (/\b413\b|payload too large/i.test(message)) return "音频超过服务的大小或时长限制。请使用支持自动分段的服务或切换模型。";

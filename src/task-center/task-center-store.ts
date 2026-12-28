@@ -269,6 +269,16 @@ export function markInterruptedTasks(
 					: "同步接口无法确认服务端是否仍在处理。请先核对，再决定是否手动重新上传。"
 			};
 		}
+		if (task.provider === "google-transcribe" && task.status === "running") {
+			return {
+				...task,
+				status: "failed",
+				updatedAt: now,
+				completedAt: now,
+				stage: "插件重启前任务已中断，未自动续传",
+				error: "Google 转写任务在插件停用或重启时中断；已发出的分段不保证可撤销。请核对进度后手动重试并重新确认上传。"
+			};
+		}
 		if (task.status === "running" && task.auxiliaryPending) return { ...task, status: "paused", stage: "主稿已保存，等待继续辅助稿" };
 		if (task.status === "running" && task.localTask && ["failed", "paused", "canceled"].includes(task.localTask.phase)) {
 			return { ...task, status: task.localTask.phase === "failed" ? "failed" : task.localTask.phase === "paused" ? "paused" : "cancelled",
@@ -397,7 +407,7 @@ function parsePersistedTask(value: unknown): PersistedEchoNotesTask | null {
 		task.recovery = recovery;
 	}
 	const remoteTask = parseRemoteTask(value.remoteTask);
-	if (task.provider !== "meetingsense") {
+	if (task.provider !== "meetingsense" && task.provider !== "google-transcribe") {
 		if (remoteTask) task.remoteTask = remoteTask;
 		task.localTask = parseLocalTask(value.localTask);
 	}

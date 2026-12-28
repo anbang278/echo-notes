@@ -344,6 +344,9 @@ export class EchoNotesTaskCenterView extends ItemView {
 		if (task.provider === "meetingsense" && task.status === "running" && task.meetingSensePhase !== "saving") {
 			this.createTextAction(actionsEl, "square", "停止本地等待", () => this.plugin.stopMeetingSenseWait(task.id));
 		}
+		if (task.provider === "google-transcribe" && task.status === "running") {
+			this.createTextAction(actionsEl, "square", "停止后续上传", () => this.plugin.cancelGoogleTranscribeTask(task.id));
+		}
 		if (task.status === "running" && task.localTask?.recoveryId && task.localTask.phase === "transcribing") {
 			this.createTextAction(actionsEl, "pause", "暂停", () => { void this.plugin.pauseTaskCenterLocalTask(task.id); });
 		}

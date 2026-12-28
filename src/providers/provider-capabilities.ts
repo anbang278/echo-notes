@@ -1,5 +1,18 @@
-import { isProviderId, type TranscriptionMode, type TranscriptionProviderId } from "../settings/settings";
-import { ALIYUN_TRANSCRIPTION_MODELS, isAliyunFiletransModel, LOCAL_OPENAI_TRANSCRIPTION_MODEL, LOCAL_OPENAI_DIARIZATION_MODEL, LOCAL_OPENAI_MOSS_MODEL } from "../settings/settings";
+import {
+	ALIYUN_TRANSCRIPTION_MODELS,
+	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+	LOCAL_OPENAI_DIARIZATION_MODEL,
+	LOCAL_OPENAI_MOSS_MODEL,
+	LOCAL_OPENAI_TRANSCRIPTION_MODEL,
+	isAliyunFiletransModel,
+	isProviderId,
+	type TranscriptionMode,
+	type TranscriptionProviderId
+} from "../settings/settings";
 import { siliconFlowRate } from "./siliconflow-pricing";
 import { SILICONFLOW_TRANSCRIPTION_MODELS } from "./siliconflow-model-catalog";
 import { MEETINGSENSE_MAX_BODY_BYTES, MEETINGSENSE_MAX_SECONDS, MEETINGSENSE_MODEL } from "../security/meetingsense-endpoint";
@@ -8,6 +21,7 @@ export type ProviderUploadMode =
 	| "multipart"
 	| "streaming-multipart"
 	| "base64-data-url"
+	| "inline-base64"
 	| "temporary-oss-url"
 	| "websocket-stream";
 
@@ -17,6 +31,7 @@ export type ProviderEndpointShape =
 	| "dashscope-async-filetrans"
 	| "agentplan-asr-websocket"
 	| "mosi-transcription"
+	| "gemini-generate-content"
 	| "meetingsense-transcription"
 	| "custom";
 
@@ -24,6 +39,8 @@ export interface ProviderCapability {
 	maxAudioBytes: number | null;
 	/** Full multipart request, including field headers and boundaries. */
 	maxRequestBodyBytes?: number;
+	/** Full JSON request with inline Base64 audio payload. */
+	maxInlineRequestBytes?: number;
 	maxAudioDurationSeconds?: number;
 	maxBase64DataUrlBytes?: number;
 	supportsChunking: boolean;
@@ -50,6 +67,7 @@ export interface ProviderCapability {
 }
 
 const MB = 1024 * 1024;
+const DECIMAL_MB = 1_000_000;
 const OPENAI_COMPATIBLE_MAX_AUDIO_BYTES = 25 * MB;
 const SILICONFLOW_MAX_AUDIO_BYTES = 50 * MB;
 const BAILIAN_MAX_BASE64_DATA_URL_BYTES = 10 * MB;
@@ -160,6 +178,35 @@ export const TRANSCRIPTION_PROVIDER_CAPABILITIES: Record<TranscriptionProviderId
 			"官方未公布稳定的文件大小上限；HTTP 500/502/503/504 重试后仍失败、收到 413 或明确过长错误时，只缩小当前失败段。"
 		]
 	},
+	"google-transcribe": {
+		maxAudioBytes: null,
+		maxInlineRequestBytes: GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
+		maxAudioDurationSeconds: GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
+		supportsChunking: true,
+		supportsLanguage: true,
+		supportsTimestamp: true,
+		supportsSpeakerDiarization: true,
+		supportsStreaming: false,
+		supportsAsyncTasks: false,
+		supportsNativeHotwords: false,
+		supportsContextEnhancement: false,
+		uploadMode: "inline-base64",
+		endpointShape: "gemini-generate-content",
+		recommendedModels: [GOOGLE_TRANSCRIBE_MODEL],
+		transcriptionPolicy: {
+			targetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+			minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
+			retryableHttpStatuses: [],
+			maxSplitDepth: 0
+		},
+		notes: [
+			"美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目免费，付费或已开通计费的项目可能产生费用，无法仅凭 API Key 判断项目层级或账单；建议使用专用 Free Tier API Key。",
+			"固定调用官方地址 https://generativelanguage.googleapis.com 与模型 gemini-transcribe-1（generateContent 内联 Base64 JSON，单次请求含 JSON 低于 100 MB）。",
+			"固定启用逐字转写、词级时间戳和匿名发言人分离；单段最长 15 分钟、最多 8 位发言人，长录音自动分段上传，发言人编号仅在段内有效。",
+			"支持 auto（自动识别）、zh（简体中文普通话）和 en（英语）；每次外发音频均需手动逐文件确认，不支持自动后台上传或私密笔记上传。",
+			"免费服务条款下，提交的音频和转写结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
+		]
+	},
 	...openAICompatibleCapabilities,
 	meetingsense: {
 		maxAudioBytes: null,
@@ -225,9 +272,16 @@ export function formatProviderCapabilityBytes(bytes: number): string {
 	return `${Number.isInteger(megabytes) ? megabytes : megabytes.toFixed(1)} MB`;
 }
 
+function formatDecimalMegabytes(bytes: number): string {
+	const megabytes = bytes / DECIMAL_MB;
+	return `${Number.isInteger(megabytes) ? megabytes : megabytes.toFixed(1)} MB`;
+}
+
 export function getProviderCapabilitySummary(capability: ProviderCapability): string[] {
 	const uploadLimit = capability.maxRequestBodyBytes
 		? `单次请求上限：${capability.maxRequestBodyBytes / MB} MiB（含表单）`
+		: capability.maxInlineRequestBytes
+			? `单次请求上限：${formatDecimalMegabytes(capability.maxInlineRequestBytes)}（含 Base64 的单次 JSON）`
 		: capability.maxAudioBytes
 			? `单次音频上限：${formatProviderCapabilityBytes(capability.maxAudioBytes)}`
 			: capability.maxBase64DataUrlBytes

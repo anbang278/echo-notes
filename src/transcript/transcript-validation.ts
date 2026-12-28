@@ -107,7 +107,33 @@ export function validateResult(result: TranscriptionResult, durationSeconds?: nu
 		const label = "第 " + segment.index + " 段（" + Math.floor(segment.startSeconds) + " 秒起）";
 		checkText(segment.text,label);
 		if (!segment.text.trim() && !segment.utterances?.length) warnings.add(label + "未识别出文字，请核对是否为静音。");
-		for (const turn of segment.utterances ?? []) checkText(turn.text,label);
+		let segmentStart = segment.startSeconds;
+		const segmentTolerance = Math.max(1, (segment.endSeconds - segment.startSeconds) * 0.001);
+		for (const turn of segment.utterances ?? []) {
+			checkText(turn.text,label);
+			if (
+				(turn.startSeconds !== undefined && (!Number.isFinite(turn.startSeconds) || turn.startSeconds < 0)) ||
+				(turn.endSeconds !== undefined && (!Number.isFinite(turn.endSeconds) || turn.endSeconds < (turn.startSeconds ?? 0)))
+			) {
+				throw new Error("时间戳顺序异常，已保留原稿。");
+			}
+			if (result.provider === "google-transcribe") {
+				if (
+					(turn.startSeconds !== undefined &&
+						(turn.startSeconds < segmentStart - 0.001 ||
+							turn.startSeconds < segment.startSeconds - segmentTolerance ||
+							turn.startSeconds > segment.endSeconds + segmentTolerance)) ||
+					(turn.endSeconds !== undefined &&
+						(turn.endSeconds < segment.startSeconds - segmentTolerance ||
+							turn.endSeconds > segment.endSeconds + segmentTolerance))
+				) {
+					throw new Error("分段内时间戳越界或顺序异常，已保留原稿。");
+				}
+				if (turn.startSeconds !== undefined) {
+					segmentStart = turn.startSeconds;
+				}
+			}
+		}
 	}
 	// Container timestamps may differ slightly from decoded sample counts. Do not infer
 	// a missing tail from the timestamp of the last speaker (it may simply be silence).

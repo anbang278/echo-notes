@@ -4,8 +4,13 @@ export function sanitizeSensitiveText(input: string, maxLength = DEFAULT_MAX_LEN
 	const sanitized = input
 		.replace(/(authorization\s*[:=]\s*bearer\s+)[^\s"',;\\]+/gi, "$1[REDACTED]")
 		.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/g, "Bearer [REDACTED]")
+		.replace(/(["']?x-goog-api-key["']?\s*[:=]\s*["'])[^"']+(["'])/gi, "$1[REDACTED]$2")
+		.replace(/(\bx-goog-api-key\s*[:=]\s*)(?!["'])[^\s"',;\\}\]]+/gi, "$1[REDACTED]")
+		.replace(/([?&](?:key|api[_-]?key)=)[^&\s"'#<>]+/gi, "$1[REDACTED]")
+		.replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "AIza[REDACTED]")
 		.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[REDACTED]")
 		.replace(/(["']?(?:api[_-]?key|access[_-]?token|secret)["']?\s*[:=]\s*["'])[^"']+(["'])/gi, "$1[REDACTED]$2")
+		.replace(/(\b(?:api[_-]?key|access[_-]?token|client_secret)\s*[:=]\s*)(?!["']|\[REDACTED\])[^\s"',;\\}\]]+/gi, "$1[REDACTED]")
 		.replace(/data:audio\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, (match) => {
 			const prefix = match.slice(0, match.indexOf(",") + 1);
 			return `${prefix}[REDACTED]`;

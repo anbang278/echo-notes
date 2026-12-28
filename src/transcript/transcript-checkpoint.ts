@@ -62,7 +62,10 @@ export function createTranscriptionConfigurationFingerprint(
 			: undefined,
 		localEnhancement: config.provider === "local-openai-compatible" &&
 			(config.localEnhancement?.hotwordEnhancementEnabled || config.localEnhancement?.contextEnhancementEnabled)
-			? { ...config.localEnhancement, enhancementFingerprint } : undefined
+			? { ...config.localEnhancement, enhancementFingerprint } : undefined,
+		googleTranscribe: config.provider === "google-transcribe"
+			? { maxSegmentSeconds: 900, maxSpeakers: 8, mode: "VERBATIM", diarization: true, wordTimestamp: true }
+			: undefined
 	}));
 }
 

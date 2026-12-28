@@ -177,24 +177,27 @@ export function renderProgressTranscriptTemplate(input: ProgressTranscriptTempla
 export function renderTranscriptionSegments(
 	segments: TranscriptionSegment[],
 	copyLanguage: CopyLanguage,
-	speakerLabelStyle: AgentPlanSpeakerLabelStyle = "speaker-with-time"
+	speakerLabelStyle: AgentPlanSpeakerLabelStyle = "speaker-with-time",
+	provider?: string
 ): string {
 	const copy = getLocalizedCopy(copyLanguage);
 	const segmentBody = segments
-		.map((segment) =>
-			[
+		.map((segment) => {
+			const renderedUtterances = segment.utterances && segment.utterances.length > 0
+				? renderTranscriptionUtterances(
+						segment.utterances,
+						copyLanguage,
+						speakerLabelStyle,
+						provider
+					).trim()
+				: "";
+			return [
 				`## ${copy.segmentHeadingPrefix} ${segment.index.toString().padStart(2, "0")}（${formatSegmentTimeRange(segment)}）`,
 				...(segment.traceId ? [`<!-- trace_id: ${escapeHtmlComment(segment.traceId)} -->`] : []),
 				"",
-				segment.utterances && segment.utterances.length > 0
-					? renderTranscriptionUtterances(
-							segment.utterances,
-							copyLanguage,
-							speakerLabelStyle
-						)
-					: segment.text.trim() || copy.emptySegmentText
-			].join("\n")
-		)
+				renderedUtterances || segment.text.trim() || copy.emptySegmentText
+			].join("\n");
+		})
 		.join("\n\n");
 	if (!segments.some((segment) => segment.utterances && segment.utterances.length > 0)) {
 		return segmentBody;
@@ -211,14 +214,17 @@ export function renderTranscriptionUtterances(
 ): string {
 	// MeetingSense already groups speech. Every turn is a playback anchor, even after a long pause.
 	const meetingSense = provider === "meetingsense";
-	const turns = meetingSense ? utterances : groupConsecutiveSpeakerUtterances(utterances);
+	const googleTranscribe = provider === "google-transcribe";
+	const turns = meetingSense
+		? utterances
+		: groupConsecutiveSpeakerUtterances(utterances, { preserveUnidentifiedSpeaker: googleTranscribe });
 	const copy = getLocalizedCopy(copyLanguage);
 	const speakerNumbers = new Map<string, number>();
 
 	return turns
 		.map((turn) => {
 			let speakerLabel: string;
-			if (meetingSense && !turn.speakerId) {
+			if ((meetingSense || googleTranscribe) && !turn.speakerId) {
 				speakerLabel = copyLanguage === "en" ? "Unidentified speaker" : "说话人未识别";
 			} else if (turn.localSpeaker) {
 				speakerLabel = renderLocalSpeakerLabel(turn.localSpeaker, copyLanguage);
@@ -231,8 +237,9 @@ export function renderTranscriptionUtterances(
 				speakerLabel = `${copy.speakerLabel} ${speakerNumber}`;
 			}
 			let localizedTimeRange = "";
+			const showTime = meetingSense || style === "speaker-with-time" || (googleTranscribe && !turn.speakerId);
 			if (
-				(meetingSense || style === "speaker-with-time") &&
+				showTime &&
 				turn.startSeconds !== undefined &&
 				turn.endSeconds !== undefined &&
 				turn.endSeconds >= turn.startSeconds
@@ -243,6 +250,14 @@ export function renderTranscriptionUtterances(
 					: formatSegmentTimeRange({ startSeconds, endSeconds });
 				localizedTimeRange =
 					copyLanguage === "en" ? ` (${formattedTimeRange})` : `（${formattedTimeRange}）`;
+			} else if (
+				googleTranscribe &&
+				showTime &&
+				turn.startSeconds !== undefined &&
+				turn.endSeconds === undefined
+			) {
+				const formattedStart = formatSegmentTimestamp(turn.startSeconds);
+				localizedTimeRange = copyLanguage === "en" ? ` (${formattedStart})` : `（${formattedStart}）`;
 			}
 			return `**${speakerLabel}${localizedTimeRange}**\n\n${meetingSense ? meetingSpeech(turn.text) : turn.text}`;
 		})
@@ -351,22 +366,34 @@ function renderTranscriptionBody(
 	copyLanguage: CopyLanguage,
 	speakerLabelStyle: AgentPlanSpeakerLabelStyle
 ): string {
+	// Keep multi-segment Google transcripts scoped per segment so speaker labels reset per segment.
+	if (result.provider === "google-transcribe" && result.segments && result.segments.length > 0) {
+		return renderTranscriptionSegments(result.segments, copyLanguage, speakerLabelStyle, result.provider);
+	}
+
 	if (result.utterances && result.utterances.length > 0) {
-		return renderTranscriptionUtterances(result.utterances, copyLanguage, speakerLabelStyle, result.provider);
+		const rendered = renderTranscriptionUtterances(result.utterances, copyLanguage, speakerLabelStyle, result.provider);
+		if (rendered.trim()) {
+			return rendered;
+		}
 	}
 
 	if (result.segments && result.segments.length > 0) {
-		return renderTranscriptionSegments(result.segments, copyLanguage, speakerLabelStyle);
+		return renderTranscriptionSegments(result.segments, copyLanguage, speakerLabelStyle, result.provider);
 	}
 
 	return result.provider === "meetingsense" ? meetingSpeech(result.text.trim()) : result.text.trim();
 }
 
-function groupConsecutiveSpeakerUtterances(utterances: TranscriptionUtterance[]): TranscriptionUtterance[] {
+function groupConsecutiveSpeakerUtterances(
+	utterances: TranscriptionUtterance[],
+	options: { preserveUnidentifiedSpeaker?: boolean } = {}
+): TranscriptionUtterance[] {
 	const turns: TranscriptionUtterance[] = [];
 	for (const utterance of utterances) {
 		const text = utterance.text.trim();
-		if (!text || !utterance.speakerId.trim()) {
+		const speakerId = utterance.speakerId.trim();
+		if (!text || (!speakerId && !options.preserveUnidentifiedSpeaker)) {
 			continue;
 		}
 
@@ -375,7 +402,10 @@ function groupConsecutiveSpeakerUtterances(utterances: TranscriptionUtterance[])
 			|| previous?.localSpeaker?.kind === "identified" && utterance.localSpeaker?.kind === "identified"
 				&& previous.localSpeaker.speakers[0] === utterance.localSpeaker.speakers[0]
 				&& (utterance.startSeconds ?? 0) - (previous.endSeconds ?? 0) <= 1.5;
-		if (previous?.speakerId === utterance.speakerId && canGroupLocal) {
+		const previousHasTime = previous?.startSeconds !== undefined || previous?.endSeconds !== undefined;
+		const currentHasTime = utterance.startSeconds !== undefined || utterance.endSeconds !== undefined;
+		const compatibleTiming = !options.preserveUnidentifiedSpeaker || previousHasTime === currentHasTime;
+		if (speakerId && previous?.speakerId === speakerId && canGroupLocal && compatibleTiming) {
 			previous.text = joinUtteranceText(previous.text, text);
 			previous.startSeconds ??= utterance.startSeconds;
 			if (utterance.endSeconds !== undefined) {
@@ -384,7 +414,7 @@ function groupConsecutiveSpeakerUtterances(utterances: TranscriptionUtterance[])
 			continue;
 		}
 
-		turns.push({ ...utterance, speakerId: utterance.speakerId.trim(), text });
+		turns.push({ ...utterance, speakerId, text });
 	}
 	return turns;
 }
@@ -397,10 +427,11 @@ function joinUtteranceText(left: string, right: string): string {
 function renderSegmentsOrEmpty(
 	segments: TranscriptionSegment[],
 	copyLanguage: CopyLanguage,
-	speakerLabelStyle: AgentPlanSpeakerLabelStyle = "speaker-with-time"
+	speakerLabelStyle: AgentPlanSpeakerLabelStyle = "speaker-with-time",
+	provider?: string
 ): string {
 	if (segments.length > 0) {
-		return renderTranscriptionSegments(segments, copyLanguage, speakerLabelStyle);
+		return renderTranscriptionSegments(segments, copyLanguage, speakerLabelStyle, provider);
 	}
 
 	return getLocalizedCopy(copyLanguage).emptySegmentText;
@@ -438,7 +469,8 @@ function renderProgressBody(input: ProgressTranscriptTemplateInput): string {
 		stable = renderTranscriptionUtterances(
 			state.utterances,
 			input.copyLanguage,
-			input.speakerLabelStyle ?? "speaker-with-time"
+			input.speakerLabelStyle ?? "speaker-with-time",
+			input.provider
 		);
 	} else if (state?.text.trim()) {
 		stable = state.text.trim();
@@ -446,7 +478,8 @@ function renderProgressBody(input: ProgressTranscriptTemplateInput): string {
 		stable = renderSegmentsOrEmpty(
 			input.segments,
 			input.copyLanguage,
-			input.speakerLabelStyle
+			input.speakerLabelStyle,
+			input.provider
 		);
 	}
 	if (!provisional) {
@@ -464,7 +497,8 @@ function renderInterruptedBody(input: FailedTranscriptTemplateInput): string {
 		return renderTranscriptionUtterances(
 			state.utterances,
 			input.copyLanguage,
-			input.speakerLabelStyle ?? "speaker-with-time"
+			input.speakerLabelStyle ?? "speaker-with-time",
+			input.provider
 		);
 	}
 	if (state?.text.trim()) {
@@ -473,7 +507,8 @@ function renderInterruptedBody(input: FailedTranscriptTemplateInput): string {
 	return renderSegmentsOrEmpty(
 		input.segments ?? [],
 		input.copyLanguage,
-		input.speakerLabelStyle
+		input.speakerLabelStyle,
+		input.provider
 	);
 }
 
