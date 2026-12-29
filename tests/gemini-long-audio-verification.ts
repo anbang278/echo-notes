@@ -4,6 +4,7 @@ import type { App, RequestUrlResponse, TFile } from "obsidian";
 import { createWavAudioSegments, WAV_SEGMENT_SAMPLE_RATE } from "../src/audio/audio-segmenter";
 import {
 	buildGoogleTranscribeEndpoint,
+	GOOGLE_TRANSCRIBE_35_MODEL_ID,
 	GOOGLE_TRANSCRIBE_503_MAX_RETRIES,
 	GOOGLE_TRANSCRIBE_BASE_URL,
 	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
@@ -556,4 +557,151 @@ test("0.6.6 截图同款四段 1213.637s（0/292.9/601.2/~900/1213.637）：第�
 	assert.ok((resultB.qualityWarnings?.length ?? 0) >= 1, "断点恢复后最终 qualityWarnings 不得丢失第 1 段告警");
 	assert.equal(qualityB?.totalSegments, 4);
 	assert.ok(validateResult(resultB, actualDuration).length >= 1);
+});
+
+test("0.6.8 同一 1213.637s 合成录音分流：Transcribe 1 切 4 段 vs 3.5 合规整段直传（含 >900s 词级时间）与 3.5 旧断点仅传 2 个新余段", async () => {
+	const exactChannelData = createSynthetic066ExactChannelData();
+	Object.defineProperty(globalThis, "window", {
+		configurable: true,
+		value: {
+			setTimeout,
+			clearTimeout,
+			AudioContext: class extends SyntheticAudioContext {
+				constructor() {
+					super(exactChannelData);
+				}
+			}
+		}
+	});
+
+	const m4aHeaderBytes = createSyntheticM4aContainerHeader(SYNTHETIC_DURATION_SECONDS);
+	const audioFile = createAudioFile(m4aHeaderBytes.byteLength);
+	const actualDuration = exactChannelData.length / SYNTHETIC_SAMPLE_RATE;
+	const encoder = new TextEncoder();
+
+	// 1. gemini-transcribe-1: 1213.637s > 900s -> 本地切分为 4 段（<=360s, <16MB JSON）顺序上传
+	resetRequests();
+	const provider1 = createTranscriptionProvider(
+		createMockApp(m4aHeaderBytes),
+		createConfig(),
+		SYNTHETIC_API_KEY
+	);
+	for (let i = 1; i <= 4; i += 1) {
+		queueResponse(makeSuccessResponse(i));
+	}
+	const result1 = await provider1.transcribe({
+		audioFile,
+		language: "auto",
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(requests.length, 4, "Transcribe 1 对 1213.637s 必须按 300s/360s 切成 4 段");
+	assert.equal(result1.segments?.length, 4);
+	assert.deepEqual(validateResult(result1, actualDuration), []);
+
+	// 2. gemini-3.5-transcribe: 同一 1213.637s 合规 m4a（<=1800s, <100MB, 无断点）-> 原格式整段直传 1 次，且 >900s 词级时间完整保留
+	resetRequests();
+	const config35: TranscriptionConfig<OfflineTranscriptionProviderId> = {
+		...createConfig(),
+		model: GOOGLE_TRANSCRIBE_35_MODEL_ID
+	};
+	const provider35Direct = createTranscriptionProvider(
+		createMockApp(m4aHeaderBytes),
+		config35,
+		SYNTHETIC_API_KEY
+	);
+	const direct35Json = {
+		candidates: [
+			{
+				finishReason: "STOP",
+				content: {
+					role: "model",
+					parts: [
+						{
+							text: "前半程发言。",
+							audioTranscription: {
+								text: "前半程发言。",
+								speakerLabel: "spk:0",
+								words: [{ word: "前半程发言。", startOffset: "10.0s", endOffset: "14.5s" }]
+							}
+						},
+						{
+							text: "后半程超过九百秒发言。",
+							audioTranscription: {
+								text: "后半程超过九百秒发言。",
+								speakerLabel: "spk:1",
+								words: [{ word: "后半程超过九百秒发言。", startOffset: "1180.2s", endOffset: "1211.8s" }]
+							}
+						}
+					]
+				}
+			}
+		],
+		responseId: "resp-35-direct-1213s"
+	};
+	queueResponse({
+		status: 200,
+		headers: { "x-request-id": "req-35-direct-1213s" },
+		json: direct35Json,
+		text: JSON.stringify(direct35Json),
+		arrayBuffer: new ArrayBuffer(0)
+	});
+	const result35Direct = await provider35Direct.transcribe({
+		audioFile,
+		language: "auto",
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(requests.length, 1, "gemini-3.5-transcribe 对合规 1213.637s m4a 必须原格式直传 1 次");
+	assert.equal(requests[0].url, buildGoogleTranscribeEndpoint(GOOGLE_TRANSCRIBE_35_MODEL_ID));
+	assert.equal(JSON.parse(String(requests[0].body)).contents[0].parts[0].inlineData.mimeType, "audio/m4a");
+	assert.equal(result35Direct.segments, undefined);
+	assert.equal(result35Direct.utterances?.length, 2);
+	assert.equal(result35Direct.utterances?.[1].startSeconds, 1180.2, "3.5 整段直传必须保留 >900s 词级起始时间");
+	assert.equal(result35Direct.utterances?.[1].endSeconds, 1211.8, "3.5 整段直传必须保留 >900s 词级结束时间");
+	assert.equal(result35Direct.qualityWarnings, undefined);
+	assert.deepEqual(validateResult(result35Direct, actualDuration), []);
+
+	// 3. gemini-3.5-transcribe 携带 0.6.7 首段断点（0~292.9s + 首段告警）重启同一 1213.637s 录音：
+	//    禁止整段直传，保留首段不重传，按 3.5 新策略（600s/720s/<32MB）仅切分上传余段 920.737s 为 2 段
+	resetRequests();
+	const provider35Resume = createTranscriptionProvider(
+		createMockApp(m4aHeaderBytes),
+		config35,
+		SYNTHETIC_API_KEY
+	);
+	queueResponse(makeSuccessResponse(2));
+	queueResponse(makeSuccessResponse(3));
+	const result35Resume = await provider35Resume.transcribe({
+		audioFile,
+		language: "auto",
+		resumeSegments: [
+			{
+				index: 1,
+				total: 4,
+				startSeconds: 0,
+				endSeconds: 292.9,
+				text: "0.6.7 3.5 首段断点正文。",
+				utterances: [{ speakerId: "spk:0", text: "0.6.7 3.5 首段断点正文。", startSeconds: 1, endSeconds: 4 }],
+				googleQuality: {
+					warnings: ["word_timestamps_degraded"],
+					affectedSegments: 1,
+					degradedTimestampCount: 1
+				}
+			} as never
+		],
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(requests.length, 2, "3.5 携带 0.6.7 首段断点时必须禁止直传、首段零重传，并按 600s/720s 仅上传 2 个余段");
+	for (const [idx, req] of requests.entries()) {
+		const jsonBytes = encoder.encode(String(req.body)).byteLength;
+		assert.equal(req.url, buildGoogleTranscribeEndpoint(GOOGLE_TRANSCRIBE_35_MODEL_ID));
+		assert.equal(JSON.parse(String(req.body)).contents[0].parts[0].inlineData.mimeType, "audio/wav");
+		assert.ok(jsonBytes < 32_000_000, `3.5 新余段 ${idx + 1} JSON 体积 ${jsonBytes} 必须严格 < 32MB`);
+	}
+	assert.equal(result35Resume.segments?.length, 3);
+	assert.equal(result35Resume.utterances, undefined);
+	assert.equal(result35Resume.segments?.[0].text, "0.6.7 3.5 首段断点正文。");
+	assert.ok((result35Resume.segments?.[1].endSeconds ?? 0) - (result35Resume.segments?.[1].startSeconds ?? 0) <= 720);
+	assert.ok((result35Resume.segments?.[2].endSeconds ?? 0) - (result35Resume.segments?.[2].startSeconds ?? 0) <= 720);
+	assert.ok(Math.abs((result35Resume.segments?.[2].endSeconds ?? 0) - SYNTHETIC_DURATION_SECONDS) <= 0.001);
+	assert.ok((result35Resume.qualityWarnings?.length ?? 0) >= 1, "续传后必须保留旧首段质量告警");
 });

@@ -37,7 +37,10 @@ export function isValidGoogleTranscribeConfig(config: Pick<OfflineConfig, "provi
 	);
 }
 
-/** Google AI Studio and MeetingSense always require per-file confirmation regardless of the global toggle. */
+/**
+ * Google AI Studio (by default before an explicit local Vault opt-out) and MeetingSense
+ * require manual upload confirmation regardless of the global confirmBeforeTranscription toggle.
+ */
 export function requiresPerFileUploadConfirmation(
 	provider: string,
 	confirmBeforeTranscription: boolean
@@ -70,8 +73,8 @@ export const GOOGLE_TRANSCRIBE_GUARD_NOTICES = {
 
 export function getGoogleTranscribeAutoSkipMessage(copyLanguage: CopyLanguage = "zh"): string {
 	return copyLanguage === "en"
-		? "Google AI Studio does not allow background automatic upload. Please trigger transcription manually (Transcribe selected audio, Transcribe all audio in current note, or Check & complete recordings) and confirm each file."
-		: "Google AI Studio 不支持后台自动上传，已跳过自动转写。请手动执行「转写选中音频」、「转写当前笔记全部音频」或「检查并补全本篇录音」，并逐个文件确认后再上传。";
+		? "Google AI Studio does not allow background automatic upload. Please trigger transcription manually (Transcribe selected audio, Transcribe all audio in current note, or Check & complete recordings)."
+		: "Google AI Studio 不支持后台自动上传，已跳过自动转写。请手动执行「转写选中音频」、「转写当前笔记全部音频」或「检查并补全本篇录音」后再上传。";
 }
 
 export interface GoogleRetryGuardInput {
@@ -141,6 +144,21 @@ function normalizeAnalysisSnapshot(snapshot: GeminiApprovedAnalysisSnapshot): Ge
 		baseUrl: snapshot.baseUrl.trim().replace(/\/+$/, ""),
 		model: snapshot.model.trim()
 	};
+}
+
+export function areGeminiAnalysisSnapshotsEqual(
+	left: GeminiApprovedAnalysisSnapshot,
+	right: GeminiApprovedAnalysisSnapshot
+): boolean {
+	const a = normalizeAnalysisSnapshot(left);
+	const b = normalizeAnalysisSnapshot(right);
+	if (a.enabled !== b.enabled) {
+		return false;
+	}
+	if (!a.enabled) {
+		return true;
+	}
+	return a.provider === b.provider && a.baseUrl === b.baseUrl && a.model === b.model;
 }
 
 export interface CaptureGeminiRequestInput {

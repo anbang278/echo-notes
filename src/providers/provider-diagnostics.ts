@@ -17,6 +17,7 @@ import {
 	validateLocalOpenAIBaseUrl
 } from "../settings/settings";
 import { getTranscriptionProviderCapability } from "./provider-capabilities";
+import { getGoogleTranscribeModelPolicy } from "./gemini-model-catalog";
 
 export type ProviderDiagnosticSeverity = "error" | "warning" | "info";
 
@@ -187,6 +188,8 @@ function diagnoseGoogleTranscribe(
 		});
 	}
 
+	const policy = getGoogleTranscribeModelPolicy(rawModel);
+
 	items.push({
 		severity: "info",
 		title: en ? "Local check only (no network calls)" : "仅检查本地配置（不联网）",
@@ -198,15 +201,19 @@ function diagnoseGoogleTranscribe(
 		severity: "info",
 		title: en ? "Availability, billing, and privacy" : "地区、计费与隐私提醒",
 		detail: en
-			? "Available in the US; not currently available in mainland China. Projects eligible for Google's Free Tier have a free quota; Paid Tier or billing-enabled projects may incur charges (using a dedicated Free Tier API Key is recommended). Each file requires manual confirmation; under unpaid terms audio and outputs may be used to improve products and reviewed by humans—do not upload personal, sensitive, or confidential content."
-			: "美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目有免费额度，付费或已开通计费的项目可能产生费用（建议使用专用 Free Tier API Key）。每次上传需手动逐文件确认；免费条款下提交音频和结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
+			? "Available in the US; not currently available in mainland China. Projects eligible for Google's Free Tier have a free quota; Paid Tier or billing-enabled projects may incur charges (using a dedicated Free Tier API Key is recommended). Manual uploads show a confirmation reminder by default; you can check \"I understand, don't remind me again\" in the dialog to skip reminders in this Vault on this device for the same model, key, and AI analysis target, and restore upload reminders anytime in settings (background automation stays off and HTTP 503 retries are never remembered). Under unpaid terms audio and outputs may be used to improve products and reviewed by humans—do not upload personal, sensitive, or confidential content."
+			: "美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目有免费额度，付费或已开通计费的项目可能产生费用（建议使用专用 Free Tier API Key）。手动上传默认先提醒确认，可在确认弹窗勾选“我已知晓，不再提醒”仅在本机当前 Vault 记住当前模型、密钥与 AI 分析目标的免提醒选择，并可随时在设置页恢复上传提醒（后台自动上传仍关闭，HTTP 503 重发绝不记住）。免费条款下提交音频和结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
 	});
 	items.push({
 		severity: "info",
 		title: en ? "Segmentation and speaker limits" : "分段与发言人限制",
-		detail: en
-			? "Always uses verbatim transcription, word timestamps, and anonymous diarization (up to 8 speakers per segment). Official single-request limits are 15 minutes for gemini-transcribe-1 (diarization) and 30 minutes for gemini-3.5-transcribe (file mode); Echo Notes applies a uniform conservative ≤15-minute (900 s) direct-upload cap and splits longer or uncertain-duration audio locally into ~5-minute (hard max 6-minute, <16 MB JSON) 16 kHz mono WAV segments sequentially, with speaker labels resetting per segment."
-			: "固定开启逐字转写、词级时间戳和匿名发言人分离（单段最多 8 位发言人）。官方单次上限：gemini-transcribe-1 分人模式 15 分钟、gemini-3.5-transcribe 文件模式 30 分钟；Echo Notes 对两款模型统一采用不超过 15 分钟（900 秒）的保守直传上限，超限或时长不确定时本地切为约 5 分钟（硬上限 6 分钟、单段 JSON 低于 16 MB）的 16 kHz 单声道 WAV 分段顺序上传，发言人编号仅在段内有效。"
+		detail: policy
+			? en
+				? `Always uses verbatim transcription, word timestamps, and anonymous diarization (up to ${policy.maxSpeakers} speakers per segment). For ${policy.modelId}, audio up to ${policy.directMaxDurationMinutes} minutes (${policy.directMaxDurationSeconds} s) and under 100 MB inline JSON (with no completed checkpoint) can be uploaded directly; longer, uncertain-duration, or resumed audio is split locally into sequential 16 kHz mono WAV segments targeting ~${policy.targetSegmentMinutes} minutes (max ${policy.maxSegmentMinutes} minutes, <${policy.maxLocalSegmentJsonMegabytes} MB JSON each), with speaker labels resetting per segment.`
+				: `固定开启逐字转写、词级时间戳和匿名发言人分离（单段最多 ${policy.maxSpeakers} 位发言人）。当前模型 ${policy.modelId} 支持已知正时长且不超过 ${policy.directMaxDurationMinutes} 分钟（${policy.directMaxDurationSeconds} 秒）、单次内联 JSON 低于 100 MB 且无已完成断点时原格式直传；超限、时长不确定或续传时，本地切为约 ${policy.targetSegmentMinutes} 分钟目标、最长 ${policy.maxSegmentMinutes} 分钟（单段 JSON 低于 ${policy.maxLocalSegmentJsonMegabytes} MB）的 16 kHz 单声道 WAV 分段顺序上传，发言人编号仅在段内有效。`
+			: en
+				? "Always uses verbatim transcription, word timestamps, and anonymous diarization. Select a supported built-in model to apply its direct-upload and local segmentation limits."
+				: "固定开启逐字转写、词级时间戳和匿名发言人分离。请先选择受支持的内置模型后再应用对应的直传与本地分段上限。"
 	});
 
 	return {

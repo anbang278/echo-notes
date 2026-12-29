@@ -1,13 +1,12 @@
 import type { OfflineTranscriptionProviderId } from "../settings/settings";
 import { MEETINGSENSE_MAX_SECONDS } from "../security/meetingsense-endpoint";
 import {
-	GOOGLE_TRANSCRIBE_MAX_DIRECT_BINARY_BYTES,
-	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
-	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MODELS,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
-	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS
-} from "./gemini-transcribe-protocol";
+	resolveGoogleTranscribeModelPolicy,
+	type GoogleTranscribeModelPolicy
+} from "./gemini-model-catalog";
+import { GOOGLE_TRANSCRIBE_MAX_DIRECT_BINARY_BYTES } from "./gemini-transcribe-protocol";
 
 const MB = 1024 * 1024;
 
@@ -16,8 +15,11 @@ export interface ProviderTranscriptionPolicy {
 	model?: string;
 	supportsChunking: boolean;
 	maxSourceBytes?: number;
+	maxInlineRequestBytes?: number;
 	maxSourceDurationSeconds?: number;
 	targetSegmentSeconds?: number;
+	maxLocalSegmentSeconds?: number;
+	maxLocalRequestJsonBytes?: number;
 	minSegmentSeconds?: number;
 	retryableHttpStatuses: readonly number[];
 	retryDelaysMs: readonly number[];
@@ -64,17 +66,31 @@ const MOSI_POLICY: Omit<ProviderTranscriptionPolicy, "model"> = {
 	maxSplitDepth: 4
 };
 
-const GOOGLE_TRANSCRIBE_POLICY: Omit<ProviderTranscriptionPolicy, "model"> = {
-	provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
-	supportsChunking: true,
-	maxSourceBytes: GOOGLE_TRANSCRIBE_MAX_DIRECT_BINARY_BYTES,
-	maxSourceDurationSeconds: GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
-	targetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
-	minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
-	retryableHttpStatuses: [],
-	retryDelaysMs: [],
-	maxSplitDepth: 0
-};
+function createGoogleTranscriptionPolicy(
+	modelPolicy: GoogleTranscribeModelPolicy,
+	includeModel = true
+): ProviderTranscriptionPolicy {
+	return {
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		...(includeModel ? { model: modelPolicy.modelId } : {}),
+		supportsChunking: true,
+		maxSourceBytes: GOOGLE_TRANSCRIBE_MAX_DIRECT_BINARY_BYTES,
+		maxInlineRequestBytes: modelPolicy.maxInlineRequestBytes,
+		maxSourceDurationSeconds: modelPolicy.directMaxDurationSeconds,
+		targetSegmentSeconds: modelPolicy.targetSegmentSeconds,
+		maxLocalSegmentSeconds: modelPolicy.maxSegmentSeconds,
+		maxLocalRequestJsonBytes: modelPolicy.maxLocalSegmentJsonBytes,
+		minSegmentSeconds: modelPolicy.minSegmentSeconds,
+		retryableHttpStatuses: [],
+		retryDelaysMs: [],
+		maxSplitDepth: 0
+	};
+}
+
+const GOOGLE_TRANSCRIBE_POLICY: Omit<ProviderTranscriptionPolicy, "model"> = createGoogleTranscriptionPolicy(
+	resolveGoogleTranscribeModelPolicy(undefined),
+	false
+);
 
 const EXACT_MODEL_POLICIES: ProviderTranscriptionPolicy[] = [
 	{
@@ -125,10 +141,9 @@ const EXACT_MODEL_POLICIES: ProviderTranscriptionPolicy[] = [
 		...MOSI_POLICY,
 		model: "moss-transcribe-diarize"
 	},
-	...GOOGLE_TRANSCRIBE_MODELS.map((model) => ({
-		...GOOGLE_TRANSCRIBE_POLICY,
-		model
-	}))
+	...GOOGLE_TRANSCRIBE_MODELS.map((model) =>
+		createGoogleTranscriptionPolicy(resolveGoogleTranscribeModelPolicy(model), true)
+	)
 ];
 
 const PROVIDER_POLICIES: Partial<Record<OfflineTranscriptionProviderId, ProviderTranscriptionPolicy>> = {

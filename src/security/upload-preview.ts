@@ -3,6 +3,7 @@ import { describeSiliconFlowCost } from "../providers/siliconflow-pricing";
 import {
 	formatGoogleTranscribeModelDisplayLabel,
 	getGoogleTranscribeModelOption,
+	getGoogleTranscribeModelPolicy,
 	GOOGLE_TRANSCRIBE_BASE_URL,
 	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
@@ -57,6 +58,7 @@ export interface UploadConfirmDialogCopy {
 	lead: string;
 	warningsTitle: string;
 	retryOn503Option?: UploadConfirmRetryOptionCopy;
+	rememberChoiceOption?: UploadConfirmRetryOptionCopy;
 	cancelLabel: string;
 	confirmLabel: string;
 }
@@ -85,6 +87,10 @@ export function getTranscriptionUploadConfirmCopy(
 				label: "This file only: retry failed segments on HTTP 503 (up to 2 extra attempts)",
 				description: "Off by default; never saved to settings or applied to later files. Applies only to explicit HTTP 503 (service unavailable), resending the failed segment sequentially up to 2 extra times; each retry uses quota and may incur charges on paid projects."
 			},
+			rememberChoiceOption: {
+				label: "I understand, don't remind me again",
+				description: "Applies only to manual uploads in this Vault with the same model, key, and analysis target. Never enables auto-upload or retries. Restore reminders in Transcription service."
+			},
 			cancelLabel: "Cancel",
 			confirmLabel: "Confirm upload"
 		};
@@ -97,6 +103,10 @@ export function getTranscriptionUploadConfirmCopy(
 		retryOn503Option: {
 			label: "仅本次文件：遇 HTTP 503 时自动重发失败分段（最多额外 2 次）",
 			description: "默认关闭，不保存到设置，也不会影响后续文件。勾选后仅对明确 HTTP 503（服务暂不可用）按段顺序重发最多 2 次；每次重发都会再次占用配额，付费项目下可能产生费用。"
+		},
+		rememberChoiceOption: {
+			label: "我已知晓，不再提醒",
+			description: "仅对本机此库、相同模型、密钥和分析目标的手动转写生效。不会自动上传或重发。可在「转写服务」恢复提醒。"
 		},
 		cancelLabel: "取消",
 		confirmLabel: "确认上传"
@@ -208,6 +218,7 @@ function buildGoogleTranscribeUploadPreview(
 	const baseUrlValid = settings.baseUrl === GOOGLE_TRANSCRIBE_BASE_URL;
 	const modelValid = isGoogleTranscribeModelId(settings.model);
 	const modelOption = modelValid ? getGoogleTranscribeModelOption(settings.model) : undefined;
+	const policy = modelValid ? getGoogleTranscribeModelPolicy(settings.model) : undefined;
 	const modelDisplayValue = modelOption
 		? english
 			? `${formatGoogleTranscribeModelDisplayLabel(modelOption, "en")} (${modelOption.id})`
@@ -244,16 +255,24 @@ function buildGoogleTranscribeUploadPreview(
 			{ label: "转写模式", value: "逐字原文 · 词级时间戳 · 匿名发言人分离（单段最多 8 位发言人）" }
 		];
 
+	const segmentationWarning = policy
+		? english
+			? `Only audio and language parameters are sent. For ${policy.modelId}, audio up to ${policy.directMaxDurationMinutes} min (under 100 MB inline JSON, with no completed checkpoint) can be uploaded directly; longer, unknown-duration, or resumed audio is split locally into ~${policy.targetSegmentMinutes} min segments (max ${policy.maxSegmentMinutes} min, <${policy.maxLocalSegmentJsonMegabytes} MB JSON each, up to ${policy.maxSpeakers} speakers; labels reset per segment).`
+			: `仅发送音频与语言参数。当前模型 ${policy.modelId} 支持不超过 ${policy.directMaxDurationMinutes} 分钟（含 Base64 的单次 JSON 低于 100 MB 且无已完成断点）的原格式直传；超限、时长未知或续传时，按约 ${policy.targetSegmentMinutes} 分钟本地分段上传（每段最长 ${policy.maxSegmentMinutes} 分钟、单段 JSON 低于 ${policy.maxLocalSegmentJsonMegabytes} MB、最多 ${policy.maxSpeakers} 位发言人，编号仅在段内有效）。`
+		: english
+			? "Only audio and language parameters are sent when configuration is valid. The selected model is unsupported, so upload is blocked."
+			: "仅在配置有效时发送音频与语言参数。当前模型不在支持列表中，本地预检将拒绝上传。";
+
 	const warnings: string[] = english
 		? [
 			"Available in the US; not available in mainland China. Eligible projects may use Google Free Tier (a dedicated API key/project is recommended); paid or billing-enabled projects may incur charges, and billing cannot be inferred from the key alone.",
 			"Under Google free/unpaid terms, submitted audio and outputs may be used to improve products and may be reviewed by human reviewers. Do not upload personal, sensitive, or confidential content.",
-			"Only audio and language parameters are sent. Official limits are 15 minutes for gemini-transcribe-1 and 30 minutes (file mode) for gemini-3.5-transcribe; this plugin conservatively uploads audio up to 15 minutes directly and splits longer or unknown-duration audio locally into ~5 min segments (max 6 min each, up to 8 speakers; labels reset per segment)."
+			segmentationWarning
 		]
 		: [
 			"美国可用，中国大陆地区暂未开放。符合条件时可使用 Google Free Tier（建议使用专用 API Key 与独立项目）；付费或已绑定计费的项目可能产生费用，无法仅凭密钥判断账单。",
 			"使用 Google 免费服务时，提交的音频和转写结果可能用于产品改进和人工审阅。请勿上传个人、敏感或机密信息。",
-			"仅发送音频与语言参数。官方单次上限：gemini-transcribe-1 为 15 分钟、gemini-3.5-transcribe 文件模式为 30 分钟；本插件统一按不超过 15 分钟保守直传，超过 15 分钟或时长未知时按约 5 分钟本地分段上传（每段最长 6 分钟、最多 8 位发言人，编号仅在段内有效）。"
+			segmentationWarning
 		];
 
 	if (settings.analysisEnabled) {

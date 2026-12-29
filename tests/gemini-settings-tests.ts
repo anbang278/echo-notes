@@ -505,13 +505,32 @@ test("Google AI Studio keeps a dedicated SecretStorage slot isolated from remove
 	assert.equal(storage.getSecret(removedGeminiAnalysisSlot), "legacy-google-gemini-analysis-key");
 });
 
-test("Google AI Studio capability and local diagnostics enforce dual-model whitelist, distinguish official vs conservative limits, and stay offline", (t) => {
-	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
-		const capability = getTranscriptionProviderCapability("google-transcribe", "offline", model);
+test("Google AI Studio capability and local diagnostics enforce dual-model whitelist, model-specific segmentation policies, and stay offline", (t) => {
+	const modelExpectations = [
+		{
+			model: "gemini-transcribe-1" as const,
+			directSeconds: 900,
+			targetSeconds: 300,
+			summaryDuration: "15 分钟",
+			zhPatterns: [/15 分钟/, /5 分钟/, /6 分钟/, /16 MB/],
+			enPatterns: [/15[- ]minute/i, /5[- ]minute/i, /6[- ]minute/i, /16 MB/]
+		},
+		{
+			model: "gemini-3.5-transcribe" as const,
+			directSeconds: 1800,
+			targetSeconds: 600,
+			summaryDuration: "30 分钟",
+			zhPatterns: [/30 分钟/, /10 分钟/, /12 分钟/, /32 MB/],
+			enPatterns: [/30[- ]minute/i, /10[- ]minute/i, /12[- ]minute/i, /32 MB/]
+		}
+	];
+
+	for (const expected of modelExpectations) {
+		const capability = getTranscriptionProviderCapability("google-transcribe", "offline", expected.model);
 		assert.equal(capability.maxAudioBytes, null);
 		assert.equal(capability.maxInlineRequestBytes, 100_000_000);
-		assert.equal(capability.maxAudioDurationSeconds, 900);
-		assert.equal(capability.transcriptionPolicy?.targetSegmentSeconds, 300);
+		assert.equal(capability.maxAudioDurationSeconds, expected.directSeconds);
+		assert.equal(capability.transcriptionPolicy?.targetSegmentSeconds, expected.targetSeconds);
 		assert.equal(capability.transcriptionPolicy?.minSegmentSeconds, 30);
 		assert.deepEqual(capability.transcriptionPolicy?.retryableHttpStatuses, []);
 		assert.equal(capability.supportsChunking, true);
@@ -529,18 +548,18 @@ test("Google AI Studio capability and local diagnostics enforce dual-model white
 		const notesText = capability.notes.join("\n");
 		assert.match(notesText, /gemini-transcribe-1/);
 		assert.match(notesText, /gemini-3\.5-transcribe/);
-		assert.match(notesText, /15 分钟/);
-		assert.match(notesText, /30 分钟/);
-		assert.match(notesText, /5 分钟|300/);
-		assert.match(notesText, /6 分钟|360/);
-		assert.match(notesText, /16 MB/);
+		for (const pattern of expected.zhPatterns) {
+			assert.match(notesText, pattern, `${expected.model} capability notes must reflect model policy ${pattern}`);
+		}
+		assert.match(notesText, /不再提醒|恢复上传提醒/);
+		assert.doesNotMatch(notesText, /统一采用不超过 15 分钟|每次外发音频均需手动逐文件确认/);
 		assert.doesNotMatch(notesText, /gemini-3\.5-transcribe[^。\n]*官方[^。\n]*15 分钟/);
 
 		const summaryLines = getProviderCapabilitySummary(capability);
 		assert.equal(summaryLines[0], "单次请求上限：100 MB（含 Base64 的单次 JSON）");
 		const summary = summaryLines.join(" | ");
 		assert.doesNotMatch(summary, /95(?:\.\d+)?\s*MB/);
-		assert.match(summary, /15 分钟/);
+		assert.ok(summary.includes(expected.summaryDuration), `${expected.model} summary must show ${expected.summaryDuration}: ${summary}`);
 		assert.match(summary, /长音频分段：支持/);
 	}
 
@@ -590,33 +609,36 @@ test("Google AI Studio capability and local diagnostics enforce dual-model white
 		}
 	}
 
-	const zhResult = diagnose({ model: "gemini-3.5-transcribe" }, "synthetic-zh-key", { copyLanguage: "zh" });
-	const zhText = JSON.stringify(zhResult);
-	assert.match(zhText, /美国可用，中国大陆地区暂未开放/);
-	assert.match(zhText, /Free Tier/);
-	assert.match(zhText, /建议使用专用 Free Tier API Key/);
-	assert.match(zhText, /人工审阅/);
-	assert.match(zhText, /15 分钟/);
-	assert.match(zhText, /30 分钟/);
-	assert.match(zhText, /5 分钟|300/);
-	assert.match(zhText, /6 分钟|360/);
-	assert.match(zhText, /16 MB/);
-	assert.match(zhText, /8 位发言人/);
-	assert.match(zhText, /不联网/);
-	assert.doesNotMatch(zhText, /保证免费|一定免费|永不收费/);
+	for (const expected of modelExpectations) {
+		const zhResult = diagnose({ model: expected.model }, "synthetic-zh-key", { copyLanguage: "zh" });
+		const zhText = JSON.stringify(zhResult);
+		assert.match(zhText, /美国可用，中国大陆地区暂未开放/);
+		assert.match(zhText, /Free Tier/);
+		assert.match(zhText, /建议使用专用 Free Tier API Key/);
+		assert.match(zhText, /人工审阅/);
+		assert.match(zhText, /8 位发言人/);
+		assert.match(zhText, /不联网/);
+		assert.match(zhText, /不再提醒|恢复上传提醒/);
+		for (const pattern of expected.zhPatterns) {
+			assert.match(zhText, pattern, `${expected.model} zh diagnostics must include ${pattern}`);
+		}
+		assert.doesNotMatch(zhText, /统一采用不超过 15 分钟|每次上传需手动逐文件确认|保证免费|一定免费|永不收费/);
 
-	const enResult = diagnose({ model: "gemini-3.5-transcribe" }, "synthetic-en-key", { copyLanguage: "en" });
-	const enText = JSON.stringify(enResult);
-	assert.match(enText, /Available in the US; not currently available in mainland China/);
-	assert.match(enText, /Free Tier/);
-	assert.match(enText, /recommended/i);
-	assert.match(enText, /reviewed by humans/);
-	assert.match(enText, /15 minutes/);
-	assert.match(enText, /30 minutes/);
-	assert.match(enText, /16 MB/);
-	assert.match(enText, /8 speakers/);
-	assert.match(enText, /no network calls/i);
-	assert.doesNotMatch(enText, /guaranteed free|always free/i);
+		const enResult = diagnose({ model: expected.model }, "synthetic-en-key", { copyLanguage: "en" });
+		const enText = JSON.stringify(enResult);
+		assert.match(enText, /Available in the US; not currently available in mainland China/);
+		assert.match(enText, /Free Tier/);
+		assert.match(enText, /recommended/i);
+		assert.match(enText, /reviewed by humans/);
+		assert.match(enText, /8 speakers/);
+		assert.match(enText, /no network calls/i);
+		assert.match(enText, /remind/i);
+		for (const pattern of expected.enPatterns) {
+			assert.match(enText, pattern, `${expected.model} en diagnostics must include ${pattern}`);
+		}
+		assert.doesNotMatch(enText, /uniform conservative|Each file requires manual confirmation|guaranteed free|always free/i);
+		assert.doesNotMatch(enText, /[\u4e00-\u9fff]/);
+	}
 
 	for (const badKey of ["", "   ", "has space", "line1\nline2", "tab\tkey"]) {
 		const res = diagnose({}, badKey);
@@ -644,7 +666,7 @@ test("Google AI Studio capability and local diagnostics enforce dual-model white
 	assert.equal(networkCalls, 0);
 });
 
-test("Settings tab and bilingual README keep concise non-duplicated notices, dual-model dropdown, and official vs conservative limits", () => {
+test("Settings tab and bilingual README keep concise non-duplicated notices, dynamic per-model segmentation policies, and restore upload reminder UX", () => {
 	const settingsTabSource = readFileSync("src/settings/settings-tab.ts", "utf8");
 	assert.equal(
 		settingsTabSource.match(/美国可用，中国大陆地区暂未开放。/g)?.length ?? 0,
@@ -659,6 +681,13 @@ test("Settings tab and bilingual README keep concise non-duplicated notices, dua
 	assert.match(settingsTabSource, /data-google-model-select|googleModelSelect/);
 	assert.match(settingsTabSource, /GOOGLE_TRANSCRIBE_MODEL_OPTIONS/);
 	assert.match(settingsTabSource, /formatGoogleTranscribeModelDisplayLabel/);
+	assert.match(settingsTabSource, /resolveGoogleTranscribeModelPolicy|getGoogleTranscribeModelPolicy/);
+	assert.match(settingsTabSource, /恢复上传提醒/);
+	assert.match(settingsTabSource, /Restore upload reminders/i);
+	assert.match(settingsTabSource, /未持久化/);
+	assert.match(settingsTabSource, /not persisted/i);
+	assert.match(settingsTabSource, /googleReminderSyncGeneration/);
+	assert.match(settingsTabSource, /syncGoogleAutomationConfirmUi/);
 	assert.match(settingsTabSource, /建议使用专用 Free Tier API Key/);
 	assert.match(settingsTabSource, /dedicated Free Tier API Key is recommended/i);
 	assert.doesNotMatch(settingsTabSource, /仅符合条件的专用 Free Tier 项目免费|Free only on an eligible dedicated Free Tier project/);
@@ -668,9 +697,19 @@ test("Settings tab and bilingual README keep concise non-duplicated notices, dua
 	assert.match(settingsTabSource, /GOOGLE_TRANSCRIBE_RATE_LIMIT_URL/);
 	assert.match(settingsTabSource, /人工审阅/);
 	assert.match(settingsTabSource, /reviewed by humans/);
-	// 设置页分段说明保持精简，不堆砌 30 分钟/16 MB 等协议细节（细节留在双语 README 与诊断）。
-	assert.match(settingsTabSource, /两款模型均支持最多 8 位说话人。超过 15 分钟或时长未知时，按约 5 分钟分段上传，每段最长 6 分钟，编号仅在段内有效。/);
-	assert.match(settingsTabSource, /Both models support up to 8 speakers\. Audio over 15 minutes or of unknown duration is split into ~5-minute segments \(up to 6 minutes each\), and speaker numbers reset per segment\./);
+	// 0.6.8：设置页彻底消除写死的“始终强制逐文件弹窗”与“两模型统一 15/5/6 分钟”过期文案。
+	assert.doesNotMatch(
+		settingsTabSource,
+		/每次外发前必须逐文件手动确认|每次外发前必须确认|requires manual confirmation for each file before upload|per-file confirmation before upload/
+	);
+	assert.doesNotMatch(
+		settingsTabSource,
+		/两款模型均支持最多 8 位说话人。超过 15 分钟或时长未知时，按约 5 分钟分段上传，每段最长 6 分钟/
+	);
+	assert.doesNotMatch(
+		settingsTabSource,
+		/Both models support up to 8 speakers\. Audio over 15 minutes or of unknown duration is split into ~5-minute segments \(up to 6 minutes each\)/
+	);
 	assert.doesNotMatch(settingsTabSource, /gemini-3\.5-transcribe[^"\n]*官方[^"\n]*15 分钟/);
 	assert.doesNotMatch(settingsTabSource, /API key/);
 
@@ -687,6 +726,7 @@ test("Settings tab and bilingual README keep concise non-duplicated notices, dua
 		assert.match(doc, /https:\/\/aistudio\.google\.com\/rate-limit/);
 		assert.match(doc, /Free Tier/);
 		assert.match(doc, /16 MB/);
+		assert.match(doc, /32 MB/);
 		assert.match(doc, /503/);
 		assert.doesNotMatch(doc, /300\s*[×x*]\s*15/);
 		assert.doesNotMatch(doc, /仅符合条件的专用 Free Tier 项目免费|eligible dedicated Free Tier project/);
@@ -694,13 +734,33 @@ test("Settings tab and bilingual README keep concise non-duplicated notices, dua
 	}
 	assert.match(readmeZh, /人工审阅/);
 	assert.match(readmeZh, /15 分钟/);
+	assert.match(readmeZh, /5 分钟/);
+	assert.match(readmeZh, /6 分钟/);
 	assert.match(readmeZh, /30 分钟/);
+	assert.match(readmeZh, /10 分钟/);
+	assert.match(readmeZh, /12 分钟/);
 	assert.match(readmeZh, /8 位/);
+	assert.match(readmeZh, /我已知晓，不再提醒/);
+	assert.match(readmeZh, /恢复上传提醒/);
+	assert.doesNotMatch(
+		readmeZh,
+		/统一沿用不超过 15 分钟|统一采用不超过 15 分钟|统一 ≤15 分钟|每次外发须手动逐文件确认|每次外发音频给 Google AI Studio 前都必须手动逐文件确认|每次上传需手动逐文件确认|必须手动逐文件确认|重试前仍需再次手动确认|续传重试前仍需再次手动确认/
+	);
 	assert.match(readmeEn, /Available in the US; not currently available in mainland China/);
 	assert.match(readmeEn, /reviewed by humans/);
-	assert.match(readmeEn, /15 minutes/);
-	assert.match(readmeEn, /30 minutes/);
+	assert.match(readmeEn, /15[- ]minute|15 min/);
+	assert.match(readmeEn, /5[- ]minute|5 min/);
+	assert.match(readmeEn, /6[- ]minute|6 min/);
+	assert.match(readmeEn, /30[- ]minute|30 min/);
+	assert.match(readmeEn, /10[- ]minute|10 min/);
+	assert.match(readmeEn, /12[- ]minute|12 min/);
 	assert.match(readmeEn, /8 (?:anonymous )?speakers/);
+	assert.match(readmeEn, /I understand, don't remind me again/);
+	assert.match(readmeEn, /restore upload reminders/i);
+	assert.doesNotMatch(
+		readmeEn,
+		/uniform conservative ≤15-minute|conservative ≤15-minute|conservative ≤15 min|manual per-file confirmation required|manual per-file confirmation is required|requires manual per-file upload confirmation|Every audio upload to Google AI Studio requires explicit manual confirmation per file|retries always require manual confirmation again/
+	);
 });
 
 test("GoogleModelSwitchController serializes rapid switches so a stale failing save never overwrites the latest selection", async () => {
@@ -892,20 +952,56 @@ test("Google controlled 415/503 failure enums align with dual-model whitelist an
 	assert.equal(isControlledGoogleTranscribeErrorMessage(`${zh503} raw-upstream-leak`), false);
 });
 
-test("Upload confirmation preview aligns with Google AI Studio dual models, 503 retry option copy, and leaves other providers unchanged", () => {
+test("Upload confirmation preview aligns with Google AI Studio per-model segmentation policies, 503 retry option, remember-choice copy, and leaves other providers unchanged", () => {
 	const audio = { name: "sample.wav", path: "Recordings/sample.wav", stat: { size: 1024 * 1024 } };
-	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
+	const modelPreviewCases = [
+		{
+			model: "gemini-transcribe-1" as const,
+			zhInclude: [/15 分钟/, /5 分钟/, /6 分钟/, /16 MB/],
+			zhExclude: [/统一按不超过 15 分钟保守直传/, /30 分钟/, /10 分钟/, /12 分钟/, /32 MB/],
+			enInclude: [/15 min/i, /5 min/i, /6 min/i, /16 MB/],
+			enExclude: [/conservatively uploads audio up to 15 minutes/i, /30 min/i, /10 min/i, /12 min/i, /32 MB/]
+		},
+		{
+			model: "gemini-3.5-transcribe" as const,
+			zhInclude: [/30 分钟/, /10 分钟/, /12 分钟/, /32 MB/],
+			zhExclude: [/统一按不超过 15 分钟保守直传/, /15 分钟/, /5 分钟/, /6 分钟/, /16 MB/],
+			enInclude: [/30 min/i, /10 min/i, /12 min/i, /32 MB/],
+			enExclude: [/conservatively uploads audio up to 15 minutes/i, /15 min/i, /5 min/i, /6 min/i, /16 MB/]
+		}
+	];
+
+	for (const modelCase of modelPreviewCases) {
 		for (const copyLanguage of ["zh", "en"] as const) {
 			const dialogCopy = getTranscriptionUploadConfirmCopy("google-transcribe", copyLanguage);
 			assert.ok(dialogCopy.retryOn503Option, `Google ${copyLanguage} upload dialog must provide retryOn503Option`);
 			assert.match(dialogCopy.retryOn503Option.label, /503/);
 			assert.match(dialogCopy.retryOn503Option.description, /2/);
 
+			const rememberChoice = (dialogCopy as { rememberChoiceOption?: { label: string; description: string } }).rememberChoiceOption;
+			assert.ok(rememberChoice, `Google ${copyLanguage} upload dialog must provide rememberChoiceOption`);
+			if (copyLanguage === "zh") {
+				assert.equal(rememberChoice.label, "我已知晓，不再提醒");
+				assert.ok(rememberChoice.description.length <= 70, `弹窗记住选择说明应精简克制：${rememberChoice.description}`);
+				assert.match(rememberChoice.description, /手动/);
+				assert.match(rememberChoice.description, /自动上传/);
+				assert.match(rememberChoice.description, /重发/);
+				assert.match(rememberChoice.description, /恢复/);
+			} else {
+				assert.equal(rememberChoice.label, "I understand, don't remind me again");
+				assert.ok(rememberChoice.description.length <= 180, `English remember-choice description must stay concise: ${rememberChoice.description}`);
+				assert.match(rememberChoice.description, /manual/i);
+				assert.match(rememberChoice.description, /auto-upload/i);
+				assert.match(rememberChoice.description, /retries/i);
+				assert.match(rememberChoice.description, /restore/i);
+				assert.doesNotMatch(rememberChoice.label + rememberChoice.description, /[\u4e00-\u9fff]/);
+			}
+
 			const preview = buildTranscriptionUploadPreview(
 				{
 					provider: "google-transcribe",
 					baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
-					model,
+					model: modelCase.model,
 					language: "auto",
 					copyLanguage,
 					analysisEnabled: false,
@@ -918,20 +1014,58 @@ test("Upload confirmation preview aligns with Google AI Studio dual models, 503 
 			const text = JSON.stringify(preview);
 			assert.match(text, /Google AI Studio/);
 			assert.doesNotMatch(text, /Google AI Studio\s*[（(]Google[）)]/);
-			assert.ok(text.includes(model));
-			assert.ok(text.includes(formatGoogleTranscribeModelDisplayLabel(model, copyLanguage)));
+			assert.ok(text.includes(modelCase.model));
+			assert.ok(text.includes(formatGoogleTranscribeModelDisplayLabel(modelCase.model, copyLanguage)));
 			if (copyLanguage === "zh") {
-				assert.match(text, /15 分钟/);
-				assert.match(text, /30 分钟/);
+				for (const pattern of modelCase.zhInclude) {
+					assert.match(text, pattern, `${modelCase.model} zh preview must match ${pattern}`);
+				}
+				for (const pattern of modelCase.zhExclude) {
+					assert.doesNotMatch(text, pattern, `${modelCase.model} zh preview must not match ${pattern}`);
+				}
 			} else {
-				assert.match(text, /15 min/);
-				assert.match(text, /30 min/);
+				for (const pattern of modelCase.enInclude) {
+					assert.match(text, pattern, `${modelCase.model} en preview must match ${pattern}`);
+				}
+				for (const pattern of modelCase.enExclude) {
+					assert.doesNotMatch(text, pattern, `${modelCase.model} en preview must not match ${pattern}`);
+				}
 				assert.doesNotMatch(text, /[\u4e00-\u9fff]/);
 			}
 		}
 	}
 
-	// 非 Google 厂商上传确认文案不受影响，不附带 Google 503 重试勾选框。
-	const sfCopy = getTranscriptionUploadConfirmCopy("siliconflow", "zh");
-	assert.equal(sfCopy.retryOn503Option, undefined);
+	// 无效模型在上传预览中仍必须明确显示阻断，不得输出直传上限承诺。
+	for (const copyLanguage of ["zh", "en"] as const) {
+		const invalidPreview = buildTranscriptionUploadPreview(
+			{
+				provider: "google-transcribe",
+				baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+				model: "gemini-2.5-pro",
+				language: "auto",
+				copyLanguage,
+				analysisEnabled: false,
+				analysisProvider: "aliyun-bailian",
+				analysisBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+				analysisModel: "deepseek-v4-pro"
+			},
+			audio
+		);
+		const invalidText = JSON.stringify(invalidPreview);
+		if (copyLanguage === "zh") {
+			assert.match(invalidText, /拒绝上传/);
+			assert.doesNotMatch(invalidText, /15 分钟|30 分钟/);
+		} else {
+			assert.match(invalidText, /upload blocked/i);
+			assert.doesNotMatch(invalidText, /15 min|30 min/i);
+			assert.doesNotMatch(invalidText, /[\u4e00-\u9fff]/);
+		}
+	}
+
+	// 非 Google 厂商上传确认文案不受影响，不附带 Google 503 重试与记住选择勾选框。
+	for (const provider of ["siliconflow", "aliyun-bailian", "mosi", "meetingsense"]) {
+		const otherCopy = getTranscriptionUploadConfirmCopy(provider, "zh");
+		assert.equal(otherCopy.retryOn503Option, undefined);
+		assert.equal((otherCopy as { rememberChoiceOption?: unknown }).rememberChoiceOption, undefined);
+	}
 });

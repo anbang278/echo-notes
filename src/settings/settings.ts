@@ -6,9 +6,14 @@ import {
 } from "../analysis/openai-model-catalog";
 import { SILICONFLOW_DEFAULT_TRANSCRIPTION_MODEL_ID } from "../providers/siliconflow-model-catalog";
 import {
+	GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_35_MODEL_ID,
 	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_SOFT_TARGET_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_API_KEYS_URL,
 	GOOGLE_TRANSCRIBE_BASE_URL,
 	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
@@ -34,12 +39,15 @@ import {
 	buildGoogleTranscribeEndpoint,
 	formatGoogleTranscribeModelDisplayLabel,
 	getGoogleTranscribeModelOption,
+	getGoogleTranscribeModelPolicy,
 	isGoogleTranscribeModel,
 	isGoogleTranscribeModelId,
 	normalizeGoogleTranscribeModel,
+	resolveGoogleTranscribeModelPolicy,
 	type GoogleTranscribeLanguage,
 	type GoogleTranscribeModelId,
-	type GoogleTranscribeModelOption
+	type GoogleTranscribeModelOption,
+	type GoogleTranscribeModelPolicy
 } from "../providers/gemini-model-catalog";
 import { normalizeSiliconFlowUpgradeNoticeDismissed } from "../providers/siliconflow-model-upgrade-policy";
 import { MEETINGSENSE_MODEL, normalizeMeetingSenseBaseUrl } from "../security/meetingsense-endpoint";
@@ -69,7 +77,12 @@ export type OfflineTranscriptionProviderId =
 	| "local-openai-compatible"
 	| "meetingsense";
 
-export type { GoogleTranscribeLanguage, GoogleTranscribeModelId, GoogleTranscribeModelOption };
+export type {
+	GoogleTranscribeLanguage,
+	GoogleTranscribeModelId,
+	GoogleTranscribeModelOption,
+	GoogleTranscribeModelPolicy
+};
 
 export type AnalysisProviderId =
 	| "siliconflow"
@@ -194,9 +207,14 @@ export const MOSI_TRANSCRIPTION_VERSION = "moss-transcribe-diarize-20260325";
 export const MOSI_PLAIN_TRANSCRIPTION_MODEL = "moss-transcribe";
 export const MOSI_PLAIN_TRANSCRIPTION_VERSION = "moss-transcribe-v1";
 export {
+	GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_35_MODEL_ID,
 	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_SOFT_TARGET_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_API_KEYS_URL,
 	GOOGLE_TRANSCRIBE_BASE_URL,
 	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
@@ -222,9 +240,11 @@ export {
 	buildGoogleTranscribeEndpoint,
 	formatGoogleTranscribeModelDisplayLabel,
 	getGoogleTranscribeModelOption,
+	getGoogleTranscribeModelPolicy,
 	isGoogleTranscribeModel,
 	isGoogleTranscribeModelId,
-	normalizeGoogleTranscribeModel
+	normalizeGoogleTranscribeModel,
+	resolveGoogleTranscribeModelPolicy
 };
 export const ALIYUN_FILETRANS_MODEL = "qwen-audio-3.1-asr-flash-filetrans";
 export const ALIYUN_FILETRANS_V30_MODEL = "qwen-audio-3.0-asr-flash-filetrans";

@@ -170,7 +170,17 @@ interface HarnessOptions {
 	skipExistingTranscript?: boolean;
 	analysisEnabled?: boolean;
 	useRealConfirmModal?: boolean;
-	confirmHandler?: (audioFile: TFile, settings: unknown) => Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean }> | boolean | { confirmed: boolean; allowGoogle503Retry?: boolean };
+	sharedSecrets?: Map<string, string>;
+	sharedLocalStorage?: Map<string, unknown>;
+	localStorageLoad?: (key: string, backing: Map<string, unknown>) => unknown;
+	localStorageSave?: (key: string, data: unknown | null, backing: Map<string, unknown>) => void;
+	confirmHandler?: (
+		audioFile: TFile,
+		settings: unknown
+	) =>
+		| Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean; rememberChoice?: boolean }>
+		| boolean
+		| { confirmed: boolean; allowGoogle503Retry?: boolean; rememberChoice?: boolean };
 }
 
 function createPluginHarness(options: HarnessOptions = {}) {
@@ -182,7 +192,8 @@ function createPluginHarness(options: HarnessOptions = {}) {
 	const binaryFiles = new Map<string, ArrayBuffer>();
 	const hiddenFiles = new Map<string, string>();
 	const folders = new Set<string>();
-	const secrets = new Map<string, string>();
+	const secrets = options.sharedSecrets ?? new Map<string, string>();
+	const localStorageMap = options.sharedLocalStorage ?? new Map<string, unknown>();
 	const resolvedLinks: Record<string, Record<string, number>> = {};
 	const leaves: unknown[] = [];
 
@@ -273,6 +284,23 @@ function createPluginHarness(options: HarnessOptions = {}) {
 
 	const app = {
 		vault,
+		loadLocalStorage: (key: string) => {
+			if (options.localStorageLoad) {
+				return options.localStorageLoad(key, localStorageMap);
+			}
+			return localStorageMap.has(key) ? localStorageMap.get(key) : null;
+		},
+		saveLocalStorage: (key: string, data: unknown | null) => {
+			if (options.localStorageSave) {
+				options.localStorageSave(key, data, localStorageMap);
+				return;
+			}
+			if (data === null || data === undefined) {
+				localStorageMap.delete(key);
+			} else {
+				localStorageMap.set(key, data);
+			}
+		},
 		secretStorage: {
 			getSecret: (id: string) => secrets.get(id) ?? null,
 			setSecret: (id: string, value: string) => {
@@ -338,7 +366,7 @@ function createPluginHarness(options: HarnessOptions = {}) {
 
 	if (options.apiKey !== undefined) {
 		secrets.set(getTranscriptionApiKeySecretId(provider), options.apiKey);
-	} else {
+	} else if (!secrets.has(getTranscriptionApiKeySecretId(provider))) {
 		secrets.set(getTranscriptionApiKeySecretId(provider), "fixture-google-secret-key-001");
 	}
 
@@ -346,7 +374,10 @@ function createPluginHarness(options: HarnessOptions = {}) {
 	if (!options.useRealConfirmModal) {
 		const confirmHandler = options.confirmHandler ?? (() => true);
 		(plugin as unknown as {
-			confirmTranscriptionUpload: (file: TFile, s: unknown) => Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean }>;
+			confirmTranscriptionUpload: (
+				file: TFile,
+				s: unknown
+			) => Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean; rememberChoice?: boolean }>;
 		}).confirmTranscriptionUpload = async (audioFile: TFile, currentSettings: unknown) => {
 			confirmCalls.push(audioFile.path);
 			return await confirmHandler(audioFile, currentSettings);
@@ -358,6 +389,7 @@ function createPluginHarness(options: HarnessOptions = {}) {
 		plugin,
 		bridge,
 		secrets,
+		localStorageMap,
 		tree,
 		textFiles,
 		binaryFiles,
@@ -526,7 +558,7 @@ test("G1/G2 上传预览与强制确认策略：中英双语一致、关闭全�
 		"human reviewers",
 		"confidential",
 		"paid",
-		"15 minutes",
+		"15 min",
 		"8 speakers"
 	]) {
 		assert.ok(enBlob.includes(expected), `en preview missing: ${expected}`);
@@ -1563,9 +1595,16 @@ test("0.6.5 验收 B：上传确认复用与原生 503 重试 checkbox（默认�
 		assert.ok(zhModelRow?.value.includes(formatGoogleTranscribeModelDisplayLabel(modelId, "zh")));
 		assert.ok(zhModelRow?.value.includes(modelId));
 		const zhBlob = JSON.stringify(zhPreview);
-		assert.match(zhBlob, /15 分钟/);
-		assert.match(zhBlob, /30 分钟/);
-		assert.match(zhBlob, /保守/);
+		if (modelId === GOOGLE_TRANSCRIBE_35_MODEL_ID) {
+			assert.match(zhBlob, /30 分钟/);
+			assert.match(zhBlob, /10 分钟/);
+			assert.match(zhBlob, /12 分钟/);
+		} else {
+			assert.match(zhBlob, /15 分钟/);
+			assert.match(zhBlob, /5 分钟/);
+			assert.match(zhBlob, /6 分钟/);
+		}
+		assert.doesNotMatch(zhBlob, /保守直传|统一按不超过 15 分钟/);
 
 		const enPreview = buildTranscriptionUploadPreview(
 			{
@@ -1588,8 +1627,16 @@ test("0.6.5 验收 B：上传确认复用与原生 503 重试 checkbox（默认�
 		assert.ok(enModelRow?.value.includes(formatGoogleTranscribeModelDisplayLabel(modelId, "en")));
 		assert.ok(enModelRow?.value.includes(modelId));
 		const enBlob = JSON.stringify(enPreview);
-		assert.match(enBlob, /15 minutes/);
-		assert.match(enBlob, /30 minutes/);
+		if (modelId === GOOGLE_TRANSCRIBE_35_MODEL_ID) {
+			assert.match(enBlob, /30 min/);
+			assert.match(enBlob, /10[- ]min/i);
+			assert.match(enBlob, /12[- ]min/i);
+		} else {
+			assert.match(enBlob, /15 min/);
+			assert.match(enBlob, /5[- ]min/i);
+			assert.match(enBlob, /6[- ]min/i);
+		}
+		assert.doesNotMatch(enBlob, /conservatively uploads audio up to 15 minutes/i);
 		assert.doesNotMatch(enBlob, /[\u4e00-\u9fff]/);
 	}
 
@@ -3357,4 +3404,1207 @@ test("0.6.6 验收修复 E：非 Google 语义零回退、cloneSegment 彻底剥
 	assert.equal(Object.prototype.hasOwnProperty.call(pipelineOut.segments[0], "googleQuality"), false);
 	assert.equal(Object.prototype.hasOwnProperty.call(pipelineOut.segments[1], "googleQuality"), false);
 	assert.doesNotMatch(JSON.stringify(observedProgressSegments), /evil_uncontrolled_server_string|raw_server_dump|leak/);
+});
+
+interface ReminderStatusContract {
+	status: "remind" | "suppressed" | "storage_unreadable";
+	suppressed: boolean;
+	hasStoredPreference: boolean;
+	reason: string;
+}
+
+interface ReminderResetContract {
+	ok: boolean;
+	persisted?: boolean;
+	hadStoredPreference: boolean;
+	error?: string;
+	message?: string;
+}
+
+interface PluginReminderApi {
+	getGoogleUploadReminderStatus?: () => Promise<ReminderStatusContract>;
+	resetGoogleUploadReminder?: () => ReminderResetContract;
+}
+
+async function waitForOpenedModal(previousCount: number): Promise<typeof guardOpenedModals[number]> {
+	for (let i = 0; i < 400; i += 1) {
+		if (guardOpenedModals.length > previousCount) {
+			return guardOpenedModals.at(-1)!;
+		}
+		await new Promise((r) => setTimeout(r, 5));
+	}
+	throw new Error(`Expected a new upload confirmation modal to open (previous=${previousCount}, current=${guardOpenedModals.length})`);
+}
+
+function getPluginReminderApi(plugin: EchoNotesPlugin): {
+	getStatus: () => Promise<ReminderStatusContract>;
+	reset: () => ReminderResetContract;
+} {
+	const api = plugin as unknown as PluginReminderApi;
+	assert.equal(typeof api.getGoogleUploadReminderStatus, "function", "plugin must expose getGoogleUploadReminderStatus()");
+	assert.equal(typeof api.resetGoogleUploadReminder, "function", "plugin must expose resetGoogleUploadReminder()");
+	return {
+		getStatus: () => api.getGoogleUploadReminderStatus!(),
+		reset: () => api.resetGoogleUploadReminder!()
+	};
+}
+
+test("0.6.8 记住选择 A：弹窗复选框默认不勾选、独立于 503、中英文文案准确；取消/关闭/Esc/未勾选/确认期间变化绝不保存", async () => {
+	// 1. 中英文真实弹窗 DOM：存在“我已知晓，不再提醒”复选框（默认不勾选），独立于 503 复选框；非 Google 不渲染。
+	for (const lang of ["zh", "en"] as const) {
+		const hModal = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			copyLanguage: lang,
+			useRealConfirmModal: true
+		});
+		const audio = hModal.addAudio(`audio/remember-dom-${lang}.wav`);
+		const confirmPromise = (hModal.plugin as unknown as {
+			confirmTranscriptionUpload(
+				file: TFile,
+				settings: unknown
+			): Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean; rememberChoice?: boolean }>;
+		}).confirmTranscriptionUpload(audio, hModal.plugin.settings);
+
+		const modal = guardOpenedModals.at(-1);
+		assert.ok(modal, `Google modal must open (${lang})`);
+		const rememberCheckbox = modal.contentEl.findFirst(
+			(el) => el.tagName === "input" && el.getAttribute("data-google-remember-choice-checkbox") === "true"
+		);
+		const retryCheckbox = modal.contentEl.findFirst(
+			(el) => el.tagName === "input" && el.getAttribute("data-google-503-retry-checkbox") === "true"
+		);
+		assert.ok(rememberCheckbox, `remember choice checkbox must exist (${lang})`);
+		assert.ok(retryCheckbox, `503 retry checkbox must exist (${lang})`);
+		assert.notEqual(rememberCheckbox, retryCheckbox, "remember choice checkbox must be completely separate from 503 retry checkbox");
+		assert.equal(rememberCheckbox.type, "checkbox");
+		assert.equal(rememberCheckbox.checked, false, "remember choice checkbox MUST default to unchecked");
+
+		const allText = modal.contentEl.getAllText();
+		if (lang === "zh") {
+			assert.match(allText, /我已知晓，不再提醒/);
+			assert.match(allText, /手动/);
+			assert.match(allText, /自动/);
+			assert.match(allText, /恢复/);
+		} else {
+			assert.match(allText, /I understand, don't remind me again/i);
+			assert.match(allText, /manual/i);
+			assert.match(allText, /auto/i);
+			assert.match(allText, /restore/i);
+		}
+
+		// 点击取消即使已勾选也不应返回 confirmed / rememberChoice
+		rememberCheckbox.click();
+		assert.equal(rememberCheckbox.checked, true);
+		const cancelLabel = getTranscriptionUploadConfirmCopy(GOOGLE_TRANSCRIBE_PROVIDER_ID, lang).cancelLabel;
+		modal.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === cancelLabel)?.click();
+		const cancelDecision = await confirmPromise;
+		assert.deepEqual(cancelDecision, { confirmed: false, allowGoogle503Retry: false });
+	}
+
+	// 非 Google 弹窗绝不渲染 Google 记住选择复选框
+	const hSf = createPluginHarness({
+		provider: "siliconflow",
+		confirmBeforeTranscription: true,
+		useRealConfirmModal: true
+	});
+	const sfAudio = hSf.addAudio("audio/sf-no-remember.wav");
+	const sfConfirm = (hSf.plugin as unknown as {
+		confirmTranscriptionUpload(file: TFile, settings: unknown): Promise<unknown>;
+	}).confirmTranscriptionUpload(sfAudio, hSf.plugin.settings);
+	const sfModal = guardOpenedModals.at(-1);
+	assert.ok(sfModal);
+	assert.equal(
+		sfModal.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true"),
+		undefined
+	);
+	sfModal.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "取消")?.click();
+	await sfConfirm;
+
+	// 2. 端到端主流程：首次取消、首次直接关闭（Esc/X）、首次未勾选确认，均不保存偏好，下次同目标仍弹窗
+	const hFlow = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		useRealConfirmModal: true,
+		confirmBeforeTranscription: false
+	});
+	const api = getPluginReminderApi(hFlow.plugin);
+	assert.equal((await api.getStatus()).suppressed, false, "新安装/升级默认提醒");
+	assert.equal((await api.getStatus()).status, "remind");
+
+	const a1 = hFlow.addAudio("audio/cancel-first.wav");
+	const n1 = hFlow.addMarkdown("notes/cancel-first.md", "![[audio/cancel-first.wav]]");
+
+	// 2a. 勾选后点取消 -> 0 POST、不保存
+	const modalsBeforeCancel = guardOpenedModals.length;
+	const pCancel = (hFlow.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(a1, n1, { audioLinkPath: a1.path });
+	const mCancel = await waitForOpenedModal(modalsBeforeCancel);
+	mCancel.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+	mCancel.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "取消")!.click();
+	assert.equal(await pCancel, null);
+	assert.equal(hFlow.bridge.requests.length, 0);
+	assert.equal(hFlow.localStorageMap.size, 0);
+	assert.equal((await api.getStatus()).suppressed, false);
+
+	// 2b. 勾选后直接关闭（模拟 Esc / X）-> 0 POST、不保存
+	const modalsBeforeClose = guardOpenedModals.length;
+	const pClose = (hFlow.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(a1, n1, { audioLinkPath: a1.path });
+	const mClose = await waitForOpenedModal(modalsBeforeClose);
+	mClose.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+	mClose.close();
+	assert.equal(await pClose, null);
+	assert.equal(hFlow.bridge.requests.length, 0);
+	assert.equal(hFlow.localStorageMap.size, 0);
+	assert.equal((await api.getStatus()).suppressed, false);
+
+	// 2c. 未勾选点确认 -> 1 POST 成功、不保存，下次同目标仍弹窗
+	hFlow.bridge.queueResponse(createGoogleSuccessResponse("未勾选记住的正文。"));
+	const modalsBeforeUnchecked = guardOpenedModals.length;
+	const pUnchecked = (hFlow.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(a1, n1, { audioLinkPath: a1.path });
+	const mUnchecked = await waitForOpenedModal(modalsBeforeUnchecked);
+	assert.equal(
+		mUnchecked.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.checked,
+		false
+	);
+	mUnchecked.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")!.click();
+	const resUnchecked = await pUnchecked;
+	assert.ok(resUnchecked?.transcriptFile);
+	assert.equal(hFlow.bridge.requests.length, 1);
+	assert.equal(hFlow.localStorageMap.size, 0);
+	assert.equal((await api.getStatus()).suppressed, false);
+
+	// 3. 确认期间来源/配置/AI 目标/密钥变化：即便勾选了“我已知晓，不再提醒”并点确认，也绝不保存偏好！
+	const confirmMutationCases: Array<{
+		name: string;
+		mutate: (h: ReturnType<typeof createPluginHarness>, note: TFile, audio: TFile) => void;
+	}> = [
+		{ name: "source-became-private", mutate: (h, note) => { h.textFiles.set(note.path, "---\necho_notes_private: true\n---\n![[audio/mut.wav]]"); } },
+		{ name: "model-changed", mutate: (h) => { h.plugin.settings.offlineTranscription.model = GOOGLE_TRANSCRIBE_35_MODEL_ID; } },
+		{ name: "api-key-changed", mutate: (h) => { h.secrets.set(getTranscriptionApiKeySecretId(GOOGLE_TRANSCRIBE_PROVIDER_ID), "rotated-during-modal"); } },
+		{ name: "analysis-target-changed", mutate: (h) => { h.plugin.settings.analysisEnabled = true; h.plugin.settings.analysisModel = "gpt-5.4"; } },
+		{ name: "audio-modified", mutate: (_h, _note, audio) => { audio.stat.mtime += 999; } }
+	];
+	for (const scenario of confirmMutationCases) {
+		const hMut = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			analysisEnabled: false,
+			useRealConfirmModal: true
+		});
+		const mutApi = getPluginReminderApi(hMut.plugin);
+		const aMut = hMut.addAudio("audio/mut.wav");
+		const nMut = hMut.addMarkdown("notes/mut.md", "![[audio/mut.wav]]");
+		const modalsBeforeMut = guardOpenedModals.length;
+		const pMut = (hMut.plugin as unknown as {
+			processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+		}).processAudioToTranscript(aMut, nMut, { audioLinkPath: aMut.path });
+		const mMut = await waitForOpenedModal(modalsBeforeMut);
+		mMut.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+		scenario.mutate(hMut, nMut, aMut);
+		mMut.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")!.click();
+		await pMut;
+		assert.equal((await mutApi.getStatus()).suppressed, false, `${scenario.name}: 确认期间变化绝不得保存免提醒偏好`);
+		assert.equal(hMut.localStorageMap.size, 0, `${scenario.name}: localStorage 不得落盘`);
+	}
+});
+
+test("0.6.8 记住选择 B：勾选确认后不同文件/手动批量/重试不再弹窗、503 授权绝不延续、重启保持、仅存本机 Vault 且零敏感泄露", async () => {
+	const sharedVaultStorage = new Map<string, unknown>();
+	const sharedVaultSecrets = new Map<string, string>();
+	const secretKey = "fixture-google-secret-key-068-xyz";
+	const sensitiveAnalysisUrl = "https://private-ai.corp.example:8443/v1?token=secret-query-999";
+
+	const h1 = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		apiKey: secretKey,
+		confirmBeforeTranscription: false,
+		analysisEnabled: true,
+		useRealConfirmModal: true,
+		sharedSecrets: sharedVaultSecrets,
+		sharedLocalStorage: sharedVaultStorage
+	});
+	h1.plugin.settings.analysisProvider = "custom-openai-compatible";
+	h1.plugin.settings.analysisBaseUrl = sensitiveAnalysisUrl;
+	h1.plugin.settings.analysisModel = "internal-summary-model";
+	const api1 = getPluginReminderApi(h1.plugin);
+
+	const audio1 = h1.addAudio("audio/session-secret-file-1.wav");
+	const note1 = h1.addMarkdown("notes/board-meeting-1.md", "机密讨论正文不可入偏好\n![[audio/session-secret-file-1.wav]]");
+
+	// 1. 首次手动转写：同时勾选 503 重发 + 我已知晓，不再提醒；验证 503 重发在本次生效
+	h1.bridge.queueResponse(createHttpResponse(503, { error: { message: "unavailable" } }));
+	h1.bridge.queueResponse(createGoogleSuccessResponse("第一次文件 503 重试成功正文。"));
+	const modalsBeforeFirst = guardOpenedModals.length;
+	const p1 = (h1.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile; analysisEligible: boolean } | null>;
+	}).processAudioToTranscript(audio1, note1, { audioLinkPath: audio1.path });
+	const modal1 = await waitForOpenedModal(modalsBeforeFirst);
+	modal1.contentEl.findFirst((el) => el.getAttribute("data-google-503-retry-checkbox") === "true")!.click();
+	modal1.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+	modal1.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")!.click();
+	const res1 = await p1;
+	assert.ok(res1?.transcriptFile);
+	assert.equal(res1.analysisEligible, true);
+	assert.equal(h1.bridge.requests.length, 2, "首次勾选本次 503 重发后应重试 1 次并成功");
+	assert.equal(guardOpenedModals.length, 1);
+
+	// 2. 隐私与存储边界校验：仅存本机 localStorage，绝不写入 settings/data.json，不修改 confirmBeforeTranscription，无敏感明文与无全局布尔值
+	assert.equal((await api1.getStatus()).suppressed, true);
+	assert.equal((await api1.getStatus()).status, "suppressed");
+	assert.equal(h1.plugin.settings.confirmBeforeTranscription, false, "绝不得修改全局 confirmBeforeTranscription");
+	assert.doesNotMatch(JSON.stringify(h1.plugin.settings), /uploadReminder|dontRemind|rememberChoice/i);
+	assert.doesNotMatch(JSON.stringify(h1.getPersistedData() ?? {}), /uploadReminder|dontRemind|rememberChoice/i);
+	assert.ok(sharedVaultStorage.size >= 1, "必须写入本机当前 Vault localStorage");
+	const storedBlob = JSON.stringify(Object.fromEntries(sharedVaultStorage.entries()));
+	assert.doesNotMatch(
+		storedBlob,
+		/fixture-google-secret-key-068-xyz|session-secret-file-1|board-meeting-1|机密讨论|private-ai\.corp\.example|secret-query-999|internal-summary-model/i,
+		"本机偏好严禁存入密钥、路径、正文、原始地址、查询参数或文件身份"
+	);
+	for (const val of sharedVaultStorage.values()) {
+		assert.notEqual(val, true, "禁止仅用全局跳过布尔值");
+		assert.notEqual(val, "true", "禁止仅用全局跳过字符串");
+	}
+
+	// 3. 第二次不同文件（相同目标）：不再弹窗，且 503 授权绝不延续（遇 503 只发 1 次 POST 即失败，不触发重发）
+	const audio2 = h1.addAudio("audio/second-file-503.wav");
+	const note2 = h1.addMarkdown("notes/board-meeting-2.md", "![[audio/second-file-503.wav]]");
+	h1.bridge.queueResponse(createHttpResponse(503, { error: { message: "unavailable" } }));
+	const res2 = await (h1.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile; analysisEligible: boolean } | null>;
+	}).processAudioToTranscript(audio2, note2, { audioLinkPath: audio2.path });
+	assert.equal(res2?.analysisEligible ?? false, false, "第二次 503 失败后不得进入分析");
+	assert.equal(guardOpenedModals.length, 1, "第二次同目标不同文件不得再弹窗");
+	assert.equal(h1.bridge.requests.length, 3, "跳过弹窗的第二次文件 503 授权必须为 false（仅发 1 次，绝不延续自动重发）");
+	const task2 = h1.plugin.getTaskCenterTasks().find((t) => t.targetPath === audio2.path);
+	assert.equal(task2?.status, "failed", "第二次文件遇 503 必须立即收敛失败");
+	assert.equal(task2?.googleFailure?.failureKind, "http_503");
+	assert.equal(task2?.googleFailure?.retryConsentGranted, false, "跳过弹窗时 503 授权必须严格为 false");
+	assert.equal(task2?.googleFailure?.retryAttempts, 0, "跳过弹窗时不得发生任何 503 重发");
+	assert.match(h1.textFiles.get("audio/second-file-503.transcript.md") ?? "", /status: failed/);
+
+	// 4. 手动批量与手动重试：跳过弹窗但逐文件正常完成
+	const audio3 = h1.addAudio("audio/batch-a.wav");
+	const audio4 = h1.addAudio("audio/batch-b.wav");
+	const batchNote = h1.addMarkdown("notes/batch.md", "![[audio/batch-a.wav]]\n![[audio/batch-b.wav]]");
+	(h1.plugin as unknown as { startAnalysisTasks: () => void }).startAnalysisTasks = () => {};
+	// handleTranscribeAllAudioInCurrentNote 为保持上方行号稳定，按倒序依次处理 batch-b、batch-a
+	h1.bridge.queueResponse(createGoogleSuccessResponse("批量音频 B 正文。"));
+	h1.bridge.queueResponse(createGoogleSuccessResponse("批量音频 A 正文。"));
+	await (h1.plugin as unknown as {
+		handleTranscribeAllAudioInCurrentNote(e: unknown, v: unknown): Promise<string>;
+	}).handleTranscribeAllAudioInCurrentNote({ getValue: () => h1.textFiles.get(batchNote.path)! }, { file: batchNote });
+	assert.equal(guardOpenedModals.length, 1, "手动批量命中相同目标不得重复弹窗");
+	assert.match(h1.textFiles.get("audio/batch-a.transcript.md") ?? "", /批量音频 A 正文/);
+	assert.match(h1.textFiles.get("audio/batch-b.transcript.md") ?? "", /批量音频 B 正文/);
+
+	// 手动重试失败的 audio2：跳过弹窗直接重试成功
+	h1.bridge.queueResponse(createGoogleSuccessResponse("手动重试成功正文。"));
+	await (h1.plugin as unknown as {
+		retryTranscriptionTask(a: string, s?: string, l?: string): Promise<void>;
+	}).retryTranscriptionTask(audio2.path, note2.path, audio2.path);
+	assert.equal(guardOpenedModals.length, 1, "手动重试命中相同目标不得重复弹窗");
+	assert.match(h1.textFiles.get("audio/second-file-503.transcript.md") ?? "", /手动重试成功正文/);
+	assert.ok(audio3 && audio4);
+
+	// 5. 重启保持：用同一 Vault localStorage 与 SecretStorage 创建全新插件实例，仍保持免提醒且无需弹窗
+	const hRestart = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		confirmBeforeTranscription: false,
+		analysisEnabled: true,
+		useRealConfirmModal: true,
+		sharedSecrets: sharedVaultSecrets,
+		sharedLocalStorage: sharedVaultStorage
+	});
+	hRestart.plugin.settings.analysisProvider = "custom-openai-compatible";
+	hRestart.plugin.settings.analysisBaseUrl = sensitiveAnalysisUrl;
+	hRestart.plugin.settings.analysisModel = "internal-summary-model";
+	const apiRestart = getPluginReminderApi(hRestart.plugin);
+	assert.equal((await apiRestart.getStatus()).suppressed, true, "重启后同 Vault 同目标必须保持已记住状态");
+	const audioRestart = hRestart.addAudio("audio/after-restart.wav");
+	const noteRestart = hRestart.addMarkdown("notes/after-restart.md", "![[audio/after-restart.wav]]");
+	hRestart.bridge.queueResponse(createGoogleSuccessResponse("重启后免提醒直传成功。"));
+	const resRestart = await (hRestart.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(audioRestart, noteRestart, { audioLinkPath: audioRestart.path });
+	assert.ok(resRestart?.transcriptFile);
+	assert.equal(guardOpenedModals.length, 0, "重启后同目标不同文件不得弹窗");
+});
+
+test("0.6.8 记住选择 C：恢复提醒重弹、模型/AI 目的地/密钥经插件切换错配重弹", async () => {
+	const rememberCurrentScope = async (h: ReturnType<typeof createPluginHarness>, idx: number) => {
+		const audio = h.addAudio(`audio/seed-${idx}.wav`);
+		const note = h.addMarkdown(`notes/seed-${idx}.md`, `![[${audio.path}]]`);
+		h.bridge.queueResponse(createGoogleSuccessResponse(`种子成功 ${idx}`));
+		const modalsBeforeSeed = guardOpenedModals.length;
+		const p = (h.plugin as unknown as {
+			processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+		}).processAudioToTranscript(audio, note, { audioLinkPath: audio.path });
+		const modal = await waitForOpenedModal(modalsBeforeSeed);
+		modal.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+		modal.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")!.click();
+		const res = await p;
+		assert.ok(res?.transcriptFile);
+	};
+
+	const sharedVaultStorage = new Map<string, unknown>();
+	const h = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		analysisEnabled: true,
+		useRealConfirmModal: true,
+		sharedLocalStorage: sharedVaultStorage
+	});
+	h.plugin.settings.analysisProvider = "openai-official";
+	h.plugin.settings.analysisBaseUrl = "https://api.openai.com/v1";
+	h.plugin.settings.analysisModel = "gpt-5.4-mini";
+	const api = getPluginReminderApi(h.plugin);
+
+	await rememberCurrentScope(h, 1);
+	assert.equal((await api.getStatus()).suppressed, true);
+
+	// 1. 恢复上传提醒 -> 立即变回提醒态，不改全局 confirmBeforeTranscription，下次重新弹窗
+	const resetResult = api.reset();
+	assert.equal(resetResult.ok, true);
+	assert.equal(resetResult.hadStoredPreference, true);
+	assert.equal((await api.getStatus()).suppressed, false);
+	assert.equal((await api.getStatus()).status, "remind");
+	assert.equal(h.plugin.settings.confirmBeforeTranscription, false);
+
+	const aAfterReset = h.addAudio("audio/after-reset.wav");
+	const nAfterReset = h.addMarkdown("notes/after-reset.md", "![[audio/after-reset.wav]]");
+	const modalsBeforeResetRun = guardOpenedModals.length;
+	const pAfterReset = (h.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(aAfterReset, nAfterReset, { audioLinkPath: aAfterReset.path });
+	const modalAfterReset = await waitForOpenedModal(modalsBeforeResetRun);
+	assert.equal(guardOpenedModals.length, modalsBeforeResetRun + 1, "恢复提醒后必须重新弹窗");
+	modalAfterReset.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "取消")!.click();
+	await pAfterReset;
+
+	// 2. 重新记住后逐项验证目的地错配：模型切换 / AI 开关 / AI 服务商 / AI 端点 / AI 模型
+	await rememberCurrentScope(h, 2);
+	assert.equal((await api.getStatus()).suppressed, true);
+
+	// 2a. 切换 Google 模型 -> 必须重新提醒
+	h.plugin.settings.offlineTranscription.model = GOOGLE_TRANSCRIBE_35_MODEL_ID;
+	assert.equal((await api.getStatus()).suppressed, false, "切换 Google 模型后必须重弹");
+	h.plugin.settings.offlineTranscription.model = GOOGLE_TRANSCRIBE_DEFAULT_MODEL;
+	assert.equal((await api.getStatus()).suppressed, true);
+
+	// 2b. 关闭 AI 分析 -> 必须重新提醒
+	h.plugin.settings.analysisEnabled = false;
+	assert.equal((await api.getStatus()).suppressed, false, "AI 分析启用状态变化必须重弹");
+	h.plugin.settings.analysisEnabled = true;
+	assert.equal((await api.getStatus()).suppressed, true);
+
+	// 2c. 切换 AI 分析服务商 / 端点 / 模型 -> 均必须重新提醒
+	h.plugin.settings.analysisProvider = "ollama";
+	assert.equal((await api.getStatus()).suppressed, false, "AI 服务商变化必须重弹");
+	h.plugin.settings.analysisProvider = "openai-official";
+
+	h.plugin.settings.analysisBaseUrl = "https://proxy.example.test/v1";
+	assert.equal((await api.getStatus()).suppressed, false, "AI 端点变化必须重弹");
+	h.plugin.settings.analysisBaseUrl = "https://api.openai.com/v1";
+
+	h.plugin.settings.analysisModel = "gpt-5.4";
+	assert.equal((await api.getStatus()).suppressed, false, "AI 模型变化必须重弹");
+	h.plugin.settings.analysisModel = "gpt-5.4-mini";
+	assert.equal((await api.getStatus()).suppressed, true);
+
+	// 3. 密钥经插件切换 -> 立即失效（即使切回原密钥或重启也必须重新提醒）
+	const oldKey = h.plugin.getApiKey(GOOGLE_TRANSCRIBE_PROVIDER_ID);
+	await h.plugin.saveApiKey(GOOGLE_TRANSCRIBE_PROVIDER_ID, "rotated-google-key-068");
+	assert.equal((await api.getStatus()).suppressed, false, "密钥经插件切换后必须立即失效");
+	await h.plugin.saveApiKey(GOOGLE_TRANSCRIBE_PROVIDER_ID, oldKey);
+	assert.equal((await api.getStatus()).suppressed, false, "密钥切换后即使切回旧密钥也不得恢复已失效的免提醒");
+
+	const aAfterKey = h.addAudio("audio/after-key.wav");
+	const nAfterKey = h.addMarkdown("notes/after-key.md", "![[audio/after-key.wav]]");
+	const modalsBeforeKey = guardOpenedModals.length;
+	const pAfterKey = (h.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(aAfterKey, nAfterKey, { audioLinkPath: aAfterKey.path });
+	const modalAfterKey = await waitForOpenedModal(modalsBeforeKey);
+	assert.equal(guardOpenedModals.length, modalsBeforeKey + 1, "密钥切换后手动转写必须重新弹窗");
+	modalAfterKey.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "取消")!.click();
+	await pAfterKey;
+});
+
+test("0.6.8 记住选择 D：存储损坏、不可读、写入失败、恢复失败、换密存储失败全部按安全方向回退重弹", async () => {
+	// 1. 损坏存储 / 非法全局布尔 / 未知版本 -> 必须安全回退重弹
+	for (const corruptPayload of ["true", true, "{bad-json", JSON.stringify({ version: 99, scope: "abc" }), JSON.stringify({ skip: true })]) {
+		const backing = new Map<string, unknown>([
+			["echo-notes-google-upload-reminder-v1", corruptPayload],
+			["echo-notes-google-key-generation-v1", "not-a-valid-uuid"]
+		]);
+		const hCorrupt = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			useRealConfirmModal: true,
+			sharedLocalStorage: backing
+		});
+		const apiCorrupt = getPluginReminderApi(hCorrupt.plugin);
+		assert.equal((await apiCorrupt.getStatus()).suppressed, false, `corrupt payload must force remind: ${String(corruptPayload)}`);
+	}
+
+	// 2. loadLocalStorage 抛错 -> status 为 storage_unreadable，suppressed=false，正常弹窗不崩
+	const hUnreadable = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		useRealConfirmModal: true,
+		localStorageLoad: () => {
+			throw new Error("localStorage denied");
+		}
+	});
+	const apiUnreadable = getPluginReminderApi(hUnreadable.plugin);
+	assert.equal((await apiUnreadable.getStatus()).suppressed, false);
+	assert.equal((await apiUnreadable.getStatus()).status, "storage_unreadable");
+	const aUnread = hUnreadable.addAudio("audio/unreadable.wav");
+	const nUnread = hUnreadable.addMarkdown("notes/unreadable.md", "![[audio/unreadable.wav]]");
+	const modalsBeforeUnread = guardOpenedModals.length;
+	const pUnread = (hUnreadable.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(aUnread, nUnread, { audioLinkPath: aUnread.path });
+	const modalUnread = await waitForOpenedModal(modalsBeforeUnread);
+	assert.equal(guardOpenedModals.length, 1, "存储不可读时仍必须弹出确认窗");
+	modalUnread.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "取消")!.click();
+	await pUnread;
+
+	// 3. 勾选“不再提醒”确认时 saveLocalStorage 抛错 -> 本次已确认转写继续完成，如实发 Notice，下次仍重新弹窗
+	let failSaves = true;
+	const hWriteFail = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		useRealConfirmModal: true,
+		localStorageSave: (key, data, backing) => {
+			if (failSaves) {
+				throw new Error("QuotaExceededError");
+			}
+			if (data === null) backing.delete(key);
+			else backing.set(key, data);
+		}
+	});
+	const apiWriteFail = getPluginReminderApi(hWriteFail.plugin);
+	const aWf1 = hWriteFail.addAudio("audio/wf1.wav");
+	const nWf1 = hWriteFail.addMarkdown("notes/wf1.md", "![[audio/wf1.wav]]");
+	hWriteFail.bridge.queueResponse(createGoogleSuccessResponse("写入失败但本次已确认仍完成。"));
+	const modalsBeforeWf1 = guardOpenedModals.length;
+	const pWf1 = (hWriteFail.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(aWf1, nWf1, { audioLinkPath: aWf1.path });
+	const mWf1 = await waitForOpenedModal(modalsBeforeWf1);
+	mWf1.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+	mWf1.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")!.click();
+	const resWf1 = await pWf1;
+	assert.ok(resWf1?.transcriptFile, "本机偏好写入失败不应阻断本次已确认转写");
+	assert.equal((await apiWriteFail.getStatus()).suppressed, false, "写入失败必须按安全方向保持提醒");
+	assert.ok(hWriteFail.bridge.notices.some((msg) => /未能|保存|提醒/.test(msg)), "写入失败必须如实提示用户");
+
+	// 4. 已记住态下 resetGoogleUploadReminder 遇到存储写入失败 -> 返回 ok=false 且本会话按安全方向立刻重弹
+	failSaves = false;
+	const aWf2 = hWriteFail.addAudio("audio/wf2.wav");
+	const nWf2 = hWriteFail.addMarkdown("notes/wf2.md", "![[audio/wf2.wav]]");
+	hWriteFail.bridge.queueResponse(createGoogleSuccessResponse("正常记住正文。"));
+	const modalsBeforeWf2 = guardOpenedModals.length;
+	const pWf2 = (hWriteFail.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(aWf2, nWf2, { audioLinkPath: aWf2.path });
+	const mWf2 = await waitForOpenedModal(modalsBeforeWf2);
+	mWf2.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+	mWf2.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")!.click();
+	await pWf2;
+	assert.equal((await apiWriteFail.getStatus()).suppressed, true);
+
+	failSaves = true;
+	hWriteFail.plugin.settings.copyLanguage = "zh";
+	const failedResetZh = apiWriteFail.reset();
+	assert.equal(failedResetZh.ok, false, "清除存储失败必须如实返回 ok=false");
+	assert.equal(failedResetZh.persisted, false, "清除存储失败必须明确标示未持久化");
+	assert.match(failedResetZh.message ?? "", /未持久化/, "中文失败提示必须明确告知本次恢复未持久化");
+	hWriteFail.plugin.settings.copyLanguage = "en";
+	const failedResetEn = apiWriteFail.reset();
+	assert.equal(failedResetEn.ok, false);
+	assert.equal(failedResetEn.persisted, false);
+	assert.match(failedResetEn.message ?? "", /not persisted/i, "英文失败提示必须明确告知未持久化");
+	assert.equal((await apiWriteFail.getStatus()).suppressed, false, "清除失败后当前会话必须按安全方向立刻恢复提醒");
+
+	// 5. 真实路径 ①：已记住态下换密且 localStorage 写入/清除全部失败 -> 当前会话与【重启后全新实例】均绝不沿用旧同意（且切回原密钥重启仍失效、零密钥泄露）
+	failSaves = false;
+	const staleLocalStorage = new Map<string, unknown>();
+	const sharedSecretsForKeyFail = new Map<string, string>();
+	const initialKeyForFail = "google-initial-key-for-restart-fail-001";
+	const rotatedKeyForFail = "google-rotated-key-when-ls-fails-002";
+	const hKeyWriteFail = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		apiKey: initialKeyForFail,
+		useRealConfirmModal: true,
+		sharedSecrets: sharedSecretsForKeyFail,
+		sharedLocalStorage: staleLocalStorage,
+		localStorageSave: (key, data, backing) => {
+			if (failSaves) throw new Error("Storage readonly");
+			if (data === null) backing.delete(key);
+			else backing.set(key, data);
+		}
+	});
+	const apiKeyWf = getPluginReminderApi(hKeyWriteFail.plugin);
+	const aKw = hKeyWriteFail.addAudio("audio/kw.wav");
+	const nKw = hKeyWriteFail.addMarkdown("notes/kw.md", "![[audio/kw.wav]]");
+	hKeyWriteFail.bridge.queueResponse(createGoogleSuccessResponse("换密前记住。"));
+	const modalsBeforeKw = guardOpenedModals.length;
+	const pKw = (hKeyWriteFail.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(aKw, nKw, { audioLinkPath: aKw.path });
+	const mKw = await waitForOpenedModal(modalsBeforeKw);
+	mKw.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+	mKw.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")!.click();
+	await pKw;
+	assert.equal((await apiKeyWf.getStatus()).suppressed, true);
+	const staleEntrySnapshot = staleLocalStorage.get("echo-notes-google-upload-reminder-v1");
+	assert.ok(staleEntrySnapshot, "旧 localStorage 记录存在");
+
+	failSaves = true;
+	await hKeyWriteFail.plugin.saveApiKey(GOOGLE_TRANSCRIBE_PROVIDER_ID, rotatedKeyForFail);
+	assert.equal(hKeyWriteFail.plugin.getApiKey(GOOGLE_TRANSCRIBE_PROVIDER_ID), rotatedKeyForFail);
+	assert.equal(staleLocalStorage.get("echo-notes-google-upload-reminder-v1"), staleEntrySnapshot, "确认模拟了 localStorage 清除失败且旧记录顽固残留");
+	assert.equal((await apiKeyWf.getStatus()).suppressed, false, "换密写 localStorage 失败时当前会话仍必须安全回退为提醒");
+
+	// 重启全新插件实例（读取同一份残留旧 localStorage 与已更新的 SecretStorage）-> 必须天然失配并重新弹窗！
+	const hRestartAfterKeyFail = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		useRealConfirmModal: true,
+		sharedSecrets: sharedSecretsForKeyFail,
+		sharedLocalStorage: staleLocalStorage
+	});
+	const apiRestartAfterKeyFail = getPluginReminderApi(hRestartAfterKeyFail.plugin);
+	assert.equal(
+		(await apiRestartAfterKeyFail.getStatus()).suppressed,
+		false,
+		"换密遇 localStorage 写失败后，重启全新实例也绝不得沿用旧同意"
+	);
+	const aAfterRestartKeyFail = hRestartAfterKeyFail.addAudio("audio/after-restart-keyfail.wav");
+	const nAfterRestartKeyFail = hRestartAfterKeyFail.addMarkdown("notes/after-restart-keyfail.md", "![[audio/after-restart-keyfail.wav]]");
+	const modalsBeforeRestartKeyFail = guardOpenedModals.length;
+	const pAfterRestartKeyFail = (hRestartAfterKeyFail.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(aAfterRestartKeyFail, nAfterRestartKeyFail, { audioLinkPath: aAfterRestartKeyFail.path });
+	const modalAfterRestartKeyFail = await waitForOpenedModal(modalsBeforeRestartKeyFail);
+	assert.equal(guardOpenedModals.length, 1, "重启后必须重新弹出上传确认窗");
+	modalAfterRestartKeyFail.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "取消")!.click();
+	await pAfterRestartKeyFail;
+
+	// 即使在 localStorage 仍不可写时把密钥切回原 Key A，重启全新实例也绝不恢复旧同意！
+	const hRevertKeyFail = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		useRealConfirmModal: true,
+		sharedSecrets: sharedSecretsForKeyFail,
+		sharedLocalStorage: staleLocalStorage,
+		localStorageSave: () => {
+			throw new Error("Storage still readonly");
+		}
+	});
+	await hRevertKeyFail.plugin.saveApiKey(GOOGLE_TRANSCRIBE_PROVIDER_ID, initialKeyForFail);
+	const hRestartAfterRevert = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		useRealConfirmModal: true,
+		sharedSecrets: sharedSecretsForKeyFail,
+		sharedLocalStorage: staleLocalStorage
+	});
+	assert.equal(
+		(await getPluginReminderApi(hRestartAfterRevert.plugin).getStatus()).suppressed,
+		false,
+		"换密后切回旧密钥并重启也绝不得恢复已失效的旧同意"
+	);
+	const localBlobAfterKeyFail = JSON.stringify(Object.fromEntries(staleLocalStorage.entries()));
+	assert.doesNotMatch(localBlobAfterKeyFail, new RegExp(`${initialKeyForFail}|${rotatedKeyForFail}`), "localStorage 严禁含密钥原文");
+	const revisionVal = sharedSecretsForKeyFail.get("echo-notes-google-transcribe-key-revision") ?? "";
+	assert.doesNotMatch(revisionVal, new RegExp(`${initialKeyForFail}|${rotatedKeyForFail}`), "SecretStorage 修订槽严禁含密钥原文");
+});
+
+test("0.6.8 记住选择 E：跳过弹窗后守卫零放松（自动/无交互录音停止/私密/来源变更/缺密/篡改/飞行中改 AI 目标/并发/原稿保护 + 消除旧提示文案）", async () => {
+	// 0. 消除过期“逐个文件确认”自动跳过提示文案
+	assert.doesNotMatch(getGoogleTranscribeAutoSkipMessage("zh"), /逐个文件确认/);
+	assert.doesNotMatch(getGoogleTranscribeAutoSkipMessage("en"), /confirm each file/i);
+
+	const h = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		analysisEnabled: true,
+		skipExistingTranscript: false,
+		useRealConfirmModal: true
+	});
+	h.plugin.settings.analysisProvider = "ollama";
+	h.plugin.settings.analysisBaseUrl = "http://localhost:11434/v1";
+	h.plugin.settings.analysisModel = "qwen3:8b";
+	const api = getPluginReminderApi(h.plugin);
+
+	// 先记住当前作用域
+	const aSeed = h.addAudio("audio/guard-seed.wav");
+	const nSeed = h.addMarkdown("notes/guard-seed.md", "![[audio/guard-seed.wav]]");
+	h.bridge.queueResponse(createGoogleSuccessResponse("初始化记住态。"));
+	const modalsBeforeGuardSeed = guardOpenedModals.length;
+	const pSeed = (h.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(aSeed, nSeed, { audioLinkPath: aSeed.path });
+	const mSeed = await waitForOpenedModal(modalsBeforeGuardSeed);
+	mSeed.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+	mSeed.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")!.click();
+	await pSeed;
+	assert.equal((await api.getStatus()).suppressed, true);
+	const requestsAfterSeed = h.bridge.requests.length;
+
+	// 1. 已记住态下：后台自动识别 & 无交互权限录音停止（allowUploadConfirmation: false）-> 严格拦截 0 POST
+	h.plugin.settings.autoTranscribeOnAudioLink = true;
+	const aAuto = h.addAudio("audio/auto-blocked.wav");
+	const nAuto = h.addMarkdown("notes/auto-blocked.md", "![[audio/auto-blocked.wav]]");
+	await (h.plugin as unknown as { handleAutoMarkdownFile(file: TFile): Promise<void> }).handleAutoMarkdownFile(nAuto);
+	const resNoInteractive = await (h.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(aAuto, nAuto, { allowUploadConfirmation: false, audioLinkPath: aAuto.path });
+	assert.equal(resNoInteractive, null);
+	assert.equal(h.bridge.requests.length, requestsAfterSeed, "已记住免提醒仍严禁后台自动或无交互上传");
+
+	// 2. 已记住态下：私密笔记、来源移除链接、缺密钥、篡改地址 -> 全部 0 POST
+	const aPriv = h.addAudio("audio/priv-blocked.wav");
+	const nPriv = h.addMarkdown("notes/priv-blocked.md", "---\necho_notes_private: true\n---\n![[audio/priv-blocked.wav]]");
+	assert.equal(
+		await (h.plugin as unknown as {
+			processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+		}).processAudioToTranscript(aPriv, nPriv, { audioLinkPath: aPriv.path }),
+		null
+	);
+	const aNoLink = h.addAudio("audio/nolink-blocked.wav");
+	const nNoLink = h.addMarkdown("notes/nolink-blocked.md", "已删除引用");
+	assert.equal(
+		await (h.plugin as unknown as {
+			processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+		}).processAudioToTranscript(aNoLink, nNoLink, { audioLinkPath: aNoLink.path }),
+		null
+	);
+	const savedKey = h.secrets.get(getTranscriptionApiKeySecretId(GOOGLE_TRANSCRIBE_PROVIDER_ID))!;
+	h.secrets.set(getTranscriptionApiKeySecretId(GOOGLE_TRANSCRIBE_PROVIDER_ID), "");
+	assert.equal(
+		await (h.plugin as unknown as {
+			processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+		}).processAudioToTranscript(aAuto, nAuto, { audioLinkPath: aAuto.path }),
+		null
+	);
+	h.secrets.set(getTranscriptionApiKeySecretId(GOOGLE_TRANSCRIBE_PROVIDER_ID), savedKey);
+	h.plugin.settings.offlineTranscription.baseUrl = "https://evil.example.test";
+	assert.equal(
+		await (h.plugin as unknown as {
+			processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+		}).processAudioToTranscript(aAuto, nAuto, { audioLinkPath: aAuto.path }),
+		null
+	);
+	h.plugin.settings.offlineTranscription.baseUrl = GOOGLE_TRANSCRIBE_BASE_URL;
+	assert.equal(h.bridge.requests.length, requestsAfterSeed);
+
+	// 3. 跳过弹窗后、响应飞行期间切换 AI 目标 -> 仍创建并校验本次快照，阻止越权自动分析
+	const aMidAi = h.addAudio("audio/mid-ai.wav");
+	const nMidAi = h.addMarkdown("notes/mid-ai.md", "![[audio/mid-ai.wav]]");
+	h.bridge.queueResponse(() => {
+		h.plugin.settings.analysisProvider = "openai-official";
+		h.plugin.settings.analysisBaseUrl = "https://api.openai.com/v1";
+		h.plugin.settings.analysisModel = "gpt-5.4";
+		return createGoogleSuccessResponse("跳过弹窗但飞行中切 AI 目标的正文。");
+	});
+	const resMidAi = await (h.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile; analysisEligible: boolean; analysisBlockedByConfirmation?: boolean } | null>;
+	}).processAudioToTranscript(aMidAi, nMidAi, { audioLinkPath: aMidAi.path });
+	assert.ok(resMidAi?.transcriptFile);
+	assert.equal(resMidAi.analysisEligible, false, "跳过弹窗后仍必须校验本次快照，阻止向飞行中切换的新 AI 目标外发");
+	assert.equal(resMidAi.analysisBlockedByConfirmation, true);
+
+	// 复原 AI 目标以测试并发保护与原稿保护
+	h.plugin.settings.analysisProvider = "ollama";
+	h.plugin.settings.analysisBaseUrl = "http://localhost:11434/v1";
+	h.plugin.settings.analysisModel = "qwen3:8b";
+
+	// 4. 跳过弹窗后：手改原稿严格保护（新稿落 candidate，不覆写用户手改正文）
+	const aProt = h.addAudio("audio/protected-skip.wav");
+	const nProt = h.addMarkdown("notes/protected-skip.md", "![[audio/protected-skip.wav]]");
+	const svc = new TranscriptService(h.app as never, h.plugin.settings);
+	const initialProt = await svc.writeSuccessTranscript(aProt, nProt, {
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		text: "旧稿正文。"
+	});
+	const handEdited = (h.textFiles.get(initialProt.path) ?? "").replace("旧稿正文。", "用户手改受保护正文。");
+	h.textFiles.set(initialProt.path, handEdited);
+	h.bridge.queueResponse(createGoogleSuccessResponse("免弹窗重转新正文。"));
+	const resProt = await (h.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(aProt, nProt, { audioLinkPath: aProt.path, forceTranscription: true });
+	assert.ok(resProt?.transcriptFile);
+	assert.equal(h.textFiles.get(initialProt.path), handEdited, "免弹窗重转不得覆盖用户手改原稿");
+	const inspected = await svc.inspect(aProt);
+	assert.ok(inspected.history.some((v) => v.kind === "candidate"), "冲突新稿必须保存为可核对 candidate");
+
+	// 5. 并发保护：同一录音处理期间若配置变化，并发加入的请求必须被拦截
+	let releaseInFlight!: () => void;
+	const gate = new Promise<void>((resolve) => { releaseInFlight = resolve; });
+	const aConc = h.addAudio("audio/concurrent-skip.wav");
+	const nConc = h.addMarkdown("notes/concurrent-skip.md", "![[audio/concurrent-skip.wav]]");
+	h.bridge.queueResponse(async () => {
+		await gate;
+		return createGoogleSuccessResponse("并发请求完成。");
+	});
+	const pFirst = (h.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(aConc, nConc, { audioLinkPath: aConc.path });
+	await new Promise((r) => setTimeout(r, 10));
+	// 并发请求进入前切走语言导致 activeGemini.isCurrentSync() 为 false
+	h.plugin.settings.offlineTranscription.language = "en";
+	const pSecond = await (h.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(aConc, nConc, { audioLinkPath: aConc.path });
+	assert.equal(pSecond, null, "飞行中配置变化时并发请求必须被拦截");
+	releaseInFlight();
+	await pFirst;
+});
+
+test("0.6.8 真实路径 F：gemini-3.5-transcribe 的 0.6.7 旧指纹断点经 main.ts 全新实例重载 + 任务重试入口仅按新策略传余段（禁直传、不重传首段、保留质量提示、原稿保护、跨模型拒绝）", async () => {
+	const duration = 1213.637;
+	const sampleRate = WAV_SEGMENT_SAMPLE_RATE;
+	const sampleCount = Math.round(duration * sampleRate);
+	const channelData = new Float32Array(sampleCount);
+	for (let i = 0; i < sampleCount; i += 1) channelData[i] = Math.sin(i * 0.08) * 0.12;
+	// 0.6.7 旧首段切点在 292.9s；0.6.8 3.5 新余段（292.9..1213.637s ≈ 920.7s）在 292.9+590=882.9s 处放静音切点，自然切为 2 个新余段（各 ≤ 720s 且 < 32MB）
+	for (const anchor of [292.9, 882.9]) {
+		const start = Math.max(0, Math.floor((anchor - 0.15) * sampleRate));
+		const end = Math.min(sampleCount, Math.ceil((anchor + 0.15) * sampleRate));
+		channelData.fill(0, start, end);
+	}
+
+	const originalWindow = (globalThis as { window?: unknown }).window;
+	Object.defineProperty(globalThis, "window", {
+		configurable: true,
+		value: {
+			setTimeout,
+			clearTimeout,
+			AudioContext: class {
+				async decodeAudioData() {
+					return {
+						sampleRate,
+						length: sampleCount,
+						duration: sampleCount / sampleRate,
+						numberOfChannels: 1,
+						getChannelData: () => channelData
+					};
+				}
+				async close() { return undefined; }
+			}
+		}
+	});
+
+	// 严格按 0.6.7 3.5 旧策略指纹计算器（与 4b6650c 完全一致）构造旧版持久化断点，绝不手传兼容指纹数组
+	const createLegacy067FingerprintFor35 = (baseUrl: string, language: string): string => {
+		const raw = JSON.stringify({
+			segmentationVersion: 1,
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			baseUrl: baseUrl.trim().replace(/\/+$/, ""),
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			language: language.trim(),
+			credentialRevision: undefined,
+			aliyunFiletrans: undefined,
+			localEnhancement: undefined,
+			googleTranscribe: {
+				maxSegmentSeconds: 900,
+				softTargetSegmentSeconds: 300,
+				localChunkMaxSegmentSeconds: 360,
+				localChunkMaxRequestJsonBytes: 16_000_000,
+				maxSpeakers: 8,
+				mode: "VERBATIM",
+				diarization: true,
+				wordTimestamp: true
+			}
+		});
+		const hash32 = (value: string, seed: number): string => {
+			let h = seed >>> 0;
+			for (let i = 0; i < value.length; i += 1) {
+				h ^= value.charCodeAt(i);
+				h = Math.imul(h, 0x01000193) >>> 0;
+			}
+			return h.toString(16).padStart(8, "0");
+		};
+		return `${hash32(raw, 0x811c9dc5)}${hash32(raw, 0x9e3779b9)}${raw.length.toString(16).padStart(8, "0")}`;
+	};
+
+	const queueTwoRemainderResponses = (bridgeRef: ReturnType<typeof getBridge>) => {
+		bridgeRef.queueResponse({
+			status: 200,
+			headers: { "x-request-id": "req-068-35-rem1" },
+			arrayBuffer: new ArrayBuffer(0),
+			json: {
+				candidates: [{
+					finishReason: "STOP",
+					content: {
+						parts: [{
+							text: "3.5 新策略余段一正文。",
+							audioTranscription: {
+								text: "3.5 新策略余段一正文。",
+								speakerLabel: "spk:0",
+								words: [{ word: "余段一", startOffset: "10.0s", endOffset: "12.0s" }]
+							}
+						}]
+					}
+				}]
+			},
+			text: "{}"
+		});
+		bridgeRef.queueResponse({
+			status: 200,
+			headers: { "x-request-id": "req-068-35-rem2" },
+			arrayBuffer: new ArrayBuffer(0),
+			json: {
+				candidates: [{
+					finishReason: "STOP",
+					content: {
+						parts: [{
+							text: "3.5 新策略余段二正文。",
+							audioTranscription: {
+								text: "3.5 新策略余段二正文。",
+								speakerLabel: "spk:1",
+								words: [{ word: "余段二", startOffset: "5.0s", endOffset: "8.0s" }]
+							}
+						}]
+					}
+				}]
+			},
+			text: "{}"
+		});
+	};
+
+	try {
+		const m4aBytes = createSyntheticM4aHeader(duration);
+		const legacy067Fp = createLegacy067FingerprintFor35(GOOGLE_TRANSCRIBE_BASE_URL, "auto");
+
+		// ===== F1：全新插件实例加载 0.6.7 持久化 3.5 首段断点（含质量提示）-> 经 main.ts retryTaskCenterTask 仅按新策略传 2 个余段 =====
+		const h1 = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			language: "auto",
+			skipExistingTranscript: false
+		});
+		const audioPath = "audio/legacy-067-35-1213s.m4a";
+		const audio = new TFile(audioPath, { size: m4aBytes.byteLength, mtime: 1_700_000_067_000, ctime: 1_700_000_067_000 });
+		h1.tree.set(audioPath, audio);
+		h1.binaryFiles.set(audioPath, m4aBytes);
+		const note = h1.addMarkdown("notes/legacy-067-35-1213s.md", `3.5 续传录音\n![[${audioPath}]]\n`);
+		const legacy067CheckpointJson = JSON.stringify({
+			schemaVersion: 1,
+			segmentationVersion: 1,
+			sourceAudio: { path: audioPath, size: audio.stat.size, mtime: audio.stat.mtime },
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			configurationFingerprint: legacy067Fp,
+			updatedAt: "2026-12-29T12:00:00.000Z",
+			segments: [
+				{
+					index: 1,
+					total: 4,
+					startSeconds: 0,
+					endSeconds: 292.9,
+					text: "0.6.7 首段已保留正文。",
+					traceId: "req-067-35-seg1",
+					utterances: [{ speakerId: "spk:0", text: "0.6.7 首段已保留正文。" }],
+					googleQuality: {
+						warnings: ["word_timestamps_degraded"],
+						affectedSegments: 1,
+						totalSegments: 1,
+						degradedTimestampCount: 1
+					}
+				}
+			]
+		}, null, 2);
+
+		const transcriptPath = "audio/legacy-067-35-1213s.transcript.md";
+		const failedDoc = await sealGeneratedBlock([
+			"---",
+			"type: audio-transcript",
+			`source_audio: "[[${audioPath}]]"`,
+			`source_audio_path: "${audioPath}"`,
+			`source_audio_size: ${audio.stat.size}`,
+			`source_audio_mtime: ${audio.stat.mtime}`,
+			`source_note: "[[${note.path}]]"`,
+			`provider: "${GOOGLE_TRANSCRIBE_PROVIDER_ID}"`,
+			`model: "${GOOGLE_TRANSCRIBE_35_MODEL_ID}"`,
+			"status: failed",
+			"---",
+			"",
+			"<!-- echo-notes-transcript:start -->",
+			`来源音频：![[${audioPath}]]`,
+			`来源笔记：[[${note.path}]]`,
+			"",
+			"0.6.7 首段已保留正文。",
+			"",
+			"%% echo-notes-checkpoint:start",
+			legacy067CheckpointJson,
+			"echo-notes-checkpoint:end %%",
+			"<!-- echo-notes-transcript:end -->",
+			""
+		].join("\n"));
+		h1.addMarkdown(transcriptPath, failedDoc);
+
+		const taskId = createTaskId("transcription", audioPath);
+		h1.plugin.settings.taskCenterState = normalizeTaskCenterState({
+			schemaVersion: 2,
+			tasks: [{
+				id: taskId,
+				kind: "transcription",
+				title: audio.name,
+				status: "failed",
+				stage: "转写失败",
+				provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+				model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+				targetPath: audioPath,
+				sourcePath: note.path,
+				outputPath: transcriptPath,
+				bytes: audio.stat.size,
+				currentSegment: 2,
+				completedSegments: 1,
+				totalSegments: 4,
+				totalSeconds: duration,
+				recovery: { kind: "transcription", audioPath, sourcePath: note.path, audioLinkPath: audioPath },
+				createdAt: 1_700_000_100_000,
+				updatedAt: 1_700_000_120_000,
+				completedAt: 1_700_000_120_000
+			}]
+		});
+		(h1.plugin as unknown as { restoreTaskCenter(): void }).restoreTaskCenter();
+
+		// 先验跨模型拒绝：切到 gemini-transcribe-1 点击重试必须被拦截，0 POST
+		h1.plugin.settings.offlineTranscription.model = GOOGLE_TRANSCRIBE_DEFAULT_MODEL;
+		await h1.plugin.retryTaskCenterTask(taskId);
+		assert.equal(h1.bridge.requests.length, 0, "切到 gemini-transcribe-1 不得复用 3.5 的 0.6.7 断点");
+
+		// 切回 gemini-3.5-transcribe 走真实 retryTaskCenterTask
+		h1.plugin.settings.offlineTranscription.model = GOOGLE_TRANSCRIBE_35_MODEL_ID;
+		queueTwoRemainderResponses(h1.bridge);
+		const retried = await h1.plugin.retryTaskCenterTask(taskId);
+		assert.equal(retried, true);
+		assert.equal(
+			h1.bridge.requests.length,
+			2,
+			"0.6.7 3.5 首段断点经 main.ts 重试必须禁直传、不重传首段、仅按 0.6.8 新策略发 2 个余段"
+		);
+		for (const req of h1.bridge.requests) {
+			assert.equal(req.url, `${GOOGLE_TRANSCRIBE_BASE_URL}/v1beta/models/${GOOGLE_TRANSCRIBE_35_MODEL_ID}:generateContent`);
+			const bodyBytes = Buffer.byteLength(String(req.body ?? ""), "utf8");
+			assert.ok(bodyBytes < 32_000_000, `3.5 新余段请求体必须 < 32MB，实际 ${bodyBytes}`);
+			assert.match(String(req.body ?? ""), /"mimeType":"audio\/wav"/, "命中旧断点续传必须走本地 WAV 余段而非误走 m4a 整文件直传");
+		}
+		const finalDoc = h1.textFiles.get(transcriptPath) ?? "";
+		assert.match(finalDoc, /status: done/);
+		const idx1 = finalDoc.indexOf("0.6.7 首段已保留正文。");
+		const idx2 = finalDoc.indexOf("3.5 新策略余段一正文。");
+		const idx3 = finalDoc.indexOf("3.5 新策略余段二正文。");
+		assert.ok(idx1 > 0 && idx1 < idx2 && idx2 < idx3, "旧首段与新余段必须完整有序合并");
+		assert.ok(qualityWarnings(finalDoc).length >= 1, "续传后不得丢失 0.6.7 首段质量提示");
+		const finalTask = h1.plugin.getTaskCenterTasks().find((t) => t.id === taskId);
+		assert.equal(finalTask?.status, "success");
+		assert.equal(finalTask?.error, undefined);
+		const finalQuality = (finalTask as unknown as { googleQuality?: { warnings?: string[] } }).googleQuality;
+		assert.ok(finalQuality?.warnings?.includes("word_timestamps_degraded"), "任务卡必须保留首段质量警告");
+
+		// ===== F2：含手改原稿与既有 AI 纪要时，经 main.ts 续传 0.6.7 3.5 旧断点必须落 candidate 保护原稿 =====
+		const h2 = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			language: "auto",
+			skipExistingTranscript: false
+		});
+		const audio2Path = "audio/legacy-067-35-protected.m4a";
+		const audio2 = new TFile(audio2Path, { size: m4aBytes.byteLength, mtime: 1_700_000_067_000, ctime: 1_700_000_067_000 });
+		h2.tree.set(audio2Path, audio2);
+		h2.binaryFiles.set(audio2Path, m4aBytes);
+		const note2 = h2.addMarkdown("notes/legacy-067-35-protected.md", `受保护 3.5 录音\n![[${audio2Path}]]\n`);
+		const svc2 = new TranscriptService(h2.app as never, h2.plugin.settings);
+		const safe2 = await svc2.writeSuccessTranscript(audio2, note2, {
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			text: "原始旧稿正文。"
+		});
+		const handEdited2 = (h2.textFiles.get(safe2.path) ?? "")
+			.replace("---\n", "---\ncustom_owner: keep-068\n")
+			.replace("原始旧稿正文。", "用户手改受保护 3.5 正文。");
+		h2.textFiles.set(safe2.path, handEdited2);
+
+		await svc2.beginAttempt(audio2);
+		await svc2.writeFailedTranscript(
+			audio2,
+			note2,
+			GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			"分段 2/4 失败",
+			"req-067-f2",
+			[{
+				index: 1,
+				total: 4,
+				startSeconds: 0,
+				endSeconds: 292.9,
+				text: "0.6.7 受保护首段正文。",
+				utterances: [{ speakerId: "spk:0", text: "0.6.7 受保护首段正文。" }],
+				googleQuality: { warnings: ["word_timestamps_degraded"], affectedSegments: 1, totalSegments: 1, degradedTimestampCount: 1 }
+			}],
+			undefined,
+			{
+				sourceAudio: { path: audio2Path, size: audio2.stat.size, mtime: audio2.stat.mtime },
+				provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+				model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+				configurationFingerprint: legacy067Fp
+			}
+		);
+		const taskId2 = createTaskId("transcription", audio2Path);
+		h2.plugin.settings.taskCenterState = normalizeTaskCenterState({
+			schemaVersion: 2,
+			tasks: [{
+				id: taskId2,
+				kind: "transcription",
+				title: audio2.name,
+				status: "failed",
+				stage: "转写失败",
+				provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+				model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+				targetPath: audio2Path,
+				sourcePath: note2.path,
+				outputPath: safe2.path,
+				currentSegment: 2,
+				completedSegments: 1,
+				totalSegments: 4,
+				recovery: { kind: "transcription", audioPath: audio2Path, sourcePath: note2.path, audioLinkPath: audio2Path },
+				createdAt: 1_700_000_200_000,
+				updatedAt: 1_700_000_220_000,
+				completedAt: 1_700_000_220_000
+			}]
+		});
+		(h2.plugin as unknown as { restoreTaskCenter(): void }).restoreTaskCenter();
+		queueTwoRemainderResponses(h2.bridge);
+		await h2.plugin.retryTaskCenterTask(taskId2);
+
+		assert.equal(h2.bridge.requests.length, 2, "原稿保护分支同样只按新策略发 2 个余段");
+		assert.equal(h2.textFiles.get(safe2.path), handEdited2, "手改原稿与自定义 frontmatter 必须 100% 保护");
+		const inspected2 = await svc2.inspect(audio2);
+		const candidate2 = inspected2.history.find((v) => v.kind === "candidate");
+		assert.ok(candidate2, "冲突新稿应落为可核对 candidate");
+		assert.match(candidate2.content, /0\.6\.7 受保护首段正文/);
+		assert.match(candidate2.content, /3\.5 新策略余段一正文/);
+		assert.match(candidate2.content, /3\.5 新策略余段二正文/);
+		assert.ok(qualityWarnings(candidate2.content).length >= 1, "candidate 不得丢失质量提示");
+	} finally {
+		if (originalWindow === undefined) {
+			Reflect.deleteProperty(globalThis, "window");
+		} else {
+			Object.defineProperty(globalThis, "window", { configurable: true, value: originalWindow });
+		}
+	}
+});
+
+test("0.6.8 真实路径 G：completionCost 双模型动态策略文案 + await remember() 异步窗口竞态绝不保存不当授权且绝不写出幽灵 running 任务", async () => {
+	// 1. completionCost(rows) 按单一模型策略解析器动态生成双模型批量补全提示，消除硬编码“逐文件确认 / 统一 15 分钟 / Gemini Transcribe 1”
+	for (const lang of ["zh", "en"] as const) {
+		const h1 = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			copyLanguage: lang
+		});
+		const cost1 = (h1.plugin as unknown as { completionCost(rows: unknown[]): string }).completionCost([]);
+		assert.match(cost1, /Gemini Transcribe 1/);
+		assert.match(cost1, /gemini-transcribe-1/);
+		if (lang === "zh") {
+			assert.match(cost1, /15 分钟[\s\S]*5 分钟[\s\S]*6 分钟/);
+			assert.match(cost1, /我已知晓，不再提醒/);
+			assert.match(cost1, /美国可用，中国大陆地区暂未开放/);
+			assert.match(cost1, /产品改进[\s\S]*人工审阅[\s\S]*付费/);
+			assert.doesNotMatch(cost1, /逐文件确认/);
+		} else {
+			assert.match(cost1, /15 minutes[\s\S]*5-minute[\s\S]*6 minutes/i);
+			assert.match(cost1, /I understand, don't remind me again/i);
+			assert.match(cost1, /Available in the US; not available in mainland China/i);
+			assert.doesNotMatch(cost1, /[\u4e00-\u9fff]/);
+		}
+
+		const h35 = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			copyLanguage: lang
+		});
+		const cost35 = (h35.plugin as unknown as { completionCost(rows: unknown[]): string }).completionCost([]);
+		assert.match(cost35, /Gemini 3\.5 Transcribe/);
+		assert.match(cost35, /gemini-3\.5-transcribe/);
+		assert.doesNotMatch(cost35, /Gemini Transcribe 1/);
+		if (lang === "zh") {
+			assert.match(cost35, /30 分钟[\s\S]*10 分钟[\s\S]*12 分钟/);
+			assert.doesNotMatch(cost35, /15 分钟|逐文件确认/);
+		} else {
+			assert.match(cost35, /30 minutes[\s\S]*10-minute[\s\S]*12 minutes/i);
+			assert.doesNotMatch(cost35, /15 minutes|[\u4e00-\u9fff]/);
+		}
+
+		// 未知模型拒绝误报有效策略
+		h35.plugin.settings.offlineTranscription.model = "gemini-unknown-invalid";
+		const costInvalid = (h35.plugin as unknown as { completionCost(rows: unknown[]): string }).completionCost([]);
+		assert.match(costInvalid, lang === "zh" ? /无效[\s\S]*阻止上传/ : /Invalid[\s\S]*block upload/i);
+	}
+
+	// 2. await remember() 异步摘要窗口内发生卸载 / 配置变更 / 密钥变更 / 来源变私密 / 音频变更：
+	//    既绝不保存不当授权，也绝不继续执行 taskCenter.upsertTask 写出幽灵 running 任务，且 0 POST
+	const asyncWindowMutations: Array<{
+		name: string;
+		mutate: (h: ReturnType<typeof createPluginHarness>, note: TFile, audio: TFile) => void;
+	}> = [
+		{ name: "unload-during-remember", mutate: (h) => { h.plugin.onunload(); } },
+		{ name: "model-changed-during-remember", mutate: (h) => { h.plugin.settings.offlineTranscription.model = GOOGLE_TRANSCRIBE_35_MODEL_ID; } },
+		{ name: "language-changed-during-remember", mutate: (h) => { h.plugin.settings.offlineTranscription.language = "en"; } },
+		{ name: "key-changed-during-remember", mutate: (h) => { h.secrets.set(getTranscriptionApiKeySecretId(GOOGLE_TRANSCRIBE_PROVIDER_ID), "rotated-in-remember-window"); } },
+		{ name: "source-became-private-during-remember", mutate: (h, note) => { h.textFiles.set(note.path, "---\necho_notes_private: true\n---\n![[audio/async-race.wav]]"); } },
+		{ name: "audio-modified-during-remember", mutate: (_h, _note, audio) => { audio.stat.mtime += 777; } }
+	];
+
+	const originalDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+	for (const scenario of asyncWindowMutations) {
+		const hRace = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			language: "zh",
+			useRealConfirmModal: true
+		});
+		const audio = hRace.addAudio("audio/async-race.wav");
+		const note = hRace.addMarkdown("notes/async-race.md", "![[audio/async-race.wav]]");
+
+		let injected = false;
+		const subtle = globalThis.crypto.subtle as { digest: typeof originalDigest };
+		const savedDigest = subtle.digest;
+		subtle.digest = (async (algorithm: AlgorithmIdentifier, data: BufferSource) => {
+			const digest = await originalDigest(algorithm, data);
+			if (!injected) {
+				injected = true;
+				scenario.mutate(hRace, note, audio);
+			}
+			return digest;
+		}) as typeof originalDigest;
+
+		try {
+			const modalsBefore = guardOpenedModals.length;
+			const p = (hRace.plugin as unknown as {
+				processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+			}).processAudioToTranscript(audio, note, { audioLinkPath: audio.path });
+			const modal = await waitForOpenedModal(modalsBefore);
+			modal.contentEl.findFirst((el) => el.getAttribute("data-google-remember-choice-checkbox") === "true")!.click();
+			modal.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")!.click();
+			const res = await p;
+			assert.equal(injected, true, `${scenario.name}: 必须真实命中 remember() 异步摘要窗口`);
+			assert.equal(res, null, `${scenario.name}: 异步窗口竞态必须中止流程`);
+			assert.equal(hRace.bridge.requests.length, 0, `${scenario.name}: 必须 0 POST`);
+			assert.equal(hRace.localStorageMap.size, 0, `${scenario.name}: 绝不得保存不当免提醒授权`);
+			assert.equal(
+				hRace.plugin.getTaskCenterTasks().length,
+				0,
+				`${scenario.name}: 绝不得写出幽灵 running 任务到 taskCenter`
+			);
+		} finally {
+			subtle.digest = savedDigest;
+		}
+	}
 });

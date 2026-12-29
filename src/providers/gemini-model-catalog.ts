@@ -23,17 +23,29 @@ export type GoogleTranscribeLanguage = (typeof GOOGLE_TRANSCRIBE_LANGUAGES)[numb
 export const GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS = 15 * 60;
 /** gemini-3.5-transcribe 文件模式官方单次上限为 30 分钟（1800s）。 */
 export const GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS = 30 * 60;
-/** 插件对两款模型统一沿用的保守单次直传上限：不超过 15 分钟（900s），并非 gemini-3.5-transcribe 的官方上限。 */
-export const GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS = 15 * 60;
-/** 兼容既有导出名，语义等同插件统一保守单次直传上限（900s）。 */
-export const GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS = GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS;
+/** gemini-transcribe-1 可直传单次上限（15 分钟 / 900s）。 */
+export const GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS = GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS;
+/** gemini-3.5-transcribe 可直传单次上限（30 分钟 / 1800s）。 */
+export const GOOGLE_TRANSCRIBE_35_DIRECT_MAX_SEGMENT_SECONDS = GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS;
+/** 兼容既有导出名，指向默认模型 gemini-transcribe-1 的 15 分钟（900s）直传上限，不再作为 gemini-3.5-transcribe 上限。 */
+export const GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS = GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS;
+/** 兼容既有导出名，语义等同默认模型 gemini-transcribe-1 单次直传上限（900s）。 */
+export const GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS = GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS;
 
-/** 长录音本地解码为 16 kHz mono WAV 时的切段软目标（300s / 5 分钟）。 */
+/** gemini-transcribe-1 长录音本地解码为 16 kHz mono WAV 时的切段软目标（300s / 5 分钟）。 */
 export const GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS = 5 * 60;
-/** 长录音本地 WAV 切段硬上限（360s / 6 分钟，含尾段强拆）。 */
+/** gemini-transcribe-1 长录音本地 WAV 切段硬上限（360s / 6 分钟，含尾段强拆）。 */
 export const GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS = 6 * 60;
-/** 长录音本地 WAV 单段内联 JSON 请求体积上限（16 MB；360s 16 kHz mono WAV 编码后约 15.36 MB）。 */
+/** gemini-transcribe-1 长录音本地 WAV 单段内联 JSON 请求体积上限（16 MB；360s 16 kHz mono WAV 编码后约 15.36 MB）。 */
 export const GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES = 16_000_000;
+
+/** gemini-3.5-transcribe 长录音本地解码为 16 kHz mono WAV 时的切段软目标（600s / 10 分钟）。 */
+export const GOOGLE_TRANSCRIBE_35_SOFT_TARGET_SEGMENT_SECONDS = 10 * 60;
+/** gemini-3.5-transcribe 长录音本地 WAV 切段硬上限（720s / 12 分钟，含尾段强拆）。 */
+export const GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_SEGMENT_SECONDS = 12 * 60;
+/** gemini-3.5-transcribe 长录音本地 WAV 单段内联 JSON 请求体积上限（32 MB；720s 16 kHz mono WAV 编码后约 30.72 MB）。 */
+export const GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES = 32_000_000;
+
 export const GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS = 30;
 
 /** Google 官方单次内联请求体硬限 100 MB（十进制 100,000,000 字节，含 Base64 与 JSON 包装）。 */
@@ -46,11 +58,60 @@ export const GOOGLE_TRANSCRIBE_RATE_LIMIT_URL = "https://aistudio.google.com/rat
 
 export type GoogleTranscribeCopyLanguage = "zh" | "en";
 
+export interface GoogleTranscribeModelPolicy {
+	readonly modelId: GoogleTranscribeModelId;
+	readonly directMaxDurationSeconds: number;
+	readonly directMaxDurationMinutes: 15 | 30;
+	readonly targetSegmentSeconds: number;
+	readonly targetSegmentMinutes: 5 | 10;
+	readonly maxSegmentSeconds: number;
+	readonly maxSegmentMinutes: 6 | 12;
+	readonly maxLocalSegmentJsonBytes: number;
+	readonly maxLocalSegmentJsonMegabytes: 16 | 32;
+	readonly minSegmentSeconds: number;
+	readonly maxInlineRequestBytes: number;
+	readonly maxSpeakers: number;
+}
+
+export const GOOGLE_TRANSCRIBE_MODEL_POLICIES: Readonly<
+	Record<GoogleTranscribeModelId, GoogleTranscribeModelPolicy>
+> = {
+	[GOOGLE_TRANSCRIBE_DEFAULT_MODEL]: {
+		modelId: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		directMaxDurationSeconds: GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS,
+		directMaxDurationMinutes: 15,
+		targetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+		targetSegmentMinutes: 5,
+		maxSegmentSeconds: GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+		maxSegmentMinutes: 6,
+		maxLocalSegmentJsonBytes: GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+		maxLocalSegmentJsonMegabytes: 16,
+		minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
+		maxInlineRequestBytes: GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
+		maxSpeakers: GOOGLE_TRANSCRIBE_MAX_SPEAKERS
+	},
+	[GOOGLE_TRANSCRIBE_35_MODEL_ID]: {
+		modelId: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+		directMaxDurationSeconds: GOOGLE_TRANSCRIBE_35_DIRECT_MAX_SEGMENT_SECONDS,
+		directMaxDurationMinutes: 30,
+		targetSegmentSeconds: GOOGLE_TRANSCRIBE_35_SOFT_TARGET_SEGMENT_SECONDS,
+		targetSegmentMinutes: 10,
+		maxSegmentSeconds: GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+		maxSegmentMinutes: 12,
+		maxLocalSegmentJsonBytes: GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+		maxLocalSegmentJsonMegabytes: 32,
+		minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
+		maxInlineRequestBytes: GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
+		maxSpeakers: GOOGLE_TRANSCRIBE_MAX_SPEAKERS
+	}
+};
+
 export interface GoogleTranscribeModelOption {
 	readonly id: GoogleTranscribeModelId;
 	readonly label: string;
 	readonly officialMaxDurationMinutes: 15 | 30;
 	readonly officialMaxDurationSeconds: number;
+	readonly policy: GoogleTranscribeModelPolicy;
 	readonly pricePrefix: Readonly<Record<GoogleTranscribeCopyLanguage, string>>;
 	readonly description: Readonly<Record<GoogleTranscribeCopyLanguage, string>>;
 }
@@ -61,6 +122,7 @@ export const GOOGLE_TRANSCRIBE_MODEL_OPTIONS: readonly GoogleTranscribeModelOpti
 		label: "Gemini Transcribe 1",
 		officialMaxDurationMinutes: 15,
 		officialMaxDurationSeconds: GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+		policy: GOOGLE_TRANSCRIBE_MODEL_POLICIES[GOOGLE_TRANSCRIBE_DEFAULT_MODEL],
 		pricePrefix: {
 			zh: "【有免费额度】",
 			en: "[Free tier]"
@@ -75,6 +137,7 @@ export const GOOGLE_TRANSCRIBE_MODEL_OPTIONS: readonly GoogleTranscribeModelOpti
 		label: "Gemini 3.5 Transcribe",
 		officialMaxDurationMinutes: 30,
 		officialMaxDurationSeconds: GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
+		policy: GOOGLE_TRANSCRIBE_MODEL_POLICIES[GOOGLE_TRANSCRIBE_35_MODEL_ID],
 		pricePrefix: {
 			zh: "【有免费额度】",
 			en: "[Free tier]"
@@ -101,6 +164,21 @@ export function normalizeGoogleTranscribeModel(value: unknown): GoogleTranscribe
 		}
 	}
 	return GOOGLE_TRANSCRIBE_DEFAULT_MODEL;
+}
+
+/** 严格按双模型白名单解析分段与直传策略；未知、空白包裹或非法模型返回 undefined，供协议/Provider/预览异常态严格判定。 */
+export function getGoogleTranscribeModelPolicy(
+	modelId: string | undefined
+): GoogleTranscribeModelPolicy | undefined {
+	if (typeof modelId === "string" && isGoogleTranscribeModelId(modelId)) {
+		return GOOGLE_TRANSCRIBE_MODEL_POLICIES[modelId];
+	}
+	return undefined;
+}
+
+/** UI/能力/设置默认文案兜底解析器：未指定或未知值回退默认模型策略，绝不用于外发请求白名单鉴权。 */
+export function resolveGoogleTranscribeModelPolicy(modelId: unknown): GoogleTranscribeModelPolicy {
+	return GOOGLE_TRANSCRIBE_MODEL_POLICIES[normalizeGoogleTranscribeModel(modelId)];
 }
 
 export function getGoogleTranscribeModelOption(modelId: string): GoogleTranscribeModelOption | undefined {

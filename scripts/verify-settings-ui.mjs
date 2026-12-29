@@ -5021,12 +5021,13 @@ async function verifyGoogleTranscribeSettings(page) {
 
 		const zhProviderDesc = await providerSettingEl.locator(".setting-item-description").textContent();
 		assert(
-			zhProviderDesc.includes("手动逐文件转写已有录音，每次外发前必须确认。") &&
+			zhProviderDesc.includes("手动转写已有录音；默认上传前提醒确认，不支持后台自动上传。") &&
+			!zhProviderDesc.includes("每次外发前必须确认") &&
 			!zhProviderDesc.includes("中国大陆") && !zhProviderDesc.includes("美国可用"),
-			`Google 中文服务商摘要不应重复地区原话：${zhProviderDesc}`
+			`Google 中文服务商摘要应更新且不重复地区原话：${zhProviderDesc}`
 		);
 
-		// 验证 Google 原生双模型下拉：无自定义项、全角价格前缀直连无空格、简短一句描述、切换保存生效。
+		// 验证 Google 原生双模型下拉：无自定义项、全角价格前缀直连无空格、动态分模型直传/分段策略、切换保存生效。
 		const modelSelect = modelSettingEl.locator('select[data-google-model-select="true"]');
 		await modelSelect.waitFor({ state: "visible" });
 		assert(!(await modelSelect.isDisabled()), "Google 转写模型应为可选原生下拉");
@@ -5044,8 +5045,20 @@ async function verifyGoogleTranscribeSettings(page) {
 		assert((await modelSelect.inputValue()) === "gemini-transcribe-1", "Google 默认选中模型必须为 gemini-transcribe-1");
 		const zhModelV1Desc = (await modelSettingEl.locator(".setting-item-description").textContent()).trim();
 		assert(
-			zhModelV1Desc === "gemini-transcribe-1 · 默认，支持逐字转写、词级时间戳和说话人分离。",
-			`gemini-transcribe-1 中文模型描述不匹配：${zhModelV1Desc}`
+			zhModelV1Desc.includes("gemini-transcribe-1") &&
+			zhModelV1Desc.includes("直传上限 15 分钟") &&
+			zhModelV1Desc.includes("约 5 分钟分段") &&
+			zhModelV1Desc.includes("最长 6 分钟"),
+			`gemini-transcribe-1 中文模型描述未动态展示 15/5/6 分钟策略：${zhModelV1Desc}`
+		);
+		const zhV1PolicyNotice = (await notice.locator('[data-google-policy-notice="true"]').textContent()).trim();
+		assert(
+			zhV1PolicyNotice.includes("gemini-transcribe-1") &&
+			zhV1PolicyNotice.includes("15 分钟") &&
+			zhV1PolicyNotice.includes("5 分钟") &&
+			zhV1PolicyNotice.includes("6 分钟") &&
+			zhV1PolicyNotice.includes("16 MB"),
+			`gemini-transcribe-1 中文说明框未展示 15/5/6/16MB 策略：${zhV1PolicyNotice}`
 		);
 
 		await modelSelect.selectOption("gemini-3.5-transcribe");
@@ -5055,8 +5068,11 @@ async function verifyGoogleTranscribeSettings(page) {
 		);
 		const zhModelV35Desc = (await modelSettingEl.locator(".setting-item-description").textContent()).trim();
 		assert(
-			zhModelV35Desc === "gemini-3.5-transcribe · 上一代文件转写模型，支持同样的时间戳和说话人分离。",
-			`gemini-3.5-transcribe 中文模型描述不匹配：${zhModelV35Desc}`
+			zhModelV35Desc.includes("gemini-3.5-transcribe") &&
+			zhModelV35Desc.includes("直传上限 30 分钟") &&
+			zhModelV35Desc.includes("约 10 分钟分段") &&
+			zhModelV35Desc.includes("最长 12 分钟"),
+			`gemini-3.5-transcribe 中文模型描述未动态展示 30/10/12 分钟策略：${zhModelV35Desc}`
 		);
 
 		const zhFirstNoticeItem = (await notice.locator("li").first().textContent()).trim();
@@ -5073,11 +5089,16 @@ async function verifyGoogleTranscribeSettings(page) {
 			"Free Tier",
 			"建议使用专用 Free Tier API Key",
 			"人工审阅",
-			"两款模型均支持最多 8 位说话人。超过 15 分钟或时长未知时，按约 5 分钟分段上传，每段最长 6 分钟，编号仅在段内有效。"
+			"gemini-3.5-transcribe",
+			"30 分钟",
+			"10 分钟",
+			"12 分钟",
+			"32 MB",
+			"8 位说话人"
 		]) {
 			assert(zhNoticeText.includes(expected), `Google 中文说明缺少关键文案：${expected}`);
 		}
-		assert(!/保证免费|一定免费|永不收费/.test(zhNoticeText), `Google 中文说明不应包含保障性免费承诺：${zhNoticeText}`);
+		assert(!/保证免费|一定免费|永不收费|超过 15 分钟/.test(zhNoticeText), `Google 3.5 中文说明包含保障性承诺或过期 15 分钟文案：${zhNoticeText}`);
 		const portalLinks = await notice.locator("a").evaluateAll((anchors) =>
 			anchors.map((a) => ({ href: a.getAttribute("href"), rel: a.getAttribute("rel") ?? "" }))
 		);
@@ -5196,9 +5217,14 @@ async function verifyGoogleTranscribeSettings(page) {
 				diagText.includes("未发现阻塞性问题") &&
 				diagText.includes("美国可用，中国大陆地区暂未开放") &&
 				diagText.includes("30 分钟") &&
-				diagText.includes("16 MB") &&
-				diagText.includes("不联网"),
-				`Google 本地自检文案不完整：${diagText}`
+				diagText.includes("10 分钟") &&
+				diagText.includes("12 分钟") &&
+				diagText.includes("32 MB") &&
+				diagText.includes("恢复上传提醒") &&
+				diagText.includes("不联网") &&
+				!diagText.includes("统一采用不超过 15 分钟") &&
+				!diagText.includes("每次上传需手动逐文件确认"),
+				`Google 本地自检文案不完整或含过期文案：${diagText}`
 			);
 			await page.keyboard.press("Escape");
 			await diagModal.waitFor({ state: "hidden" });
@@ -5329,16 +5355,17 @@ async function verifyGoogleTranscribeSettings(page) {
 		await page.waitForFunction((id) => window.app.plugins.plugins[id].settings.offlineTranscription.model === "gemini-3.5-transcribe", PLUGIN_ID);
 		await captureGoogleSettingsLayout("zh", "model35", narrowAndWideViewports, ["light"]);
 
-		// 切换到英文文案语言，校验英文双模型标签、简短描述、单处地区原话及两款选中态窄/宽屏截图。
+		// 验证英文文案语言：双模型标签、动态分模型描述、单处地区原话、恢复上传提醒入口及两款选中态窄/宽屏截图。
 		await setViewportMode(page, VIEWPORTS[0], "light");
 		await getActivePanel(page).getByRole("tab", { name: "输出规则", exact: true }).click();
 		await selectSettingOption(page, "文案语言", "en");
 		await getActivePanel(page).getByRole("tab", { name: "转写服务", exact: true }).click();
 		const enProviderDesc = await (await getActiveSetting(page, "服务商")).locator(".setting-item-description").textContent();
 		assert(
-			enProviderDesc.includes("Manually transcribes existing recordings with per-file confirmation before upload.") &&
+			enProviderDesc.includes("Manually transcribes existing recordings; prompts before upload by default and skips background automation.") &&
+			!enProviderDesc.includes("per-file confirmation before upload") &&
 			!enProviderDesc.includes("mainland China") && !enProviderDesc.includes("Available in the US"),
-			`Google 英文服务商摘要不应重复地区原话：${enProviderDesc}`
+			`Google 英文服务商摘要应更新且不重复地区原话：${enProviderDesc}`
 		);
 		const enModelSetting = await getActiveSetting(page, "转写模型");
 		const enModelSelect = enModelSetting.locator('select[data-google-model-select="true"]');
@@ -5354,8 +5381,11 @@ async function verifyGoogleTranscribeSettings(page) {
 		);
 		const enModelV35Desc = (await enModelSetting.locator(".setting-item-description").textContent()).trim();
 		assert(
-			enModelV35Desc === "gemini-3.5-transcribe · Previous file model with the same timestamps and speaker diarization.",
-			`gemini-3.5-transcribe 英文模型描述不匹配：${enModelV35Desc}`
+			enModelV35Desc.includes("gemini-3.5-transcribe") &&
+			enModelV35Desc.includes("Direct upload up to 30 min") &&
+			enModelV35Desc.includes("~10 min segments") &&
+			enModelV35Desc.includes("max 12 min"),
+			`gemini-3.5-transcribe 英文模型描述未动态展示 30/10/12 策略：${enModelV35Desc}`
 		);
 		const enNoticeEl = getActivePanel(page).locator('[data-google-transcribe-notice="true"]');
 		const enFirstNoticeItem = (await enNoticeEl.locator("li").first().textContent()).trim();
@@ -5373,11 +5403,22 @@ async function verifyGoogleTranscribeSettings(page) {
 			"Paid Tier",
 			"dedicated Free Tier API Key is recommended",
 			"reviewed by humans",
-			"Both models support up to 8 speakers. Audio over 15 minutes or of unknown duration is split into ~5-minute segments (up to 6 minutes each), and speaker numbers reset per segment."
+			"gemini-3.5-transcribe",
+			"30 minutes",
+			"10-minute",
+			"12 minutes",
+			"32 MB"
 		]) {
 			assert(enNoticeText.includes(expected), `Google 英文说明缺少关键文案：${expected}`);
 		}
-		assert(!/guaranteed free|always free/i.test(enNoticeText), `Google 英文说明不应包含保障性免费承诺：${enNoticeText}`);
+		assert(!/guaranteed free|always free|over 15 minutes/i.test(enNoticeText), `Google 3.5 英文说明包含保障性承诺或过期 15 分钟文案：${enNoticeText}`);
+		const enReminderSetting = getActivePanel(page).locator('[data-google-upload-reminder-setting="true"]');
+		await enReminderSetting.waitFor({ state: "visible" });
+		assert(
+			(await enReminderSetting.textContent()).includes("Restore upload reminders") &&
+			(await enReminderSetting.locator('[data-google-upload-reminder-status="remind"]').count()) === 1,
+			`Google 英文设置页缺少默认上传确认提醒状态与恢复按钮：${await enReminderSetting.textContent()}`
+		);
 		await captureGoogleSettingsLayout("en", "model35", narrowAndWideViewports, ["light"]);
 
 		await setViewportMode(page, VIEWPORTS[0], "light");
@@ -5385,8 +5426,11 @@ async function verifyGoogleTranscribeSettings(page) {
 		await page.waitForFunction((id) => window.app.plugins.plugins[id].settings.offlineTranscription.model === "gemini-transcribe-1", PLUGIN_ID);
 		const enModelV1Desc = (await (await getActiveSetting(page, "转写模型")).locator(".setting-item-description").textContent()).trim();
 		assert(
-			enModelV1Desc === "gemini-transcribe-1 · Default. Verbatim text, word timestamps, and speaker diarization.",
-			`gemini-transcribe-1 英文模型描述不匹配：${enModelV1Desc}`
+			enModelV1Desc.includes("gemini-transcribe-1") &&
+			enModelV1Desc.includes("Direct upload up to 15 min") &&
+			enModelV1Desc.includes("~5 min segments") &&
+			enModelV1Desc.includes("max 6 min"),
+			`gemini-transcribe-1 英文模型描述未动态展示 15/5/6 策略：${enModelV1Desc}`
 		);
 		await captureGoogleSettingsLayout("en", "", narrowAndWideViewports, ["light"]);
 
@@ -5420,8 +5464,13 @@ async function verifyGoogleTranscribeSettings(page) {
 				warningTitle: "完整风险与限制",
 				cancelLabel: "取消",
 				confirmLabel: "确认上传",
-				requiredDetails: ["中国大陆地区暂未开放", "人工审阅", "AI 分析", "30 分钟"],
-				retryKeywords: ["仅本次文件", "HTTP 503", "最多额外 2 次", "默认关闭", "不保存到设置", "配额", "付费"]
+				requiredDetailsByModel: {
+					"gemini-transcribe-1": ["中国大陆地区暂未开放", "人工审阅", "AI 分析", "15 分钟", "5 分钟", "6 分钟", "16 MB"],
+					"gemini-3.5-transcribe": ["中国大陆地区暂未开放", "人工审阅", "AI 分析", "30 分钟", "10 分钟", "12 分钟", "32 MB"]
+				},
+				retryKeywords: ["仅本次文件", "HTTP 503", "最多额外 2 次", "默认关闭", "不保存到设置", "配额", "付费"],
+				rememberLabel: "我已知晓，不再提醒",
+				rememberKeywords: ["手动", "自动上传", "重发", "恢复提醒"]
 			},
 			en: {
 				title: "Confirm audio upload to Google",
@@ -5429,14 +5478,24 @@ async function verifyGoogleTranscribeSettings(page) {
 				warningTitle: "Risk and limit details",
 				cancelLabel: "Cancel",
 				confirmLabel: "Confirm upload",
-				requiredDetails: ["mainland China", "human review", "AI analysis", "30 min"],
-				retryKeywords: ["This file only", "HTTP 503", "2 extra", "Off by default", "never saved", "quota", "paid"]
+				requiredDetailsByModel: {
+					"gemini-transcribe-1": ["mainland China", "human review", "AI analysis", "15 min", "5 min", "6 min", "16 MB"],
+					"gemini-3.5-transcribe": ["mainland China", "human review", "AI analysis", "30 min", "10 min", "12 min", "32 MB"]
+				},
+				retryKeywords: ["This file only", "HTTP 503", "2 extra", "Off by default", "never saved", "quota", "paid"],
+				rememberLabel: "I understand, don't remind me again",
+				rememberKeywords: ["manual", "auto-upload", "retries", "Restore reminders"]
 			}
 		};
 
-		const captureUploadPreview = async (langTag, modelId, viewport, cancelViaKeyboard, toggleCheckboxBeforeCancel) => {
+		const fullWindowShotDir068 = process.env.ECHO_NOTES_GOOGLE_068_SCREENSHOT_DIR
+			? path.resolve(process.env.ECHO_NOTES_GOOGLE_068_SCREENSHOT_DIR)
+			: OUTPUT_DIR;
+		await mkdir(fullWindowShotDir068, { recursive: true });
+
+		const captureUploadPreview = async (langTag, modelId, viewport, cancelViaKeyboard, toggleCheckboxBeforeCancel, theme = "light") => {
 			const copy = expectedModalCopy[langTag];
-			await setViewportMode(page, viewport, "light");
+			await setViewportMode(page, viewport, theme);
 			await waitForNoticesToClear();
 			await page.evaluate(async ({ id, lang, model }) => {
 				window.__echoGoogleUploadFetchCount = 0;
@@ -5483,6 +5542,19 @@ async function verifyGoogleTranscribeSettings(page) {
 					assert(retryBoxText.includes(kw), `上传预览 503 重试说明缺少关键词「${kw}」（${langTag}）：${retryBoxText}`);
 				}
 
+				// 校验 0.6.8「我已知晓，不再提醒」checkbox：位于操作区靠近确认按钮、默认不勾选、精简文案且独立于 503。
+				const rememberBox = modal.locator(".echo-notes-upload-confirm-actions .echo-notes-upload-confirm-remember-option");
+				await rememberBox.waitFor({ state: "visible" });
+				const rememberCheckbox = rememberBox.locator('input[type="checkbox"][data-google-remember-choice-checkbox="true"]');
+				assert((await rememberCheckbox.count()) === 1, `上传预览弹窗缺少“我已知晓，不再提醒” checkbox（${langTag}）`);
+				assert(!(await rememberCheckbox.isChecked()), `“我已知晓，不再提醒” checkbox 必须默认不勾选（${langTag}/${viewport.name}）`);
+				const rememberTitle = (await rememberBox.locator(".echo-notes-upload-confirm-remember-title").textContent()).trim();
+				const rememberDesc = (await rememberBox.locator(".echo-notes-upload-confirm-remember-desc").textContent()).trim();
+				assert(rememberTitle === copy.rememberLabel, `“我已知晓，不再提醒”标题不匹配（${langTag}）：${rememberTitle}`);
+				for (const kw of copy.rememberKeywords) {
+					assert(rememberDesc.toLowerCase().includes(kw.toLowerCase()), `记住选择精简说明缺少关键词「${kw}」（${langTag}）：${rememberDesc}`);
+				}
+
 				const previewText = await modal.textContent();
 				assert(
 					previewText.includes("Google AI Studio") &&
@@ -5492,8 +5564,8 @@ async function verifyGoogleTranscribeSettings(page) {
 					previewText.includes(modelId),
 					`上传预览弹窗缺少 Google AI Studio 目的地或模型 ${modelId}（${langTag}）：${previewText}`
 				);
-				for (const fragment of copy.requiredDetails) {
-					assert(previewText.includes(fragment), `上传预览弹窗缺少风险明细（${langTag}）：${fragment}`);
+				for (const fragment of copy.requiredDetailsByModel[modelId]) {
+					assert(previewText.includes(fragment), `上传预览弹窗缺少模型 ${modelId} 明细（${langTag}）：${fragment}`);
 				}
 				if (langTag === "en") {
 					assert(!/[\u4e00-\u9fff]/.test(previewText), `英文上传预览弹窗存在未翻译的中文残留：${previewText}`);
@@ -5519,12 +5591,12 @@ async function verifyGoogleTranscribeSettings(page) {
 					topMetrics.leadVisibleInInitialViewport,
 					`上传预览弹窗首屏可见性、溢出或通知遮挡校验失败 ${langTag}/${viewport.name}：${JSON.stringify(topMetrics)}`
 				);
-				const topFileName = `google-transcribe-upload-preview-${langTag}-${viewport.name}-light.png`;
+				const topFileName = `google-transcribe-upload-preview-${langTag}-${viewport.name}-${theme}.png`;
 				const topAbsPath = path.join(OUTPUT_DIR, topFileName);
 				await modal.screenshot({ path: topAbsPath });
-				screenshots.push({ kind: `upload-preview-${langTag}-top`, viewport: viewport.name, theme: "light", fileName: topFileName, absPath: topAbsPath });
+				screenshots.push({ kind: `upload-preview-${langTag}-top`, viewport: viewport.name, theme, fileName: topFileName, absPath: topAbsPath });
 
-				// 滚动到底部，校验 503 checkbox 与底部操作按钮均可见且无溢出，再截默认未勾选态截图。
+				// 滚动到底部，校验 503 checkbox、记住选择 checkbox 与底部操作按钮均可见且无溢出，并留存整窗截图。
 				await modal.evaluate((el) => {
 					const content = el.querySelector(".modal-content");
 					if (content) content.scrollTop = content.scrollHeight;
@@ -5537,8 +5609,10 @@ async function verifyGoogleTranscribeSettings(page) {
 					const buttons = [...el.querySelectorAll("button")];
 					const cancel = buttons.find((b) => b.textContent?.trim() === labels.cancelLabel);
 					const confirm = buttons.find((b) => b.textContent?.trim() === labels.confirmLabel);
-					const checkbox = el.querySelector('input[type="checkbox"][data-google-503-retry-checkbox="true"]');
+					const retryCheckboxEl = el.querySelector('input[type="checkbox"][data-google-503-retry-checkbox="true"]');
+					const rememberCheckboxEl = el.querySelector('input[type="checkbox"][data-google-remember-choice-checkbox="true"]');
 					const retryContainer = el.querySelector(".echo-notes-upload-confirm-retry-option");
+					const rememberContainer = el.querySelector(".echo-notes-upload-confirm-remember-option");
 					const inView = (node) => {
 						if (!node) return false;
 						const rect = node.getBoundingClientRect();
@@ -5550,29 +5624,42 @@ async function verifyGoogleTranscribeSettings(page) {
 						activeToastCount: document.querySelectorAll(".notice").length,
 						cancelVisible: inView(cancel),
 						confirmVisible: inView(confirm),
-						checkboxVisible: inView(checkbox),
-						checkboxChecked: Boolean(checkbox?.checked),
-						retryOverflow: retryContainer ? retryContainer.scrollWidth - retryContainer.clientWidth : Number.POSITIVE_INFINITY
+						retryCheckboxVisible: inView(retryCheckboxEl),
+						retryCheckboxChecked: Boolean(retryCheckboxEl?.checked),
+						rememberCheckboxVisible: inView(rememberCheckboxEl),
+						rememberCheckboxChecked: Boolean(rememberCheckboxEl?.checked),
+						retryOverflow: retryContainer ? retryContainer.scrollWidth - retryContainer.clientWidth : Number.POSITIVE_INFINITY,
+						rememberOverflow: rememberContainer ? rememberContainer.scrollWidth - rememberContainer.clientWidth : Number.POSITIVE_INFINITY,
+						rememberAboveButtons: Boolean(
+							rememberContainer && confirm &&
+							rememberContainer.getBoundingClientRect().bottom <= confirm.getBoundingClientRect().top + 4
+						)
 					};
 				}, { cancelLabel: copy.cancelLabel, confirmLabel: copy.confirmLabel });
 				assert(
 					bottomMetrics.activeToastCount === 0 &&
 					bottomMetrics.cancelVisible &&
 					bottomMetrics.confirmVisible &&
-					bottomMetrics.checkboxVisible &&
-					!bottomMetrics.checkboxChecked &&
-					bottomMetrics.retryOverflow <= 1,
-					`上传预览弹窗底部按钮或 503 重试 checkbox 校验失败 ${langTag}/${viewport.name}：${JSON.stringify(bottomMetrics)}`
+					bottomMetrics.retryCheckboxVisible &&
+					!bottomMetrics.retryCheckboxChecked &&
+					bottomMetrics.rememberCheckboxVisible &&
+					!bottomMetrics.rememberCheckboxChecked &&
+					bottomMetrics.retryOverflow <= 1 &&
+					bottomMetrics.rememberOverflow <= 1 &&
+					bottomMetrics.rememberAboveButtons,
+					`上传预览弹窗底部按钮、503 或记住选择 checkbox 校验失败 ${langTag}/${viewport.name}/${theme}：${JSON.stringify(bottomMetrics)}`
 				);
-				const actionsFileName = `google-transcribe-upload-preview-${langTag}-${viewport.name}-actions-light.png`;
-				const actionsAbsPath = path.join(OUTPUT_DIR, actionsFileName);
-				await modal.screenshot({ path: actionsAbsPath });
-				screenshots.push({ kind: `upload-preview-${langTag}-actions`, viewport: viewport.name, theme: "light", fileName: actionsFileName, absPath: actionsAbsPath });
+				const actionsFileName = `google-transcribe-upload-preview-${langTag}-${viewport.name}-actions-${theme}.png`;
+				const actionsAbsPath = path.join(fullWindowShotDir068, actionsFileName);
+				await page.screenshot({ path: actionsAbsPath, fullPage: false });
+				screenshots.push({ kind: `upload-preview-${langTag}-actions-fullwindow`, viewport: viewport.name, theme, fileName: actionsFileName, absPath: actionsAbsPath });
 
 				if (toggleCheckboxBeforeCancel) {
-					// 模拟本次临时勾选后取消，验证绝不持久化到设置或下一次弹窗。
+					// 模拟本次临时勾选两个复选框后取消，验证两个复选框互相独立且取消后绝不持久化。
 					await retryCheckbox.check();
-					assert(await retryCheckbox.isChecked(), "原生 503 重试 checkbox 应支持本次勾选");
+					assert((await retryCheckbox.isChecked()) && !(await rememberCheckbox.isChecked()), "勾选 503 重试不得联动勾选记住选择");
+					await rememberCheckbox.check();
+					assert((await retryCheckbox.isChecked()) && (await rememberCheckbox.isChecked()), "记住选择 checkbox 应支持独立勾选");
 				}
 
 				if (cancelViaKeyboard) {
@@ -5584,16 +5671,18 @@ async function verifyGoogleTranscribeSettings(page) {
 				const outcome = await page.evaluate(async (id) => {
 					const plugin = window.app.plugins.plugins[id];
 					const persisted = JSON.stringify(await plugin.loadData());
+					const reminderStatus = await Promise.resolve(plugin.getGoogleUploadReminderStatus());
 					return {
 						resolved: await window.__echoGooglePreviewResult,
 						fetchCount: window.__echoGoogleUploadFetchCount,
 						transcriptCreated: Boolean(window.app.vault.getAbstractFileByPath("google-transcribe-preview-test/google-transcribe-preview-test.transcript.md")),
-						persistedRetryFlag: /allowGoogle503Retry|retryOn503/i.test(persisted)
+						persistedRetryFlag: /allowGoogle503Retry|retryOn503/i.test(persisted),
+						reminderSuppressed: reminderStatus.suppressed
 					};
 				}, PLUGIN_ID);
 				assert(
-					outcome.resolved === null && outcome.fetchCount === 0 && !outcome.transcriptCreated && !outcome.persistedRetryFlag,
-					`取消上传预览后不得外发、生成转写稿或持久化 503 重试（${langTag}/${viewport.name}）：${JSON.stringify(outcome)}`
+					outcome.resolved === null && outcome.fetchCount === 0 && !outcome.transcriptCreated && !outcome.persistedRetryFlag && !outcome.reminderSuppressed,
+					`取消上传预览后不得外发、生成转写稿、持久化 503 重试或保存记住选择（${langTag}/${viewport.name}）：${JSON.stringify(outcome)}`
 				);
 			} finally {
 				await page.evaluate(() => {
@@ -5604,11 +5693,184 @@ async function verifyGoogleTranscribeSettings(page) {
 			}
 		};
 
-		// 首次中文 1280px 勾选后取消，随后的 375px / 英文 1280px / 375px 均断言默认恢复未勾选（证明不持久化）。
-		await captureUploadPreview("zh", "gemini-3.5-transcribe", VIEWPORTS[0], true, true);
-		await captureUploadPreview("zh", "gemini-3.5-transcribe", VIEWPORTS[2], false, false);
-		await captureUploadPreview("en", "gemini-transcribe-1", VIEWPORTS[0], false, true);
-		await captureUploadPreview("en", "gemini-transcribe-1", VIEWPORTS[2], true, false);
+		// 覆盖中英文、3.5 与 1、1280/375、深浅主题，验证取消/Esc 绝不持久化记住选择或 503 重试。
+		await captureUploadPreview("zh", "gemini-3.5-transcribe", VIEWPORTS[0], true, true, "light");
+		await captureUploadPreview("zh", "gemini-3.5-transcribe", VIEWPORTS[2], false, false, "dark");
+		await captureUploadPreview("en", "gemini-transcribe-1", VIEWPORTS[0], false, true, "light");
+		await captureUploadPreview("en", "gemini-transcribe-1", VIEWPORTS[2], true, false, "light");
+
+		// 第 3.5 类（0.6.8 新增）：在隔离 Obsidian 中端到端验证设置页“上传确认提醒”记住状态、自动化页签零矛盾、键盘恢复与存储失败未持久化反馈（零网络请求）。
+		await page.evaluate(async (id) => {
+			const plugin = window.app.plugins.plugins[id];
+			plugin.settings.copyLanguage = "zh";
+			plugin.settings.offlineTranscription = {
+				provider: "google-transcribe",
+				baseUrl: "https://generativelanguage.googleapis.com",
+				model: "gemini-3.5-transcribe",
+				language: "auto"
+			};
+			plugin.settings.confirmBeforeTranscription = false;
+			await plugin.saveSettings();
+			// 在弹窗确认与 remember() 落盘之后、读取音频与网络请求之前阻断，并加 fetch 守卫确保 0 外部请求。
+			window.__echoGoogle068FetchCount = 0;
+			window.__echoGoogle068OrigFetch = window.fetch;
+			window.fetch = () => {
+				window.__echoGoogle068FetchCount += 1;
+				return Promise.reject(new Error("NETWORK_FORBIDDEN_IN_ISOLATED_UI_TEST"));
+			};
+			window.__echoGoogle068OrigReadBinary = window.app.vault.readBinary.bind(window.app.vault);
+			window.app.vault.readBinary = async () => {
+				throw new Error("ISOLATED_UI_STUB_STOP_BEFORE_NETWORK");
+			};
+			const { audio, note } = window.__echoGooglePreview;
+			window.__echoGoogleRememberFlowResult = plugin.processAudioToTranscript(audio, note, {
+				forceTranscription: true,
+				audioLinkPath: audio.name
+			}).catch(() => null);
+		}, PLUGIN_ID);
+		try {
+			const confirmModal = page.locator(".modal").filter({ has: page.locator(".echo-notes-upload-confirm-modal") });
+			await confirmModal.waitFor({ state: "visible" });
+			const rememberCheckbox = confirmModal.locator('input[type="checkbox"][data-google-remember-choice-checkbox="true"]');
+			await rememberCheckbox.check();
+			await confirmModal.getByRole("button", { name: "确认上传", exact: true }).click();
+			await confirmModal.waitFor({ state: "hidden" });
+			await page.evaluate(async () => {
+				await window.__echoGoogleRememberFlowResult;
+			});
+			assert((await page.evaluate(() => window.__echoGoogle068FetchCount)) === 0, "0.6.8 记住选择端到端 UI 验证不得发起任何外部请求");
+
+			// 打开设置页验证「转写服务」显示已记住免提醒 + 恢复按钮启用，并截整窗图（1280 浅色、554 窄面板深色、375 移动端浅色、英文 1280 浅色）。
+			await openSettings(page);
+			await page.evaluate((id) => {
+				window.app.plugins.plugins[id].settingTab.showDestination("transcription-service");
+			}, PLUGIN_ID);
+			const reminderSetting = getActivePanel(page).locator('[data-google-upload-reminder-setting="true"]');
+			await reminderSetting.waitFor({ state: "visible" });
+			await page.waitForFunction(
+				() => Boolean(document.querySelector('[data-google-upload-reminder-status="suppressed"]')),
+				undefined,
+				{ timeout: 5_000 }
+			);
+			const restoreBtn = reminderSetting.locator('[data-google-restore-reminder-button="true"]');
+			assert(!(await restoreBtn.isDisabled()), "已记住本机免提醒时，“恢复上传提醒”按钮必须启用");
+
+			// 校验「自动化与日志」消除自相矛盾：已记住免提醒时，“手动转写前确认上传”显示关闭且禁用，且全局 confirmBeforeTranscription 原值仍为 false。
+			await getActivePanel(page).getByRole("tab", { name: "自动化与日志", exact: true }).click();
+			const suppressedConfirmSetting = await getActiveSetting(page, "手动转写前确认上传");
+			const suppressedConfirmToggle = suppressedConfirmSetting.locator(".checkbox-container");
+			const suppressedToggleState = {
+				enabled: await suppressedConfirmToggle.evaluate((el) => el.classList.contains("is-enabled")),
+				disabled: await suppressedConfirmToggle.evaluate((el) => el.classList.contains("is-disabled")),
+				desc: (await suppressedConfirmSetting.locator(".setting-item-description").textContent()).trim(),
+				persistedGlobalConfirm: await page.evaluate((id) => window.app.plugins.plugins[id].settings.confirmBeforeTranscription, PLUGIN_ID)
+			};
+			assert(
+				!suppressedToggleState.enabled && suppressedToggleState.disabled &&
+				suppressedToggleState.persistedGlobalConfirm === false &&
+				suppressedToggleState.desc.includes("记住免提醒") &&
+				suppressedToggleState.desc.includes("恢复上传提醒"),
+				`已记住免提醒时自动化页签确认开关与设置页状态矛盾或篡改了全局设置：${JSON.stringify(suppressedToggleState)}`
+			);
+
+			await getActivePanel(page).getByRole("tab", { name: "转写服务", exact: true }).click();
+			await page.waitForFunction(() => Boolean(document.querySelector('[data-google-upload-reminder-status="suppressed"]')));
+
+			const captureFullWindowSettings068 = async (tag, viewport, theme) => {
+				await setViewportMode(page, viewport, theme);
+				const fixture = viewport.panelWidth ? await page.addStyleTag({ content: `
+					.modal.mod-settings { width: 900px !important; }
+					.echo-notes-settings-shell { width: 596px !important; max-width: none !important; }
+				` }) : null;
+				try {
+					await reminderSetting.scrollIntoViewIfNeeded();
+					await clearHoverTooltips();
+					await waitForNoticesToClear();
+					const overflow = await getActivePanel(page).evaluate((panel) => ({
+						panelOverflow: panel.scrollWidth - panel.clientWidth,
+						documentOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth
+					}));
+					assert(overflow.panelOverflow <= 1 && overflow.documentOverflow <= 1, `0.6.8 设置页提醒区溢出 ${tag}：${JSON.stringify(overflow)}`);
+					const fileName = `google-transcribe-068-settings-${tag}-${viewport.name}-${theme}.png`;
+					const absPath = path.join(fullWindowShotDir068, fileName);
+					await page.screenshot({ path: absPath, fullPage: false });
+					screenshots.push({ kind: `settings-068-${tag}`, viewport: viewport.name, theme, fileName, absPath });
+				} finally {
+					if (fixture) await fixture.evaluate((el) => el.remove());
+				}
+			};
+			await captureFullWindowSettings068("suppressed-zh", VIEWPORTS[0], "light");
+			await captureFullWindowSettings068("suppressed-zh", { ...VIEWPORTS[0], name: "panel-554", panelWidth: 554 }, "dark");
+			await captureFullWindowSettings068("suppressed-zh", VIEWPORTS[2], "light");
+
+			// 注入 localStorage 写失败，验证点击“恢复上传提醒”明确显示未持久化失败态与 Notice，不伪造成功。
+			await setViewportMode(page, VIEWPORTS[0], "light");
+			await page.evaluate(() => {
+				window.__echoGoogleOrigSaveLocalStorage = window.app.saveLocalStorage.bind(window.app);
+				window.app.saveLocalStorage = () => {
+					throw new Error("Simulated storage quota failure");
+				};
+			});
+			try {
+				await restoreBtn.click();
+				await page.waitForFunction(
+					() => Boolean(document.querySelector('[data-google-upload-reminder-status="reset_not_persisted"]')),
+					undefined,
+					{ timeout: 5_000 }
+				);
+				const failedStatusText = (await reminderSetting.textContent()).trim();
+				assert(
+					failedStatusText.includes("未持久化") && !(await restoreBtn.isDisabled()),
+					`存储清除失败必须明确提示未持久化并保持按钮可重试：${failedStatusText}`
+				);
+			} finally {
+				await page.evaluate(() => {
+					if (window.__echoGoogleOrigSaveLocalStorage) {
+						window.app.saveLocalStorage = window.__echoGoogleOrigSaveLocalStorage;
+						delete window.__echoGoogleOrigSaveLocalStorage;
+					}
+				});
+			}
+
+			// 键盘 Focus + Enter 触发恢复上传提醒，验证状态立即切回默认提醒且按钮禁用，自动化页签同步恢复开启且禁用。
+			await restoreBtn.focus();
+			await page.keyboard.press("Enter");
+			await page.waitForFunction(
+				() => Boolean(document.querySelector('[data-google-upload-reminder-status="remind"]')),
+				undefined,
+				{ timeout: 5_000 }
+			);
+			assert(await restoreBtn.isDisabled(), "恢复上传提醒后无残留记录时按钮应置为禁用");
+			await getActivePanel(page).getByRole("tab", { name: "自动化与日志", exact: true }).click();
+			const restoredConfirmToggle = (await getActiveSetting(page, "手动转写前确认上传")).locator(".checkbox-container");
+			assert(
+				(await restoredConfirmToggle.evaluate((el) => el.classList.contains("is-enabled"))) &&
+				(await restoredConfirmToggle.evaluate((el) => el.classList.contains("is-disabled"))),
+				"恢复上传提醒后自动化页签确认开关应同步切回开启且禁用状态"
+			);
+
+			// 切英文再验证恢复态设置页整窗截图（1280px 浅色）
+			await getActivePanel(page).getByRole("tab", { name: "输出规则", exact: true }).click();
+			await selectSettingOption(page, "文案语言", "en");
+			await getActivePanel(page).getByRole("tab", { name: "转写服务", exact: true }).click();
+			await captureFullWindowSettings068("restored-en", VIEWPORTS[0], "light");
+		} finally {
+			await page.evaluate(async (id) => {
+				const plugin = window.app.plugins.plugins[id];
+				if (window.__echoGoogle068OrigReadBinary) {
+					window.app.vault.readBinary = window.__echoGoogle068OrigReadBinary;
+					delete window.__echoGoogle068OrigReadBinary;
+				}
+				if (window.__echoGoogle068OrigFetch) {
+					window.fetch = window.__echoGoogle068OrigFetch;
+					delete window.__echoGoogle068OrigFetch;
+				}
+				delete window.__echoGoogle068FetchCount;
+				delete window.__echoGoogleRememberFlowResult;
+				await Promise.resolve(plugin.resetGoogleUploadReminder());
+				window.app.setting.close();
+			}, PLUGIN_ID);
+		}
 
 		// 第 4 类：任务中心 503 失败任务卡（纯合成数据，覆盖 0.6.5 双语 503 卡 + 0.6.4 中文旧失败卡首屏直达，均使用真实终态且无 tooltip 遮挡）。
 		await page.evaluate(async (id) => {
@@ -6432,6 +6694,7 @@ async function verifyGoogleTranscribeSettings(page) {
 				window.app.secretStorage.setSecret(secretId, snapshot.secrets[index] ?? "");
 			}
 			const plugin = window.app.plugins.plugins[id];
+			await Promise.resolve(plugin.resetGoogleUploadReminder?.()).catch(() => undefined);
 			plugin.diagnostics.restore(JSON.parse(snapshot.diagnostics));
 			plugin.taskCenter.restoreTasks(JSON.parse(snapshot.tasks));
 			plugin.settings = JSON.parse(snapshot.settings);

@@ -1,5 +1,8 @@
 import {
 	createAudioSegmentRanges,
+	LONG_AUDIO_SILENCE_RMS_THRESHOLD,
+	LONG_AUDIO_SILENCE_SEARCH_SECONDS,
+	LONG_AUDIO_SILENCE_WINDOW_SECONDS,
 	splitWavAudioSegment,
 	WAV_SEGMENT_MIME_TYPE,
 	type WavAudioSegment
@@ -8,9 +11,15 @@ import { sanitizeSensitiveText } from "../security/redaction";
 import {
 	buildGoogleTranscribeApiPath,
 	buildGoogleTranscribeEndpoint,
+	getGoogleTranscribeModelPolicy,
+	GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_35_MODEL_ID,
 	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_SOFT_TARGET_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_BASE_URL,
 	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
@@ -24,13 +33,16 @@ import {
 	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MODEL,
 	GOOGLE_TRANSCRIBE_MODEL_IDS,
+	GOOGLE_TRANSCRIBE_MODEL_POLICIES,
 	GOOGLE_TRANSCRIBE_MODELS,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
 	isGoogleTranscribeModel,
 	isGoogleTranscribeModelId,
+	resolveGoogleTranscribeModelPolicy,
 	type GoogleTranscribeLanguage,
-	type GoogleTranscribeModelId
+	type GoogleTranscribeModelId,
+	type GoogleTranscribeModelPolicy
 } from "./gemini-model-catalog";
 import {
 	formatGoogleTranscribeControlledErrorMessage,
@@ -57,9 +69,15 @@ import {
 export {
 	buildGoogleTranscribeApiPath,
 	buildGoogleTranscribeEndpoint,
+	getGoogleTranscribeModelPolicy,
+	GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_35_MODEL_ID,
 	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_SOFT_TARGET_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_BASE_URL,
 	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
@@ -74,12 +92,15 @@ export {
 	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MODEL,
 	GOOGLE_TRANSCRIBE_MODEL_IDS,
+	GOOGLE_TRANSCRIBE_MODEL_POLICIES,
 	GOOGLE_TRANSCRIBE_MODELS,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
 	isGoogleTranscribeModel,
 	isGoogleTranscribeModelId,
-	type GoogleTranscribeModelId
+	resolveGoogleTranscribeModelPolicy,
+	type GoogleTranscribeModelId,
+	type GoogleTranscribeModelPolicy
 };
 
 export const GOOGLE_TRANSCRIBE_API_PATH = buildGoogleTranscribeApiPath(GOOGLE_TRANSCRIBE_DEFAULT_MODEL);
@@ -200,6 +221,8 @@ export interface GeminiParsedSegmentResult {
 }
 
 export interface ParseGeminiResponseOptions {
+	model?: GoogleTranscribeModelId;
+	maxSegmentSeconds?: number;
 	segmentOffsetSeconds?: number;
 	segmentDurationSeconds?: number;
 	traceId?: string;
@@ -208,6 +231,7 @@ export interface ParseGeminiResponseOptions {
 }
 
 export interface EnforceGeminiChunkLimitsOptions {
+	model?: GoogleTranscribeModelId;
 	language: GoogleTranscribeLanguage;
 	maxSegmentSeconds?: number;
 	maxRequestJsonBytes?: number;
@@ -217,6 +241,7 @@ export interface EnforceGeminiChunkLimitsOptions {
 }
 
 export interface RebaseGeminiChunksOptions {
+	model?: GoogleTranscribeModelId;
 	language: GoogleTranscribeLanguage;
 	targetSegmentSeconds?: number;
 	minSegmentSeconds?: number;
@@ -224,6 +249,11 @@ export interface RebaseGeminiChunksOptions {
 	maxRequestJsonBytes?: number;
 	splitSegment?: (segment: WavAudioSegment) => WavAudioSegment[];
 	errorDetails?: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>;
+}
+
+export interface SanitizeGeminiResumeSegmentsOptions {
+	model?: GoogleTranscribeModelId;
+	maxSegmentSeconds?: number;
 }
 
 export interface ParsedRetryAfter {
@@ -604,7 +634,8 @@ export function isRetryableGemini503Failure(status: number, error: Transcription
 
 /**
  * 强制校验并二次切分所有本地 WAV 分段（显式覆盖尾段合并或静音浮动产生的最后一段），
- * 默认执行本地切段硬上限 360 秒且单段内联 JSON 严格低于 16 MB，同时永不突破官方 900s / 100 MB 硬限。
+ * 依据单一模型策略解析器执行分模型上限（Transcribe 1: 360s/<16 MB；3.5: 720s/<32 MB），
+ * 且永不突破对应模型直传上限（900s/1800s）与官方 100 MB 单次内联 JSON 硬限。
  */
 export function enforceGeminiChunkLimits(
 	chunks: WavAudioSegment[],
@@ -621,13 +652,14 @@ export function enforceGeminiChunkLimits(
 		);
 	}
 
+	const modelPolicy = resolveProtocolModelPolicy(options.model, errorDetails);
 	const maxSegmentSeconds = Math.min(
-		options.maxSegmentSeconds ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
-		GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS
+		options.maxSegmentSeconds ?? modelPolicy.maxSegmentSeconds,
+		modelPolicy.directMaxDurationSeconds
 	);
 	const maxRequestJsonBytes = Math.min(
-		options.maxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
-		GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES
+		options.maxRequestJsonBytes ?? modelPolicy.maxLocalSegmentJsonBytes,
+		modelPolicy.maxInlineRequestBytes
 	);
 	const expectedStartBase = options.expectedStartSeconds ?? 0;
 	const splitSegment = options.splitSegment ?? splitWavAudioSegment;
@@ -782,6 +814,7 @@ export function rebaseGeminiChunksAfterResumePrefix(
 	}
 
 	const errorDetails = options.errorDetails ?? {};
+	const modelPolicy = resolveProtocolModelPolicy(options.model, errorDetails);
 	const releaseChunks = (chunks: readonly WavAudioSegment[]): void => {
 		for (const chunk of chunks) {
 			chunk.audioBuffer = new ArrayBuffer(0);
@@ -816,7 +849,9 @@ export function rebaseGeminiChunksAfterResumePrefix(
 	}
 	const totalDuration = expectedStart;
 
-	const validPrefix = sanitizeGeminiResumeSegments(rawResumeSegments);
+	const validPrefix = sanitizeGeminiResumeSegments(rawResumeSegments, {
+		model: modelPolicy.modelId
+	});
 	if (validPrefix.length !== rawResumeSegments.length) {
 		throw buildUnsafeResumeError();
 	}
@@ -894,10 +929,14 @@ export function rebaseGeminiChunksAfterResumePrefix(
 	}
 
 	const remainingDuration = totalDuration - resumeEnd;
-	const relativeRanges = createAudioSegmentRanges(remainingDuration, {
-		targetSegmentSeconds: options.targetSegmentSeconds ?? GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
-		minSegmentSeconds: options.minSegmentSeconds ?? GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS
-	});
+	const relativeRanges = createAudioSegmentRanges(
+		remainingDuration,
+		{
+			targetSegmentSeconds: options.targetSegmentSeconds ?? modelPolicy.targetSegmentSeconds,
+			minSegmentSeconds: options.minSegmentSeconds ?? modelPolicy.minSegmentSeconds
+		},
+		(targetSeconds) => findLowEnergyPcm16Boundary(mergedTailPcm, sampleRate, targetSeconds)
+	);
 	if (relativeRanges.length === 0) {
 		throw buildUnsafeResumeError();
 	}
@@ -928,9 +967,10 @@ export function rebaseGeminiChunksAfterResumePrefix(
 	}
 
 	const verifiedTailChunks = enforceGeminiChunkLimits(rawTailChunks, {
+		model: modelPolicy.modelId,
 		language: options.language,
-		maxSegmentSeconds: options.maxSegmentSeconds ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
-		maxRequestJsonBytes: options.maxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+		maxSegmentSeconds: options.maxSegmentSeconds ?? modelPolicy.maxSegmentSeconds,
+		maxRequestJsonBytes: options.maxRequestJsonBytes ?? modelPolicy.maxLocalSegmentJsonBytes,
 		expectedStartSeconds: resumeEnd,
 		splitSegment: options.splitSegment,
 		errorDetails
@@ -970,16 +1010,23 @@ export function rebaseGeminiChunksAfterResumePrefix(
 }
 
 /**
- * 校验并清理断点前缀：仅保留从 0 开始连续、每段 <= 900s 的合法前缀；
+ * 校验并清理断点前缀：仅保留从 0 开始连续、每段不超过对应模型单次直传上限（900s/1800s）的合法前缀；
  * 对段内异常可选元数据（坏时间/单侧缺失/越界/句起点回退/坏 words/非法说话人）安全剥离并补齐受控质量告警，
  * 确保断点恢复绝不因局部坏元数据二次失败或重发已完成段，并完整保留已有受控 googleQuality。
  */
 export function sanitizeGeminiResumeSegments(
-	segments: readonly TranscriptionSegment[] | undefined
+	segments: readonly TranscriptionSegment[] | undefined,
+	options: SanitizeGeminiResumeSegmentsOptions = {}
 ): TranscriptionSegment[] {
 	if (!segments || segments.length === 0) {
 		return [];
 	}
+
+	const modelPolicy = options.model !== undefined ? getGoogleTranscribeModelPolicy(options.model) : undefined;
+	const maxSegmentSeconds =
+		options.maxSegmentSeconds !== undefined && Number.isFinite(options.maxSegmentSeconds) && options.maxSegmentSeconds > 0
+			? options.maxSegmentSeconds
+			: modelPolicy?.directMaxDurationSeconds ?? GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS;
 
 	const validPrefix: TranscriptionSegment[] = [];
 	let expectedStart = 0;
@@ -990,7 +1037,7 @@ export function sanitizeGeminiResumeSegments(
 			!Number.isFinite(segment.endSeconds) ||
 			segment.startSeconds < 0 ||
 			durationSeconds <= 0 ||
-			durationSeconds > GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS ||
+			durationSeconds > maxSegmentSeconds ||
 			Math.abs(segment.startSeconds - expectedStart) > SEGMENT_CONTINUITY_TOLERANCE_SECONDS ||
 			typeof segment.text !== "string" ||
 			!segment.text.trim()
@@ -1149,7 +1196,16 @@ export function parseGeminiGenerateContentResponse(
 		throw buildInvalidResponseError("response_empty", responseTraceId, { candidateCount: 1 });
 	}
 
-	const hardLocalLimit = GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS + durationTolerance(GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS);
+	const explicitModel = options.model ?? options.errorDetails?.model;
+	const responseModelPolicy =
+		explicitModel !== undefined ? getGoogleTranscribeModelPolicy(explicitModel) : undefined;
+	const baseDirectLimit =
+		options.maxSegmentSeconds !== undefined &&
+		Number.isFinite(options.maxSegmentSeconds) &&
+		options.maxSegmentSeconds > 0
+			? options.maxSegmentSeconds
+			: responseModelPolicy?.directMaxDurationSeconds ?? GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS;
+	const hardLocalLimit = baseDirectLimit + durationTolerance(baseDirectLimit);
 	const expectedDuration = options.segmentDurationSeconds;
 	const localLimit =
 		expectedDuration !== undefined && Number.isFinite(expectedDuration) && expectedDuration > 0
@@ -2308,6 +2364,62 @@ function isAuthenticationOrPermissionError(signal: GoogleErrorSignals): boolean 
 			signal.combinedLower
 		)
 	);
+}
+
+function resolveProtocolModelPolicy(
+	model: string | undefined,
+	detailsContext: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind" | "model">> = {}
+): GoogleTranscribeModelPolicy {
+	if (model === undefined) {
+		return resolveGoogleTranscribeModelPolicy(GOOGLE_TRANSCRIBE_DEFAULT_MODEL);
+	}
+	const validated = resolveGoogleTranscribeModel(model, detailsContext);
+	return resolveGoogleTranscribeModelPolicy(validated);
+}
+
+function findLowEnergyPcm16Boundary(
+	pcmBytes: Uint8Array,
+	sampleRate: number,
+	targetSeconds: number
+): number | null {
+	const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+	if (sampleRate <= 0 || sampleCount <= 0) {
+		return null;
+	}
+	const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, sampleCount * 2);
+	const searchStartSample = Math.max(0, Math.floor((targetSeconds - LONG_AUDIO_SILENCE_SEARCH_SECONDS) * sampleRate));
+	const searchEndSample = Math.min(sampleCount, Math.ceil((targetSeconds + LONG_AUDIO_SILENCE_SEARCH_SECONDS) * sampleRate));
+	const windowSampleCount = Math.max(1, Math.round(LONG_AUDIO_SILENCE_WINDOW_SECONDS * sampleRate));
+	const stepSampleCount = Math.max(1, Math.round(windowSampleCount / 2));
+
+	let bestRms = Number.POSITIVE_INFINITY;
+	let bestSample = -1;
+	let bestDistanceToTarget = Number.POSITIVE_INFINITY;
+
+	for (
+		let sampleIndex = searchStartSample;
+		sampleIndex + windowSampleCount <= searchEndSample;
+		sampleIndex += stepSampleCount
+	) {
+		let sumSquares = 0;
+		for (let offset = 0; offset < windowSampleCount; offset += 1) {
+			const normalized = view.getInt16((sampleIndex + offset) * 2, true) / 0x8000;
+			sumSquares += normalized * normalized;
+		}
+		const rms = Math.sqrt(sumSquares / windowSampleCount);
+		const centerSample = sampleIndex + Math.floor(windowSampleCount / 2);
+		const distanceToTarget = Math.abs(centerSample / sampleRate - targetSeconds);
+		if (rms < bestRms || (rms === bestRms && distanceToTarget < bestDistanceToTarget)) {
+			bestRms = rms;
+			bestSample = centerSample;
+			bestDistanceToTarget = distanceToTarget;
+		}
+	}
+
+	if (bestSample < 0 || bestRms > LONG_AUDIO_SILENCE_RMS_THRESHOLD) {
+		return null;
+	}
+	return bestSample / sampleRate;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

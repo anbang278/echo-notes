@@ -1,10 +1,6 @@
 import {
 	ALIYUN_TRANSCRIPTION_MODELS,
-	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
-	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
-	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MODELS,
-	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
 	LOCAL_OPENAI_DIARIZATION_MODEL,
 	LOCAL_OPENAI_MOSS_MODEL,
 	LOCAL_OPENAI_TRANSCRIPTION_MODEL,
@@ -13,6 +9,7 @@ import {
 	type TranscriptionMode,
 	type TranscriptionProviderId
 } from "../settings/settings";
+import { resolveGoogleTranscribeModelPolicy } from "./gemini-model-catalog";
 import { siliconFlowRate } from "./siliconflow-pricing";
 import { SILICONFLOW_TRANSCRIPTION_MODELS } from "./siliconflow-model-catalog";
 import { MEETINGSENSE_MAX_BODY_BYTES, MEETINGSENSE_MAX_SECONDS, MEETINGSENSE_MODEL } from "../security/meetingsense-endpoint";
@@ -178,35 +175,7 @@ export const TRANSCRIPTION_PROVIDER_CAPABILITIES: Record<TranscriptionProviderId
 			"官方未公布稳定的文件大小上限；HTTP 500/502/503/504 重试后仍失败、收到 413 或明确过长错误时，只缩小当前失败段。"
 		]
 	},
-	"google-transcribe": {
-		maxAudioBytes: null,
-		maxInlineRequestBytes: GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
-		maxAudioDurationSeconds: GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
-		supportsChunking: true,
-		supportsLanguage: true,
-		supportsTimestamp: true,
-		supportsSpeakerDiarization: true,
-		supportsStreaming: false,
-		supportsAsyncTasks: false,
-		supportsNativeHotwords: false,
-		supportsContextEnhancement: false,
-		uploadMode: "inline-base64",
-		endpointShape: "gemini-generate-content",
-		recommendedModels: [...GOOGLE_TRANSCRIBE_MODELS],
-		transcriptionPolicy: {
-			targetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
-			minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
-			retryableHttpStatuses: [],
-			maxSplitDepth: 0
-		},
-		notes: [
-			"美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目有免费额度，付费或已开通计费的项目可能产生费用，无法仅凭 API Key 判断项目层级或账单；建议使用专用 Free Tier API Key。",
-			"固定调用官方地址 https://generativelanguage.googleapis.com，仅支持 gemini-transcribe-1（默认）与 gemini-3.5-transcribe 两款文件转写模型（generateContent 内联 Base64 JSON，官方单次请求含 JSON 低于 100 MB）。",
-			"官方单次上限：gemini-transcribe-1 开启词级时间戳与分人模式为 15 分钟，gemini-3.5-transcribe 文件模式为 30 分钟；Echo Notes 对两款模型统一采用不超过 15 分钟（900 秒）的保守直传上限（单段最多 8 位发言人），超限或时长不确定时本地切为约 5 分钟（硬上限 6 分钟、单段 JSON 低于 16 MB）的 16 kHz 单声道 WAV 分段顺序上传，发言人编号仅在段内有效。",
-			"支持 auto（自动识别）、zh（简体中文普通话）和 en（英语）；每次外发音频均需手动逐文件确认，不支持自动后台上传或私密笔记上传。遇明确 HTTP 503 时仅在本次确认勾选同意后才对失败段最多额外顺序重发 2 次。",
-			"免费服务条款下，提交的音频和转写结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
-		]
-	},
+	"google-transcribe": createGoogleTranscribeCapability(),
 	...openAICompatibleCapabilities,
 	meetingsense: {
 		maxAudioBytes: null,
@@ -254,6 +223,9 @@ export function getTranscriptionProviderCapability(
 	const normalizedProviderId = isProviderId(providerId) ? providerId : "aliyun-bailian";
 	if (normalizedProviderId === "aliyun-bailian" && model && !isAliyunFiletransModel(model)) {
 		return createAliyunLegacyCapability();
+	}
+	if (normalizedProviderId === "google-transcribe") {
+		return createGoogleTranscribeCapability(model);
 	}
 	const capability = TRANSCRIPTION_PROVIDER_CAPABILITIES[normalizedProviderId];
 	if (normalizedProviderId === "local-openai-compatible" && model === LOCAL_OPENAI_MOSS_MODEL) {
@@ -334,6 +306,39 @@ function createOpenAICompatibleCapability(recommendedModels: string[]): Provider
 		endpointShape: "openai-audio",
 		recommendedModels,
 		notes: ["按 OpenAI-compatible `/audio/transcriptions` 接口调用；实际可用性取决于该服务商是否实现音频端点。"]
+	};
+}
+
+function createGoogleTranscribeCapability(model?: string): ProviderCapability {
+	const policy = resolveGoogleTranscribeModelPolicy(model);
+	return {
+		maxAudioBytes: null,
+		maxInlineRequestBytes: policy.maxInlineRequestBytes,
+		maxAudioDurationSeconds: policy.directMaxDurationSeconds,
+		supportsChunking: true,
+		supportsLanguage: true,
+		supportsTimestamp: true,
+		supportsSpeakerDiarization: true,
+		supportsStreaming: false,
+		supportsAsyncTasks: false,
+		supportsNativeHotwords: false,
+		supportsContextEnhancement: false,
+		uploadMode: "inline-base64",
+		endpointShape: "gemini-generate-content",
+		recommendedModels: [...GOOGLE_TRANSCRIBE_MODELS],
+		transcriptionPolicy: {
+			targetSegmentSeconds: policy.targetSegmentSeconds,
+			minSegmentSeconds: policy.minSegmentSeconds,
+			retryableHttpStatuses: [],
+			maxSplitDepth: 0
+		},
+		notes: [
+			"美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目有免费额度，付费或已开通计费的项目可能产生费用，无法仅凭 API Key 判断项目层级或账单；建议使用专用 Free Tier API Key。",
+			"固定调用官方地址 https://generativelanguage.googleapis.com，仅支持 gemini-transcribe-1（默认）与 gemini-3.5-transcribe 两款文件转写模型（generateContent 内联 Base64 JSON，官方单次请求含 JSON 低于 100 MB）。",
+			`当前模型 ${policy.modelId}：已知正时长且不超过 ${policy.directMaxDurationMinutes} 分钟（${policy.directMaxDurationSeconds} 秒）、单次内联 JSON 低于 100 MB 且无已完成断点时可原格式直传（单段最多 ${policy.maxSpeakers} 位发言人）；超限、时长不确定或续传时，本地切为约 ${policy.targetSegmentMinutes} 分钟目标、最长 ${policy.maxSegmentMinutes} 分钟（单段 JSON 低于 ${policy.maxLocalSegmentJsonMegabytes} MB）的 16 kHz 单声道 WAV 分段顺序上传，发言人编号仅在段内有效。`,
+			"支持 auto（自动识别）、zh（简体中文普通话）和 en（英语）；手动上传默认先提醒确认，可在弹窗勾选“我已知晓，不再提醒”仅在本机当前 Vault 记住当前模型、密钥与 AI 分析目标的免提醒选择，并随时在设置页恢复上传提醒；不支持自动后台上传或私密笔记上传。遇明确 HTTP 503 时仅在本次确认勾选同意后才对失败段最多额外顺序重发 2 次，且绝不持久化。",
+			"免费服务条款下，提交的音频和转写结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
+		]
 	};
 }
 

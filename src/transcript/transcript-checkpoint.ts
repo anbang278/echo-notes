@@ -1,5 +1,7 @@
 import type { TFile } from "obsidian";
 import {
+	getGoogleTranscribeModelPolicy,
+	GOOGLE_TRANSCRIBE_35_MODEL_ID,
 	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
 	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
@@ -57,6 +59,10 @@ export function createTranscriptionConfigurationFingerprint(
 	providerRevision?: string
 ): string {
 	const enhancementFingerprint = config.provider === "meetingsense" ? undefined : providerRevision;
+	const googlePolicy =
+		config.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
+			? getGoogleTranscribeModelPolicy(config.model.trim())
+			: undefined;
 	return createStableFingerprint(JSON.stringify({
 		segmentationVersion: TRANSCRIPTION_SEGMENTATION_VERSION,
 		provider: config.provider,
@@ -78,16 +84,18 @@ export function createTranscriptionConfigurationFingerprint(
 			(config.localEnhancement?.hotwordEnhancementEnabled || config.localEnhancement?.contextEnhancementEnabled)
 			? { ...config.localEnhancement, enhancementFingerprint } : undefined,
 		googleTranscribe: config.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
-			? {
-				maxSegmentSeconds: GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
-				softTargetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
-				localChunkMaxSegmentSeconds: GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
-				localChunkMaxRequestJsonBytes: GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
-				maxSpeakers: GOOGLE_TRANSCRIBE_MAX_SPEAKERS,
-				mode: "VERBATIM",
-				diarization: true,
-				wordTimestamp: true
-			}
+			? googlePolicy
+				? {
+					maxSegmentSeconds: googlePolicy.directMaxDurationSeconds,
+					softTargetSegmentSeconds: googlePolicy.targetSegmentSeconds,
+					localChunkMaxSegmentSeconds: googlePolicy.maxSegmentSeconds,
+					localChunkMaxRequestJsonBytes: googlePolicy.maxLocalSegmentJsonBytes,
+					maxSpeakers: googlePolicy.maxSpeakers,
+					mode: "VERBATIM",
+					diarization: true,
+					wordTimestamp: true
+				}
+				: { unsupportedModel: true }
 			: undefined
 	}));
 }
@@ -120,6 +128,67 @@ export function createLegacyGoogle064ConfigurationFingerprint(config: Transcript
 		localEnhancement: undefined,
 		googleTranscribe: { maxSegmentSeconds: 900, maxSpeakers: 8, mode: "VERBATIM", diarization: true, wordTimestamp: true }
 	}));
+}
+
+/**
+ * Legacy 0.6.7 fingerprint strictly scoped to google-transcribe + gemini-3.5-transcribe
+ * (which previously used the uniform 900s / 300s / 360s / <16 MB strategy).
+ * Never matches gemini-transcribe-1 or any other provider/model.
+ */
+export function createLegacyGoogle067ConfigurationFingerprint(config: TranscriptionConfig): string | null {
+	if (config.provider !== GOOGLE_TRANSCRIBE_PROVIDER_ID || config.model.trim() !== GOOGLE_TRANSCRIBE_35_MODEL_ID) {
+		return null;
+	}
+	return createStableFingerprint(JSON.stringify({
+		segmentationVersion: TRANSCRIPTION_SEGMENTATION_VERSION,
+		provider: config.provider,
+		baseUrl: config.baseUrl.trim().replace(/\/+$/, ""),
+		model: config.model.trim(),
+		language: config.language.trim(),
+		credentialRevision: undefined,
+		aliyunFiletrans: config.aliyunFiletrans
+			? {
+				diarizationEnabled: config.aliyunFiletrans.diarizationEnabled,
+				speakerCount: config.aliyunFiletrans.speakerCount,
+				hotwordEnhancementEnabled: config.aliyunFiletrans.hotwordEnhancementEnabled,
+				contextEnhancementEnabled: config.aliyunFiletrans.contextEnhancementEnabled,
+				enhancementFingerprint: undefined
+			}
+			: undefined,
+		localEnhancement: undefined,
+		googleTranscribe: {
+			maxSegmentSeconds: GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
+			softTargetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+			localChunkMaxSegmentSeconds: GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+			localChunkMaxRequestJsonBytes: GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+			maxSpeakers: GOOGLE_TRANSCRIBE_MAX_SPEAKERS,
+			mode: "VERBATIM",
+			diarization: true,
+			wordTimestamp: true
+		}
+	}));
+}
+
+/**
+ * Resolve all strictly model-scoped legacy Google fingerprints for checkpoint resumption:
+ * - gemini-transcribe-1: legacy 0.6.4 (current 0.6.8 fingerprint stays identical to 0.6.7)
+ * - gemini-3.5-transcribe: legacy 0.6.7 (900s/300s/360s/16MB -> 1800s/600s/720s/32MB)
+ * Never returns cross-model or unknown-model fingerprints.
+ */
+export function createLegacyGoogleConfigurationFingerprints(config: TranscriptionConfig): string[] {
+	if (config.provider !== GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+		return [];
+	}
+	const fingerprints: string[] = [];
+	const legacy064 = createLegacyGoogle064ConfigurationFingerprint(config);
+	if (legacy064) {
+		fingerprints.push(legacy064);
+	}
+	const legacy067 = createLegacyGoogle067ConfigurationFingerprint(config);
+	if (legacy067) {
+		fingerprints.push(legacy067);
+	}
+	return fingerprints;
 }
 
 export function createTranscriptionCheckpoint(

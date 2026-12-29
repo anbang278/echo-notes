@@ -84,7 +84,7 @@ Echo Notes 不只是一个录音转写插件，也不只是一个会议纪要工
 - 在设置页“能力增强”中展示当前转写 Provider 与模型，并按“识别与结构、术语增强、上下文增强、快捷录音”组织能力；整组不支持时显示紧凑说明和可执行入口。
 - 可在设置页本地自检转写 Provider 配置，检查 API Key、Base URL、模型、HTTP 风险、接口形态和能力限制，不上传音频。
 - 标准化转写 Provider 错误，并在展示或写入失败信息前脱敏 API Key、Authorization header、Base64 音频载荷和过长响应。
-- 使用共享 AudioChunkPipeline 核心处理长音频准备、分段进度事件、逐段转写、文本合并、trace id 汇总、raw segment 收集，并释放已完成分段的音频 buffer。旧版阿里百炼 `qwen3-asr-flash`、SiliconFlow、MOSI 和 Google AI Studio 的成功分段会单独保存草稿检查点。失败或重启后，源音频与 Provider 配置仍匹配时只处理剩余分段（Google 重试前仍需再次手动确认）。
+- 使用共享 AudioChunkPipeline 核心处理长音频准备、分段进度事件、逐段转写、文本合并、trace id 汇总、raw segment 收集，并释放已完成分段的音频 buffer。旧版阿里百炼 `qwen3-asr-flash`、SiliconFlow、MOSI 和 Google AI Studio 的成功分段会单独保存草稿检查点。失败或重启后，源音频与 Provider 配置仍匹配时只处理剩余分段（Google 默认在手动上传与重试前提醒确认；若已在本机当前 Vault 为相同目标记住不再提醒，手动重试会跳过弹窗但仍执行逐文件预检）。
 - 可从 Ribbon 或命令面板打开任务中心，查看转写、AI 分析和记忆任务的状态、失败原因、耗时、Provider、模型与输出。最多 100 条安全任务摘要会跨重启保留；普通运行中任务在重启后恢复重试入口，已提交的百炼异步任务则自动使用原 `task_id` 继续轮询。任务摘要不保存正文、临时上传凭证、签名结果地址或 API Key。
 - 任务中心每张任务卡可导出同一链路的诊断 ZIP；设置页“自动化与日志”和命令 `Echo Notes: 导出诊断日志包` 可导出近期记录。诊断默认开启，最多保留最近 20 次、最长 7 天，始终只在本地保存。
 - 可选开启手动上传前确认：上传前预览 Provider、Base URL、模型、文件大小和 HTTP 风险；开启后自动化会跳过需要确认的上传。
@@ -119,7 +119,7 @@ Echo Notes 不只是一个录音转写插件，也不只是一个会议纪要工
 - 阿里百炼（Alibaba Bailian）：新安装默认 `qwen-audio-3.1-asr-flash-filetrans`。升级保留已有模型，也可在下拉框切换到 3.0 长录音版或 `qwen3-asr-flash`
 - 硅基流动（SiliconFlow）：内置模型依次为 `Qwen/Qwen3-ASR-1.7B`、`XingChenAGI/XingChenASR-Diarize-V3.0`、`XingChenAGI/XingChenASR-V3.2-Ultra`、`XingChenAGI/XingChenGSR-V1.0`、`FunAudioLLM/SenseVoiceSmall`，也可填写自定义模型 ID
 - MOSI（可选说话人分离）：可在普通转写 `moss-transcribe` 与多说话人转写 `moss-transcribe-diarize` 之间切换
-- Google AI Studio（`google-transcribe`）：固定使用官方地址 `https://generativelanguage.googleapis.com`，内置 `gemini-transcribe-1`（默认，升级自 `gemini-3.5-transcribe`）与 `gemini-3.5-transcribe` 两款文件转写模型，固定启用逐字转写、词级时间戳和匿名发言人分离（中国大陆地区暂未开放，每次外发须手动逐文件确认）
+- Google AI Studio（`google-transcribe`）：固定使用官方地址 `https://generativelanguage.googleapis.com`，内置 `gemini-transcribe-1`（默认，升级自 `gemini-3.5-transcribe`）与 `gemini-3.5-transcribe` 两款文件转写模型，固定启用逐字转写、词级时间戳和匿名发言人分离（中国大陆地区暂未开放；仅支持手动转写，默认上传前提醒确认，可在弹窗记住本机当前 Vault 免提醒并随时在设置页恢复上传提醒）
 - Ollama：通过本地 OpenAI-compatible `/audio/transcriptions` 端点转写
 - LM Studio：通过本地 OpenAI-compatible `/audio/transcriptions` 端点转写
 - [本地模型（OpenAI 兼容）](docs/local-model-transcription.md) 可选择本机回环服务上的模型。选择 [SenseVoice](docs/meetingsense-intranet-asr.md) 时，确认后将整场录音传到公司批准的 Windows 服务，自动区分发言人并保留每段起止时间
@@ -131,8 +131,10 @@ AgentPlan 实时转写的官方 `bigmodel_async` Base URL 和模型保持只读�
 - **地区限制**：美国可用，中国大陆地区暂未开放。使用前请自行核对 Google 官方可用地区与条款。
 - **免费层与费用风险**：符合 Google Free Tier 条件的项目有免费额度；付费或已开通计费的项目可能产生费用。无法仅凭 API Key 判断项目层级、剩余额度或实际账单；建议使用专用 Free Tier API Key。配额以 Google 官方页面实时显示为准，不把速率限制折算或宣传为保证的日转写时长。可通过 Google AI Studio 管理与核对：[API Keys](https://aistudio.google.com/api-keys)、[Projects（核对层级）](https://aistudio.google.com/projects) 与 [Rate Limit（查看配额）](https://aistudio.google.com/rate-limit)。
 - **隐私与人工审阅**：音频会上传至 Google 云端接口，绝非本地处理或零留存。按 Google 免费服务条款，提交的音频和转写结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。
-- **手动逐文件确认与可选 HTTP 503 重试**：每次外发音频给 Google AI Studio 前都必须手动逐文件确认，即使关闭全局“手动转写前确认上传”开关也不能绕过（切换到其他服务商后会恢复你原有的确认与自动化设置）。确认弹窗提供默认关闭、绝不持久化的“仅本次有效 HTTP 503 重试”勾选框：勾选后仅在遇到明确 HTTP 503 时对失败分段最多额外顺序重发 2 次，会额外占用配额且付费项目下可能产生费用；429、认证/权限、额度、415、其他 5xx、超时与网络中断绝不自动重试。不支持后台自动上传，也跳过私密笔记。如已开启 AI 纪要分析，分析由独立配置的 AI 分析服务商处理并另行计费。
-- **官方上限差异与插件保守分段策略**：开启词级时间戳与发言人分离时，`gemini-transcribe-1` 官方单次上限为 15 分钟，`gemini-3.5-transcribe` 文件模式官方单次上限为 30 分钟，单次内联 JSON 低于 100 MB、单段最多 8 位匿名发言人。Echo Notes 对两款模型统一沿用不超过 15 分钟（900 秒）的保守直传上限；超限或时长不确定时会在本地解码为 16 kHz mono WAV 按约 5 分钟（300 秒）软目标、6 分钟（360 秒）硬上限（含尾段强拆，单段内联 JSON 低于 16 MB）顺序上传，发言人编号仅在各分段内有效、不跨段对应同一人，时间范围仍按原音频绝对时间显示。
+- **上传提醒、本机记住选择与可选 HTTP 503 重试**：Google AI Studio 仅支持手动发起转写，不支持后台自动上传，也跳过私密笔记。新安装与升级默认在手动上传前显示确认弹窗（不影响或修改全局“手动转写前确认上传”设置，切换到其他服务商后会恢复你原有的确认与自动化设置）。弹窗操作区靠近确认按钮处提供默认不勾选的“我已知晓，不再提醒”：勾选并确认通过校验后，仅在本机当前 Vault 的本地存储中记住针对当前 Google 模型、密钥与启用的 AI 分析目标（启用状态、服务商、端点、模型）的免提醒选择，绝不写入可同步设置或记录明文密钥/路径/正文；后续相同目标的手动转写（含批量与重试）跳过弹窗但仍执行逐文件快照与预检。切换模型、变更 AI 分析目标、经插件更换密钥或存储不可读时会自动重新提醒，并可随时在设置页点击“恢复上传提醒”。弹窗另设完全独立、默认关闭且绝不持久化的“仅本次有效 HTTP 503 重试”勾选框：勾选后仅在遇到明确 HTTP 503 时对失败分段最多额外顺序重发 2 次，会额外占用配额且付费项目下可能产生费用；429、认证/权限、额度、415、其他 5xx、超时与网络中断绝不自动重试，记住不再提醒绝不延续或默认同意 HTTP 503 重发。如已开启 AI 纪要分析，分析由独立配置的 AI 分析服务商处理并另行计费。
+- **分模型直传与本地分段策略**：开启词级时间戳与发言人分离时，单次内联 JSON 低于 100 MB、单段最多 8 位匿名发言人，原格式直传需同时满足已知正时长、合规格式、整次请求 JSON 低于 100 MB 且无已完成断点；超限、时长不确定或续传时在本地解码为 16 kHz mono WAV 顺序分段上传（发言人编号仅在各分段内有效、不跨段对应同一人，时间范围仍按原音频绝对时间显示）：
+  - `gemini-transcribe-1`（默认）：可直传 ≤ 15 分钟（900 秒）；本地分段目标约 5 分钟（300 秒）、每段最长 6 分钟（360 秒）、本地单段 JSON < 16 MB。
+  - `gemini-3.5-transcribe`：可直传 ≤ 30 分钟（1800 秒）；本地分段目标约 10 分钟（600 秒）、每段最长 12 分钟（720 秒）、本地单段 JSON < 32 MB；历史 0.6.7 已完成首段断点续传时保留已完工前缀并按新策略仅处理余段。
 
 **使用 MeetingSense** 需要桌面端本地库、办公网和个人密钥。管理员先为 Obsidian 进程配置 `ECHO_NOTES_MEETINGSENSE_ORIGINS`，填入获准的 HTTPS 来源，多个来源用英文逗号隔开，不含路径和密钥。未配置时无法上传。在「离线转写 → 转写服务」将服务商设为「本地模型（OpenAI 兼容）」，转写模型选「SenseVoice」。先展开「高级配置」填写 Base URL，再填写个人 API Key。更换地址需重新填密钥。语言可选中文或自动识别，无需填人数或启动隧道。
 
@@ -279,7 +281,7 @@ Echo Notes 只在触发转写、AI 纪要分析或 Echo Memory 记忆提取时�
 - 阿里百炼 3.1 和 3.0 Filetrans：使用临时上传、异步提交、轮询和结果下载链路。当前临时上传模式按 1 GB 上限设计，不宣称支持用户自有 OSS 场景的完整 2 GB；结果地址默认 24 小时有效。说话人分离默认开启、人数默认自动识别，可选填 2～100。关闭分离后仍使用整段异步任务。
 - 阿里百炼旧模型 `qwen3-asr-flash`：继续使用 Base64 Data URL；编码后超过 10 MB 时在本地转换为 16 千赫兹单声道 WAV 分段，并持续回写已完成分段。
 - MOSI：开启“说话人分离”时使用 `moss-transcribe-diarize`、版本 `moss-transcribe-diarize-20260325` 并传入 `diarize=true`；关闭时使用普通模型 `moss-transcribe` 和版本 `moss-transcribe-v1`，不发送 `diarize`。两种模式都使用官方同步非流式 multipart 请求。超过 3 分钟时在本地切成约 3 分钟的 WAV 分段并逐段回写；HTTP `500/502/503/504` 按 1 秒、3 秒重试，仍失败、收到 `413` 或明确过长/过大响应时，只缩小当前失败段，最短 30 秒、最多四层。MOSI 未公布稳定的文件大小上限；详见 [MOSI 转写接口文档](https://platform.mosi.cn/docs/reference/transcriptions)。
-- Google AI Studio（默认 `gemini-transcribe-1`，可选 `gemini-3.5-transcribe`）：使用内联 Base64 JSON 调用 `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`，固定开启逐字转写、词级时间戳和匿名发言人分离。官方单次上限分别为 `gemini-transcribe-1` 15 分钟与 `gemini-3.5-transcribe` 文件模式 30 分钟、单段最多 8 位发言人、单次请求含 JSON 低于 100 MB；Echo Notes 对两款模型统一采用不超过 15 分钟（900 秒）的保守直传上限，超限或无法确认时长的录音会在本地切分为约 5 分钟（300 秒）软目标、6 分钟（360 秒）硬上限（含尾段强拆，单段内联 JSON 低于 16 MB）的 16 kHz mono WAV 顺序上传，发言人编号按段重置、时间按整场录音绝对偏移。明确 HTTP 503 仅在本次上传确认勾选同意后才对失败分段最多额外顺序重发 2 次（遵循 `Retry-After`）；遇到 429、认证/权限、限额、415、其他 5xx、超时或项目验证错误绝不自动重试，续传重试前仍需再次手动确认。
+- Google AI Studio（默认 `gemini-transcribe-1`，可选 `gemini-3.5-transcribe`）：使用内联 Base64 JSON 调用 `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`，固定开启逐字转写、词级时间戳和匿名发言人分离（单段最多 8 位发言人、整次内联 JSON 低于 100 MB）。分模型策略：`gemini-transcribe-1` 支持已知正时长 ≤ 15 分钟（900 秒）且无已完成断点时原格式直传，超限或时长不确定时本地切为约 5 分钟（300 秒）目标、6 分钟（360 秒）最长、单段 JSON 低于 16 MB 的 16 kHz mono WAV 顺序上传；`gemini-3.5-transcribe` 支持已知正时长 ≤ 30 分钟（1800 秒）且无已完成断点时原格式直传，超限或时长不确定时本地切为约 10 分钟（600 秒）目标、12 分钟（720 秒）最长、单段 JSON 低于 32 MB 的 16 kHz mono WAV 顺序上传。发言人编号按段重置、时间按整场录音绝对偏移。明确 HTTP 503 仅在本次上传确认勾选同意后才对失败分段最多额外顺序重发 2 次（遵循 `Retry-After`）；遇到 429、认证/权限、限额、415、其他 5xx、超时或项目验证错误绝不自动重试，记住不再提醒绝不延续 HTTP 503 重发授权。
 - Ollama 和 LM Studio：超过 25 MB 的文件会在上传前被阻止。
 
 能力矩阵：
@@ -291,10 +293,10 @@ Echo Notes 只在触发转写、AI 纪要分析或 Echo Memory 记忆提取时�
 | 阿里百炼 `qwen3-asr-flash` | Base64 Data URL | `/chat/completions` + `input_audio` | 编码输入 10 MB | 支持 | 支持 | 暂不支持 | 暂不支持 |
 | 硅基流动 `Qwen/Qwen3-ASR-1.7B` / `XingChenAGI/XingChenASR-Diarize-V3.0` / `XingChenAGI/XingChenASR-V3.2-Ultra` / `XingChenAGI/XingChenGSR-V1.0` / `FunAudioLLM/SenseVoiceSmall` / 自定义模型 | multipart | SiliconFlow 专用端点 | 通常 50 MB、1 小时，Diarize 预检 10 分钟 | 支持；约 10 分钟切分并可缩段恢复 | 暂不支持 | 暂不支持 | 暂不支持 |
 | MOSI `moss-transcribe` / `moss-transcribe-diarize` | multipart | `/v1/audio/transcriptions` | 由 MOSI 服务端决定 | 支持；约 3 分钟切分并可缩段恢复 | 暂不支持 | 仅分离模式支持 segment 级时间 | 可选 |
-| Google AI Studio `gemini-transcribe-1` / `gemini-3.5-transcribe` | 内联 Base64 JSON | `/v1beta/models/{model}:generateContent` | 官方上限 15 分钟（`gemini-transcribe-1`）/ 30 分钟（`gemini-3.5-transcribe` 文件模式）、8 人、含 JSON < 100 MB；插件统一 ≤15 分钟保守直传；中国大陆地区暂未开放 | 支持；按约 5 分钟软目标 / 6 分钟硬限 / < 16 MB JSON 顺序切段 | 支持（`auto` / `zh` / `en`） | 词级与分句时间支持 | 始终开启（匿名、按段重置） |
+| Google AI Studio `gemini-transcribe-1` / `gemini-3.5-transcribe` | 内联 Base64 JSON | `/v1beta/models/{model}:generateContent` | `gemini-transcribe-1` 直传 ≤15 分钟；`gemini-3.5-transcribe` 直传 ≤30 分钟；单段 8 人、含 JSON < 100 MB；中国大陆地区暂未开放 | 支持；`gemini-transcribe-1` 约 5 分钟目标 / 6 分钟最长 / < 16 MB JSON；`gemini-3.5-transcribe` 约 10 分钟目标 / 12 分钟最长 / < 32 MB JSON（16 kHz WAV） | 支持（`auto` / `zh` / `en`） | 词级与分句时间支持 | 始终开启（匿名、按段重置） |
 | Ollama 和 LM Studio | multipart | `/audio/transcriptions` | 音频文件 25 MB | 暂不支持 | 支持 | 暂不支持 | 暂不支持 |
 
-长音频分段只属于离线流程，目前适用于阿里百炼 `qwen3-asr-flash`、硅基流动的官方或自定义转写模型、MOSI 以及 Google AI Studio。每个成功分段都会写入 transcript 托管区块内可读的检查点，记录源音频路径/大小/mtime、Provider、模型、无密钥配置指纹、时间范围、正文、Trace ID，以及可用时的说话人分句。重试只复用身份与边界仍匹配、从音频开头连续完成的分段（Google 重试前仍需再次手动确认）；音频或配置变化、检查点损坏时会安全地重新开始。M4A、MP4、WebM 仍需由 Web Audio 在本地完整解码，可能受设备可用内存限制；Echo Notes 不会安装或调用 FFmpeg。实时 AgentPlan 会话直接消费麦克风 PCM：约每 500 ms 合并刷新临时文字，新增确定分句、停止、完成或失败时强制落盘。AgentPlan 中断后本地录音继续；停止时任务中心会提供离线重试，但不会自动上传。MOSI 和 Google AI Studio 分段稿继续保留类似 `## 分段 01（00:00-03:00）` 的标题；说话人编号会在每个分段内重新开始，时间范围仍对应原音频的绝对时间，MOSI 普通模式不输出说话人标签。
+长音频分段只属于离线流程，目前适用于阿里百炼 `qwen3-asr-flash`、硅基流动的官方或自定义转写模型、MOSI 以及 Google AI Studio。每个成功分段都会写入 transcript 托管区块内可读的检查点，记录源音频路径/大小/mtime、Provider、模型、无密钥配置指纹、时间范围、正文、Trace ID，以及可用时的说话人分句。重试只复用身份与边界仍匹配、从音频开头连续完成的分段（含 `gemini-3.5-transcribe` 兼容复用 0.6.7 已完成首段并以新策略处理余段；提醒偏好不参与检查点指纹）；音频或配置变化、检查点损坏时会安全地重新开始。M4A、MP4、WebM 仍需由 Web Audio 在本地完整解码，可能受设备可用内存限制；Echo Notes 不会安装或调用 FFmpeg。实时 AgentPlan 会话直接消费麦克风 PCM：约每 500 ms 合并刷新临时文字，新增确定分句、停止、完成或失败时强制落盘。AgentPlan 中断后本地录音继续；停止时任务中心会提供离线重试，但不会自动上传。MOSI 和 Google AI Studio 分段稿继续保留类似 `## 分段 01（00:00-03:00）` 的标题；说话人编号会在每个分段内重新开始，时间范围仍对应原音频的绝对时间，MOSI 普通模式不输出说话人标签。
 
 默认转写语言只会发送给支持语言参数的 Provider，例如阿里百炼、Google AI Studio（`auto`、`zh` 或 `en`）、Ollama 和 LM Studio。AgentPlan 说话人分离只使用中文或省略 language；选择其他语言时会自动切换为 `auto`。Echo Notes 不会向 SiliconFlow 或 MOSI 发送 language 字段，由服务端自动识别音频语言。
 
@@ -311,7 +313,7 @@ AgentPlan、Google AI Studio 与开启说话人分离后的 MOSI 转写稿会显
 1. 打开 Obsidian 设置中的 Echo Notes。
 2. 在 Provider 上方选择“实时转写”或“离线转写”。新安装默认离线模式和阿里百炼。
 3. 实时模式：填写 AgentPlan 专属 API Key，在“高级能力”中选择语言、说话人标签样式和麦克风；官方 Base URL 与模型只读。只有刷新麦克风或开始录音时才会申请权限。
-4. 离线模式：选择阿里百炼、硅基流动、MOSI、Google AI Studio、Ollama、LM Studio 或本地模型（含内网 SenseVoice），按需填写 API Key 并确认可用配置；在“高级能力”中配置说话人分离、热词增强、上下文增强和核心录音机。MOSI 的官方 Base URL 只读，通过“说话人分离”开关切换自动派生的只读模型；Google AI Studio 的官方 Base URL 只读，可在 `gemini-transcribe-1`（默认）与 `gemini-3.5-transcribe` 之间选择，每次上传需手动逐文件确认。
+4. 离线模式：选择阿里百炼、硅基流动、MOSI、Google AI Studio、Ollama、LM Studio 或本地模型（含内网 SenseVoice），按需填写 API Key 并确认可用配置；在“高级能力”中配置说话人分离、热词增强、上下文增强和核心录音机。MOSI 的官方 Base URL 只读，通过“说话人分离”开关切换自动派生的只读模型；Google AI Studio 的官方 Base URL 只读，可在 `gemini-transcribe-1`（默认，直传 ≤ 15 分钟 / 5-6 分钟分段）与 `gemini-3.5-transcribe`（直传 ≤ 30 分钟 / 10-12 分钟分段）之间选择，默认手动上传前提醒确认并可在设置页随时恢复上传提醒。
 5. 在“文案语言”中选择中文或英文，控制回写链接和生成文稿中的固定文案。
 
 实时命令：
@@ -653,7 +655,7 @@ unset SILICONFLOW_API_KEY AGENTPLAN_API_KEY
 
 ## 当前限制
 
-- 火山引擎 AgentPlan 实时转写、Google AI Studio 和 MeetingSense 内网转写提供说话人标签和时间范围，MOSI 离线转写可选择开启。编号只在本次录音（或分段）内有效，不识别真实姓名；Google AI Studio 官方单次上限分别为 `gemini-transcribe-1` 15 分钟和 `gemini-3.5-transcribe` 文件模式 30 分钟（单段最多 8 位发言人），插件统一采用不超过 15 分钟的保守直传上限，中国大陆地区暂未开放，且必须手动逐文件确认。
+- 火山引擎 AgentPlan 实时转写、Google AI Studio 和 MeetingSense 内网转写提供说话人标签和时间范围，MOSI 离线转写可选择开启。编号只在本次录音（或分段）内有效，不识别真实姓名；Google AI Studio 单段最多 8 位发言人，`gemini-transcribe-1` 直传上限 15 分钟（分段 5/6 分钟）、`gemini-3.5-transcribe` 直传上限 30 分钟（分段 10/12 分钟），中国大陆地区暂未开放，仅支持手动发起且默认上传前提醒确认（可在本机当前 Vault 记住相同目标免提醒并在设置页恢复）。
 - 实时转写仅支持 Obsidian 1.12.3 及以上的桌面端本地文件系统 Vault；旧客户端需要先升级。
 - 首版实时录音只有开始和停止，没有暂停/恢复；异常退出最多可能丢失尚未产生的最后一个短 WebM 分片。
 - 百炼新异步模型和 Google AI Studio 会解析逐词时间戳用于时间轴校准；其他不提供该字段的 Provider 仍不输出逐词时间戳。

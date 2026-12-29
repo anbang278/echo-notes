@@ -7,7 +7,7 @@ import { LocalRecordingQueue, readableFailure, savedProgress, planCompletion, ty
 import { readAudioDurationSeconds } from "./audio/bounded-duration";
 import { createSiliconFlowBilling, describeSiliconFlowCost, SiliconFlowBillingError } from "./providers/siliconflow-billing-modal";
 import {
-	createLegacyGoogle064ConfigurationFingerprint,
+	createLegacyGoogleConfigurationFingerprints,
 	createTranscriptionConfigurationFingerprint
 } from "./transcript/transcript-checkpoint";
 import { readTranscriptFields, readTranscriptSourceReferences } from "./transcript/transcript-source-metadata";
@@ -240,6 +240,11 @@ import {
 	type LocalAsrLeaseOutcome
 } from "./local-asr";
 import {
+	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
+	getGoogleTranscribeModelOption,
+	getGoogleTranscribeModelPolicy
+} from "./providers/gemini-model-catalog";
+import {
 	ALIYUN_FILETRANS_MODEL,
 	ALIYUN_FILETRANS_V30_MODEL,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
@@ -259,6 +264,7 @@ import {
 } from "./settings/settings";
 import {
 	GOOGLE_TRANSCRIBE_GUARD_NOTICES,
+	areGeminiAnalysisSnapshotsEqual,
 	canRetryWithGoogleGuard,
 	captureGeminiTranscribeRequest,
 	getGoogleTranscribeAutoSkipMessage,
@@ -266,6 +272,11 @@ import {
 	requiresPerFileUploadConfirmation,
 	type GeminiTranscribeRequest
 } from "./security/gemini-transcribe-guard";
+import {
+	GoogleUploadReminderStore,
+	type GoogleUploadReminderResetResult,
+	type GoogleUploadReminderStatus
+} from "./security/gemini-upload-reminder";
 import { getSanitizedErrorMessage, sanitizeLogValue } from "./security/redaction";
 import { redactAnalysisInputText } from "./security/content-redaction";
 import {
@@ -502,6 +513,7 @@ export default class EchoNotesPlugin extends Plugin {
 	private processingAudio = new Map<string, Promise<ProcessAudioResult | null>>();
 	private readonly meetingSenseRequests = new Map<string, MeetingSenseRequest>();
 	private geminiRequests?: Map<string, GeminiTranscribeRequest>;
+	private googleUploadReminderStore?: GoogleUploadReminderStore;
 	private activeUploadConfirmModals?: Set<TranscriptionUploadConfirmModal>;
 	private lastGoogleAutoSkipNoticeAt = 0;
 	private siliconFlowUpgradePending: Promise<SiliconFlowUpgradeDecision | null> | null = null;
@@ -2551,11 +2563,28 @@ export default class EchoNotesPlugin extends Plugin {
 			this.notifySettingsChanged();
 			return;
 		}
+		const previousGoogleKey = provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
+			? this.getApiKey(GOOGLE_TRANSCRIBE_PROVIDER_ID).trim()
+			: "";
 		try {
 			this.app.secretStorage.setSecret(getTranscriptionApiKeySecretId(provider), apiKey);
 		} catch (error) {
 			this.log("API Key 保存失败", error);
 			throw new Error(`无法写入 Obsidian SecretStorage：${getSanitizedErrorMessage(error)}`, { cause: error });
+		}
+		if (provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && previousGoogleKey !== apiKey.trim()) {
+			const invalidated = this.getGoogleUploadReminderStore().invalidateOnKeyChange();
+			if (!invalidated.ok) {
+				new Notice(
+					this.settings.copyLanguage === "en"
+						? invalidated.persisted
+							? "Google API Key saved and upload confirmation has been invalidated across restarts, though the stale local storage entry could not be cleared."
+							: "Google API Key saved, but the upload reminder invalidation could not be persisted to storage; upload confirmation has been restored for this session."
+						: invalidated.persisted
+							? "Google API Key 已保存，已使旧上传免提醒在重启后失效，但未能清理本机存储中的旧记录。"
+							: "Google API Key 已保存，但未能将上传提醒失效状态持久化到存储；本次会话已自动恢复上传提醒。"
+				);
+			}
 		}
 		if (this.settings.apiKey !== undefined) {
 			if (provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
@@ -2569,6 +2598,26 @@ export default class EchoNotesPlugin extends Plugin {
 		} else {
 			this.notifySettingsChanged();
 		}
+	}
+
+	async getGoogleUploadReminderStatus(settings: EchoNotesSettings = this.settings): Promise<GoogleUploadReminderStatus> {
+		return this.getGoogleUploadReminderStore().getStatus(settings);
+	}
+
+	resetGoogleUploadReminder(): GoogleUploadReminderResetResult {
+		const result = this.getGoogleUploadReminderStore().reset(this.settings.copyLanguage);
+		this.notifySettingsChanged();
+		return result;
+	}
+
+	private getGoogleUploadReminderStore(): GoogleUploadReminderStore {
+		return (this.googleUploadReminderStore ??= new GoogleUploadReminderStore(this.app));
+	}
+
+	private getGoogleUploadReminderWriteFailedNotice(): string {
+		return this.settings.copyLanguage === "en"
+			? "Could not save your \"don't remind me again\" preference locally. This transcription will continue, and you will be prompted again next time."
+			: "未能在本机保存“我已知晓，不再提醒”选择。本次转写将继续，下次手动转写仍会提醒。";
 	}
 
 	getCachedAudioInputDevices(): AudioInputDevice[] {
@@ -3472,6 +3521,21 @@ export default class EchoNotesPlugin extends Plugin {
 			this.settings.analysisModel, this.settings.analysisBaseUrl, this.settings.analysisTemplates]);
 	}
 
+	private formatGoogleCompletionCapability(modelId: string): string {
+		const en = this.settings.copyLanguage === "en";
+		const policy = getGoogleTranscribeModelPolicy(modelId);
+		const option = policy ? getGoogleTranscribeModelOption(policy.modelId) : undefined;
+		if (!policy || !option) {
+			return en
+				? `Invalid ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} model (${modelId || "not configured"}); local preflight will block upload until a valid model is selected in settings.`
+				: `当前 ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 转写模型无效（${modelId || "未配置"}），本地预检将阻止上传，请先在设置中重新选择有效模型。`;
+		}
+		if (en) {
+			return `Audio will be uploaded to ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} (${option.label}, ${policy.modelId}): confirmation is shown by default before upload, or skipped for later manual uploads to the same destination in this Vault on this device after checking "I understand, don't remind me again". Available in the US; not available in mainland China. Free submissions may be used for product improvement and human review; paid projects may incur charges. Direct upload up to ${policy.directMaxDurationMinutes} minutes; longer or unknown-duration audio is split locally into ~${policy.targetSegmentMinutes}-minute segments (max ${policy.maxSegmentMinutes} minutes each).`;
+		}
+		return `音频将上传至 ${GOOGLE_TRANSCRIBE_DISPLAY_NAME}（${option.label}，${policy.modelId}）：默认在上传前确认，勾选“我已知晓，不再提醒”后对本机此库相同目标的后续手动转写免弹确认窗；美国可用，中国大陆地区暂未开放；免费服务内容可能用于产品改进与人工审阅，付费项目可能产生费用；不超过 ${policy.directMaxDurationMinutes} 分钟可直传，超限或时长未知时按约 ${policy.targetSegmentMinutes} 分钟本地分段上传（每段最长 ${policy.maxSegmentMinutes} 分钟）。`;
+	}
+
 	private completionCost(rows: RecordingRow[]): string {
 		const config = this.settings.offlineTranscription;
 		const dual = this.settings.dualModelProofreading;
@@ -3482,7 +3546,7 @@ export default class EchoNotesPlugin extends Plugin {
 			? "本地 MOSS · 单次 30 分钟、256 MiB，长会议请切换到支持分段的服务。"
 			: isEligibleLocalMlxEndpoint(config.baseUrl) ? "在本机处理，执行前核验服务的分段和断点能力。" : "在本机处理，标准接口未声明分段和断点能力。")
 			: config.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
-				? "音频将逐文件确认后上传至 Google Gemini Transcribe 1（美国可用，中国大陆地区暂未开放；免费服务内容可能用于产品改进与人工审阅，付费项目可能产生费用；超过 15 分钟本地分段上传）。"
+				? this.formatGoogleCompletionCapability(config.model)
 				: "音频将上传到 " + config.provider + "。";
 		return [config.model, seconds ? Math.ceil(seconds / 60) + " 分钟待转写" : "", capability,
 			describeSiliconFlowCost(config, dual.enabled && !validateDualModelConfiguration(config.model, dual.auxiliaryModel) ? dual.auxiliaryModel : undefined, seconds)
@@ -4910,6 +4974,15 @@ export default class EchoNotesPlugin extends Plugin {
 				return null;
 			}
 		}
+		let pendingRememberGoogleChoice: {
+			confirmSettings: EchoNotesSettings;
+			confirmedAnalysisSnapshot: {
+				enabled: boolean;
+				provider: string;
+				baseUrl: string;
+				model: string;
+			};
+		} | null = null;
 		if (requiresPerFileUploadConfirmation(transcriptionConfig.provider, this.settings.confirmBeforeTranscription) && !options.resumeRemoteTask && !options.resumeLocalTask) {
 			if (options.allowUploadConfirmation === false) {
 				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "upload-confirmation-required" });
@@ -4931,19 +5004,47 @@ export default class EchoNotesPlugin extends Plugin {
 				baseUrl: confirmSettings.analysisBaseUrl,
 				model: confirmSettings.analysisModel
 			};
-			const rawDecision = await this.confirmTranscriptionUpload(audioFile, confirmSettings);
-			const confirmed = typeof rawDecision === "boolean" ? rawDecision : rawDecision.confirmed;
-			if (!confirmed) {
-				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "user-cancelled-upload" });
-				new Notice(`已取消转写：${audioFile.name}`);
+			const skipGoogleConfirm = Boolean(gemini) && (await this.getGoogleUploadReminderStatus(confirmSettings)).suppressed;
+			if (
+				!isCurrentAttempt() ||
+				!this.matchesOfflineConfiguration(transcriptionConfig) ||
+				this.getApiKey(transcriptionConfig.provider) !== apiKeySnapshot
+			) {
+				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "queue-cancelled-or-changed" });
+				if (gemini && !this.unloading) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.configChangedAfterConfirm);
 				return null;
 			}
-			const allowGoogle503Retry =
-				Boolean(gemini) &&
-				typeof rawDecision === "object" &&
-				rawDecision !== null &&
-				rawDecision.allowGoogle503Retry === true;
-			gemini?.markConfirmed(confirmedAnalysisSnapshot, allowGoogle503Retry);
+			if (gemini && !gemini.isCurrentSync()) {
+				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "google-guard-changed" });
+				if (!this.unloading) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.guardChangedAfterConfirm);
+				return null;
+			}
+			if (skipGoogleConfirm) {
+				// Skipping the dialog still binds this file's snapshot and never carries over 503 retry consent.
+				gemini?.markConfirmed(confirmedAnalysisSnapshot, false);
+			} else {
+				const rawDecision = await this.confirmTranscriptionUpload(audioFile, confirmSettings);
+				const confirmed = typeof rawDecision === "boolean" ? rawDecision : rawDecision.confirmed;
+				if (!confirmed) {
+					this.diagnostics.complete(diagnostic.id, "skipped", { reason: "user-cancelled-upload" });
+					new Notice(`已取消转写：${audioFile.name}`);
+					return null;
+				}
+				const allowGoogle503Retry =
+					Boolean(gemini) &&
+					typeof rawDecision === "object" &&
+					rawDecision !== null &&
+					rawDecision.allowGoogle503Retry === true;
+				const rememberChoice =
+					Boolean(gemini) &&
+					typeof rawDecision === "object" &&
+					rawDecision !== null &&
+					rawDecision.rememberChoice === true;
+				if (rememberChoice) {
+					pendingRememberGoogleChoice = { confirmSettings, confirmedAnalysisSnapshot };
+				}
+				gemini?.markConfirmed(confirmedAnalysisSnapshot, allowGoogle503Retry);
+			}
 		}
 
 		if (!isCurrentAttempt() || !this.matchesOfflineConfiguration(transcriptionConfig)
@@ -4956,6 +5057,58 @@ export default class EchoNotesPlugin extends Plugin {
 			this.diagnostics.complete(diagnostic.id, "skipped", { reason: "google-guard-changed" });
 			if (!this.unloading) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.guardChangedAfterConfirm);
 			return null;
+		}
+		if (gemini && pendingRememberGoogleChoice && !this.unloading) {
+			const { confirmSettings, confirmedAnalysisSnapshot } = pendingRememberGoogleChoice;
+			const isSaveStillValidSync = (): boolean =>
+				!this.unloading &&
+				isCurrentAttempt() &&
+				this.matchesOfflineConfiguration(transcriptionConfig) &&
+				this.getApiKey(transcriptionConfig.provider) === apiKeySnapshot &&
+				gemini.isCurrentSync() &&
+				areGeminiAnalysisSnapshotsEqual(confirmedAnalysisSnapshot, {
+					enabled: this.settings.analysisEnabled,
+					provider: this.settings.analysisProvider,
+					baseUrl: this.settings.analysisBaseUrl,
+					model: this.settings.analysisModel
+				});
+			const isSaveStillValid = async (): Promise<boolean> => {
+				if (!isSaveStillValidSync()) {
+					return false;
+				}
+				if (!(await this.canUploadGeminiSource(audioFile, sourceNote, options, true))) {
+					return false;
+				}
+				return isSaveStillValidSync();
+			};
+			if (isSaveStillValidSync()) {
+				const saved = await this.getGoogleUploadReminderStore().remember(
+					confirmSettings,
+					isSaveStillValid
+				);
+				if (saved.ok) {
+					this.notifySettingsChanged();
+				} else if (saved.error !== "invalidated-during-save") {
+					new Notice(this.getGoogleUploadReminderWriteFailedNotice());
+				}
+			}
+			// Re-verify after async remember() before creating a running task in Task Center so no ghost running task is written.
+			if (!isCurrentAttempt() || !this.matchesOfflineConfiguration(transcriptionConfig)
+				|| this.getApiKey(transcriptionConfig.provider) !== apiKeySnapshot) {
+				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "queue-cancelled-or-changed" });
+				if (!this.unloading) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.configChangedAfterConfirm);
+				return null;
+			}
+			if (!gemini.isCurrentSync() || !await this.canUploadGeminiSource(audioFile, sourceNote, options)) {
+				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "google-guard-changed" });
+				if (!this.unloading) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.guardChangedAfterConfirm);
+				return null;
+			}
+			if (!isCurrentAttempt() || !gemini.isCurrentSync()) {
+				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "google-guard-changed" });
+				if (!this.unloading) new Notice(GOOGLE_TRANSCRIBE_GUARD_NOTICES.guardChangedAfterConfirm);
+				return null;
+			}
 		}
 		if (meeting && !await this.canUploadMeetingSource(audioFile, sourceNote, options)) {
 			this.diagnostics.complete(diagnostic.id, "skipped", { reason: "private-source" });
@@ -5105,13 +5258,13 @@ export default class EchoNotesPlugin extends Plugin {
 			localAsrLease = await this.acquireLocalAsrLifecycleLease(transcriptionConfig, transcriptionController.signal, (stage) => {
 				this.taskCenter.updateTask(transcriptionTaskId, { stage });
 			});
-			const legacyGoogleFingerprint = gemini
-				? createLegacyGoogle064ConfigurationFingerprint(transcriptionConfig)
-				: null;
+			const legacyGoogleFingerprints = gemini
+				? createLegacyGoogleConfigurationFingerprints(transcriptionConfig)
+				: [];
 			completedSegments = meeting ? [] : await transcriptService.getResumableTranscriptionSegments(
 				audioFile,
 				checkpointIdentity,
-				legacyGoogleFingerprint ? [legacyGoogleFingerprint] : undefined
+				legacyGoogleFingerprints.length > 0 ? legacyGoogleFingerprints : undefined
 			);
 			const initialTranscriptFile = meeting ? existingTranscript : (options.resumeLocalTask || partial) && existingTranscript
 				? existingTranscript
@@ -7351,7 +7504,7 @@ export default class EchoNotesPlugin extends Plugin {
 	private async confirmTranscriptionUpload(
 		audioFile: TFile,
 		settings: EchoNotesSettings
-	): Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean }> {
+	): Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean; rememberChoice?: boolean }> {
 		const isGoogle = settings.offlineTranscription.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
 		if (this.unloading) {
 			return isGoogle ? { confirmed: false, allowGoogle503Retry: false } : false;
@@ -7704,6 +7857,7 @@ class SiliconFlowModelUpgradeModal extends Modal {
 interface UploadConfirmationDecision {
 	confirmed: boolean;
 	allowGoogle503Retry: boolean;
+	rememberChoice?: boolean;
 }
 
 class TranscriptionUploadConfirmModal extends Modal {
@@ -7712,6 +7866,7 @@ class TranscriptionUploadConfirmModal extends Modal {
 	private onResolved: (decision: UploadConfirmationDecision) => void;
 	private resolved = false;
 	private retryOn503Checkbox: HTMLInputElement | null = null;
+	private rememberChoiceCheckbox: HTMLInputElement | null = null;
 
 	constructor(
 		app: App,
@@ -7730,6 +7885,7 @@ class TranscriptionUploadConfirmModal extends Modal {
 		contentEl.empty();
 		contentEl.addClass("echo-notes-upload-confirm-modal");
 		this.retryOn503Checkbox = null;
+		this.rememberChoiceCheckbox = null;
 		const provider = this.settings.offlineTranscription.provider;
 		const dialogCopy = getTranscriptionUploadConfirmCopy(provider, this.settings.copyLanguage);
 		this.titleEl.setText(dialogCopy.title);
@@ -7788,7 +7944,30 @@ class TranscriptionUploadConfirmModal extends Modal {
 			});
 		}
 
-		new Setting(contentEl)
+		const actionsEl = contentEl.createDiv({ cls: "echo-notes-upload-confirm-actions" });
+		if (provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && dialogCopy.rememberChoiceOption) {
+			const rememberOptionEl = actionsEl.createDiv({ cls: "echo-notes-upload-confirm-remember-option" });
+			const rememberLabelEl = rememberOptionEl.createEl("label", { cls: "echo-notes-upload-confirm-remember-label" });
+			const rememberCheckbox = rememberLabelEl.createEl("input", {
+				type: "checkbox",
+				cls: "echo-notes-upload-confirm-remember-checkbox",
+				attr: { "data-google-remember-choice-checkbox": "true" }
+			});
+			// Always default off; completely independent from the per-file 503 retry option.
+			rememberCheckbox.checked = false;
+			this.rememberChoiceCheckbox = rememberCheckbox;
+			const rememberTextEl = rememberLabelEl.createDiv({ cls: "echo-notes-upload-confirm-remember-text" });
+			rememberTextEl.createDiv({
+				cls: "echo-notes-upload-confirm-remember-title",
+				text: dialogCopy.rememberChoiceOption.label
+			});
+			rememberTextEl.createDiv({
+				cls: "echo-notes-upload-confirm-remember-desc",
+				text: dialogCopy.rememberChoiceOption.description
+			});
+		}
+
+		new Setting(actionsEl)
 			.addButton((button) =>
 				button
 					.setButtonText(dialogCopy.cancelLabel)
@@ -7808,6 +7987,7 @@ class TranscriptionUploadConfirmModal extends Modal {
 
 	onClose(): void {
 		this.retryOn503Checkbox = null;
+		this.rememberChoiceCheckbox = null;
 		this.contentEl.empty();
 		if (!this.resolved) {
 			this.resolved = true;
@@ -7820,12 +8000,21 @@ class TranscriptionUploadConfirmModal extends Modal {
 			return;
 		}
 
+		const isGoogle = this.settings.offlineTranscription.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
 		const allowGoogle503Retry =
 			confirmed &&
-			this.settings.offlineTranscription.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID &&
+			isGoogle &&
 			this.retryOn503Checkbox?.checked === true;
+		const rememberChoice =
+			confirmed &&
+			isGoogle &&
+			this.rememberChoiceCheckbox?.checked === true;
 		this.resolved = true;
-		this.onResolved({ confirmed, allowGoogle503Retry });
+		this.onResolved(
+			rememberChoice
+				? { confirmed, allowGoogle503Retry, rememberChoice: true }
+				: { confirmed, allowGoogle503Retry }
+		);
 		this.close();
 	}
 }

@@ -10,9 +10,15 @@ import {
 	computeGemini503RetryDelay,
 	enforceGeminiChunkLimits,
 	estimateGeminiRequestJsonBytes,
+	getGoogleTranscribeModelPolicy,
+	GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_35_MODEL_ID,
 	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_SOFT_TARGET_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_503_MAX_RETRIES,
 	GOOGLE_TRANSCRIBE_503_MAX_RETRY_WAIT_MS,
 	GOOGLE_TRANSCRIBE_BASE_URL,
@@ -34,6 +40,7 @@ import {
 	parseRetryAfterHeader,
 	rebaseGeminiChunksAfterResumePrefix,
 	resolveGoogleDirectAudioMimeType,
+	resolveGoogleTranscribeModelPolicy,
 	sanitizeGeminiResumeSegments
 } from "../src/providers/gemini-transcribe-protocol";
 import {
@@ -66,8 +73,12 @@ import {
 	type TranscriptionConfig
 } from "../src/settings/settings";
 import {
+	createLegacyGoogle064ConfigurationFingerprint,
+	createLegacyGoogle067ConfigurationFingerprint,
+	createLegacyGoogleConfigurationFingerprints,
 	createTranscriptionCheckpoint,
 	createTranscriptionCheckpointIdentity,
+	createTranscriptionConfigurationFingerprint,
 	readResumableTranscriptionSegments,
 	renderTranscriptionCheckpoint
 } from "../src/transcript/transcript-checkpoint";
@@ -265,15 +276,20 @@ test("G2/Registry: 工厂路由 google-transcribe 双模型、拒绝 google-gemi
 	assert.equal(isGoogleTranscribeModelId("GEMINI-TRANSCRIBE-1"), false);
 
 	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
+		const modelPolicy = getGoogleTranscribeModelPolicy(model);
+		assert.ok(modelPolicy);
 		const policy = resolveProviderTranscriptionPolicy({
 			provider: "google-transcribe",
 			model
 		});
 		assert.equal(policy.model, model);
 		assert.equal(policy.supportsChunking, true);
-		assert.equal(policy.maxSourceDurationSeconds, 900);
-		assert.equal(policy.targetSegmentSeconds, 300);
-		assert.equal(policy.minSegmentSeconds, 30);
+		assert.equal(policy.maxInlineRequestBytes, modelPolicy.maxInlineRequestBytes);
+		assert.equal(policy.maxSourceDurationSeconds, modelPolicy.directMaxDurationSeconds);
+		assert.equal(policy.targetSegmentSeconds, modelPolicy.targetSegmentSeconds);
+		assert.equal(policy.maxLocalSegmentSeconds, modelPolicy.maxSegmentSeconds);
+		assert.equal(policy.maxLocalRequestJsonBytes, modelPolicy.maxLocalSegmentJsonBytes);
+		assert.equal(policy.minSegmentSeconds, modelPolicy.minSegmentSeconds);
 		assert.deepEqual(policy.retryableHttpStatuses, []);
 		assert.deepEqual(policy.retryDelaysMs, []);
 		assert.equal(policy.maxSplitDepth, 0);
@@ -285,9 +301,11 @@ test("G2/Registry: 工厂路由 google-transcribe 双模型、拒绝 google-gemi
 	assert.equal(resolveGoogleDirectAudioMimeType("wav"), "audio/wav");
 	assert.equal(resolveGoogleDirectAudioMimeType("mp4"), undefined);
 
-	// 跨层常量一致性：严格区分官方单次上限（15/30 分钟）与插件保守直传上限（900s）及本地切段上限（300s/360s/16MB）
+	// 跨层常量一致性：分模型直传与本地切段上限由单一模型策略解析器提供
 	assert.equal(GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS, 900);
 	assert.equal(GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS, 1800);
+	assert.equal(GOOGLE_TRANSCRIBE_1_DIRECT_MAX_SEGMENT_SECONDS, 900);
+	assert.equal(GOOGLE_TRANSCRIBE_35_DIRECT_MAX_SEGMENT_SECONDS, 1800);
 	assert.equal(GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS, 900);
 	assert.equal(GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES, 100_000_000);
 	assert.equal(GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES, SETTINGS_GOOGLE_MAX_JSON_BYTES);
@@ -299,6 +317,9 @@ test("G2/Registry: 工厂路由 google-transcribe 双模型、拒绝 google-gemi
 	assert.equal(GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS, SETTINGS_GOOGLE_LOCAL_MAX_SEGMENT_SECONDS);
 	assert.equal(GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES, 16_000_000);
 	assert.equal(GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES, SETTINGS_GOOGLE_LOCAL_MAX_JSON_BYTES);
+	assert.equal(GOOGLE_TRANSCRIBE_35_SOFT_TARGET_SEGMENT_SECONDS, 600);
+	assert.equal(GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_SEGMENT_SECONDS, 720);
+	assert.equal(GOOGLE_TRANSCRIBE_35_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES, 32_000_000);
 	assert.equal(GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS, 30);
 	assert.equal(GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS, SETTINGS_GOOGLE_MIN_SEGMENT_SECONDS);
 
@@ -1970,7 +1991,7 @@ test("G4/Regression 1213.637s: 真实诊断样本按 300s/360s/<16MB 切段、�
 	assert.equal(isControlledGoogleTranscribeErrorMessage(caught.message), true);
 	assertNoLeak([caught.message, caught.googleDetails]);
 
-	// 5. 合规短文件对两款模型（含 gemini-3.5-transcribe）统一保持 <= 900s 直传不切段
+	// 5. 合规短文件对两款模型（890s 均在各模型直传上限内）均保持直传不切段
 	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
 		resetRequests();
 		const m4a890 = createSyntheticM4a(890);
@@ -2562,7 +2583,7 @@ test("G4/LegacyResumeBridge: 同音频同模型 0.6.4 旧 840s 有效成功前�
 
 test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁异常均完整透传 model、时长、completedSegments 与重试同意", async () => {
 	const model35 = GOOGLE_TRANSCRIBE_35_MODEL_ID;
-	const longM4a = createSyntheticM4a(1000);
+	const longM4a = createSyntheticM4a(1900);
 	const audioFile = createAudioFile({ extension: "m4a", size: longM4a.byteLength });
 
 	// 1. 本地解码失败（gemini-3.5-transcribe）保留 model、audioDurationSeconds 与 retryConsentGranted
@@ -2586,7 +2607,7 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 			assert.ok(error instanceof TranscriptionError);
 			assert.equal(error.code, "audio_decode_error");
 			assert.equal(error.googleDetails?.model, model35);
-			assert.equal(error.googleDetails?.audioDurationSeconds, 1000);
+			assert.equal(error.googleDetails?.audioDurationSeconds, 1900);
 			assert.equal(error.googleDetails?.completedSegments, 0);
 			assert.equal(error.googleDetails?.retryConsentGranted, true);
 			assertNoLeak([error.message, error.googleDetails]);
@@ -2602,7 +2623,7 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 		{
 			maxRequestJsonBytes: 1000,
 			createSegments: async () => [
-				{ index: 1, total: 1, startSeconds: 0, endSeconds: 1000, audioBuffer: new ArrayBuffer(2048), mimeType: "audio/wav" }
+				{ index: 1, total: 1, startSeconds: 0, endSeconds: 1900, audioBuffer: new ArrayBuffer(2048), mimeType: "audio/wav" }
 			]
 		}
 	);
@@ -2616,7 +2637,7 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 			assert.ok(error instanceof TranscriptionError);
 			assert.equal(error.code, "file_too_large");
 			assert.equal(error.googleDetails?.model, model35);
-			assert.equal(error.googleDetails?.audioDurationSeconds, 1000);
+			assert.equal(error.googleDetails?.audioDurationSeconds, 1900);
 			assert.equal(error.googleDetails?.retryConsentGranted, true);
 			return true;
 		}
@@ -2629,7 +2650,7 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 		SYNTHETIC_API_KEY,
 		{
 			createSegments: async () => [
-				{ index: 1, total: 1, startSeconds: 0, endSeconds: 300, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
+				{ index: 1, total: 1, startSeconds: 0, endSeconds: 600, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
 			]
 		}
 	);
@@ -2644,7 +2665,7 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 			assert.ok(error instanceof TranscriptionError);
 			assert.equal(error.code, "local_configuration_changed");
 			assert.equal(error.googleDetails?.model, model35);
-			assert.equal(error.googleDetails?.audioDurationSeconds, 1000);
+			assert.equal(error.googleDetails?.audioDurationSeconds, 1900);
 			assert.equal(error.googleDetails?.retryConsentGranted, true);
 			return true;
 		}
@@ -2652,8 +2673,8 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 
 	// 4. 多段第 1 段完成后，第 2 段发前/收响后发生取消或门禁抛普通异常 -> 必须携带准确 model、completedSegments=1、segmentIndex=2/2
 	const segChunks = (): WavAudioSegment[] => [
-		{ index: 1, total: 2, startSeconds: 0, endSeconds: 300, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
-		{ index: 2, total: 2, startSeconds: 300, endSeconds: 600, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
+		{ index: 1, total: 2, startSeconds: 0, endSeconds: 600, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+		{ index: 2, total: 2, startSeconds: 600, endSeconds: 1900, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
 	];
 
 	// 4a. 第 2 段收响后门禁抛普通 Error -> 归一化为 source_changed 且携带完整多段上下文
@@ -2663,7 +2684,13 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 		createMockApp(longM4a),
 		createConfig({ model: model35 }),
 		SYNTHETIC_API_KEY,
-		{ createSegments: async () => segChunks() }
+		{
+			createSegments: async () => [
+				{ index: 1, total: 3, startSeconds: 0, endSeconds: 600, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+				{ index: 2, total: 3, startSeconds: 600, endSeconds: 1200, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+				{ index: 3, total: 3, startSeconds: 1200, endSeconds: 1900, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
+			]
+		}
 	);
 	queueResponse(async () => {
 		postCount += 1;
@@ -2691,10 +2718,10 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 			assert.ok(error instanceof TranscriptionError);
 			assert.equal(error.code, "source_changed");
 			assert.equal(error.googleDetails?.model, model35);
-			assert.equal(error.googleDetails?.audioDurationSeconds, 1000);
+			assert.equal(error.googleDetails?.audioDurationSeconds, 1900);
 			assert.equal(error.googleDetails?.completedSegments, 1);
 			assert.equal(error.googleDetails?.segmentIndex, 2);
-			assert.equal(error.googleDetails?.totalSegments, 2);
+			assert.equal(error.googleDetails?.totalSegments, 3);
 			assert.equal(error.googleDetails?.retryConsentGranted, true);
 			assert.equal(isControlledGoogleTranscribeErrorMessage(error.message), true);
 			assertNoLeak([error.message, error.googleDetails]);
@@ -2709,8 +2736,15 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 		createMockApp(longM4a),
 		createConfig({ model: model35 }),
 		SYNTHETIC_API_KEY,
-		{ createSegments: async () => segChunks() }
+		{
+			createSegments: async () => [
+				{ index: 1, total: 3, startSeconds: 0, endSeconds: 600, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+				{ index: 2, total: 3, startSeconds: 600, endSeconds: 1200, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+				{ index: 3, total: 3, startSeconds: 1200, endSeconds: 1900, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
+			]
+		}
 	);
+	void segChunks;
 	queueResponse(
 		makeHttpResponse(
 			makeGeminiSuccessJson([{ audioTranscription: { text: "第1段成功", speakerLabel: "spk:0", words: [{ word: "第1段", startOffset: "0s", endOffset: "1s" }] } }])
@@ -2732,10 +2766,10 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 			assert.ok(error instanceof TranscriptionError);
 			assert.equal(error.code, "cancelled");
 			assert.equal(error.googleDetails?.model, model35);
-			assert.equal(error.googleDetails?.audioDurationSeconds, 1000);
+			assert.equal(error.googleDetails?.audioDurationSeconds, 1900);
 			assert.equal(error.googleDetails?.completedSegments, 1);
 			assert.equal(error.googleDetails?.segmentIndex, 2);
-			assert.equal(error.googleDetails?.totalSegments, 2);
+			assert.equal(error.googleDetails?.totalSegments, 3);
 			assert.equal(error.googleDetails?.retryConsentGranted, true);
 			assert.equal(isControlledGoogleTranscribeErrorMessage(error.message), true);
 			return true;
@@ -3452,12 +3486,24 @@ test("G4/Regression-066-FourSegments-Resume: 合成 1213.637s 四段第二段 HT
 		{ index: 4, total: 4, startSeconds: 900.0, endSeconds: 1213.637, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
 	];
 
-	// 1. 双模型：从头跑四段，第 2 段 HTTP 200 含局部词级倒退/单侧缺失/越界/跨说话人重叠 -> 全段成功且仅偏移一次
+	// 1. 双模型：按各自直传上限构造超限四段（Transcribe 1 用 1213.637s，3.5 用 2413.637s），第 2 段 HTTP 200 含局部词级倒退/单侧缺失/越界 -> 全段成功且仅偏移一次
 	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
 		resetRequests();
-		const chunks = make066Chunks();
+		const is35 = model === GOOGLE_TRANSCRIBE_35_MODEL_ID;
+		const totalDuration = is35 ? 2413.637 : 1213.637;
+		const chunks: WavAudioSegment[] = is35
+			? [
+				{ index: 1, total: 4, startSeconds: 0, endSeconds: 592.9, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+				{ index: 2, total: 4, startSeconds: 592.9, endSeconds: 1201.2, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+				{ index: 3, total: 4, startSeconds: 1201.2, endSeconds: 1800.0, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+				{ index: 4, total: 4, startSeconds: 1800.0, endSeconds: 2413.637, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
+			]
+			: make066Chunks();
+		const seg2Start = chunks[1].startSeconds;
+		const seg3Start = chunks[2].startSeconds;
+		const seg4Start = chunks[3].startSeconds;
 		const provider = new GeminiTranscribeProvider(
-			createMockApp(createSyntheticM4a(1213.637)),
+			createMockApp(createSyntheticM4a(totalDuration)),
 			createConfig({ model, language: "auto" }),
 			SYNTHETIC_API_KEY,
 			{ createSegments: async () => chunks }
@@ -3480,7 +3526,7 @@ test("G4/Regression-066-FourSegments-Resume: 合成 1213.637s 四段第二段 HT
 							text: "第二段局部词时间异常。",
 							speakerLabel: "spk:1",
 							words: [
-								{ word: "第二段", startOffset: "450.0s", endOffset: "455.0s" },
+								{ word: "第二段", startOffset: is35 ? "750.0s" : "450.0s", endOffset: is35 ? "755.0s" : "455.0s" },
 								{ word: "异常", startOffset: "3.0s" }
 							]
 						}
@@ -3518,16 +3564,16 @@ test("G4/Regression-066-FourSegments-Resume: 合成 1213.637s 四段第二段 HT
 		assert.equal(requests.length, 4, `${model}: 四段各自仅发 1 次请求`);
 		assert.equal(result.segments?.length, 4);
 		assert.equal(result.segments?.[1].text, "第二段首句正常。第二段局部词时间异常。第二段尾句正常。");
-		assert.equal(result.segments?.[1].utterances?.[0].startSeconds, 294.9, `${model}: 第二段偏移一次 (292.9 + 2.0)`);
+		assert.equal(result.segments?.[1].utterances?.[0].startSeconds, seg2Start + 2.0, `${model}: 第二段偏移一次`);
 		assert.equal(result.segments?.[1].utterances?.[1].startSeconds, undefined, `${model}: 第二段异常句剥离时间`);
-		assert.equal(result.segments?.[1].utterances?.[2].startSeconds, 304.9, `${model}: 第二段尾句偏移一次 (292.9 + 12.0)`);
-		assert.equal(result.segments?.[2].utterances?.[0].startSeconds, 604.2);
-		assert.equal(result.segments?.[3].utterances?.[0].startSeconds, 905.0);
+		assert.equal(result.segments?.[1].utterances?.[2].startSeconds, seg2Start + 12.0, `${model}: 第二段尾句偏移一次`);
+		assert.equal(result.segments?.[2].utterances?.[0].startSeconds, seg3Start + 3.0);
+		assert.equal(result.segments?.[3].utterances?.[0].startSeconds, seg4Start + 5.0);
 		const summary = readQualitySummary(result);
 		assert.ok(summary?.warnings?.includes("word_timestamps_degraded"), `${model}: 顶层 googleQuality 必须包含 word_timestamps_degraded`);
 		assert.equal(summary?.affectedSegments, 1);
 		assert.equal(summary?.totalSegments, 4);
-		assert.deepEqual(validateResult(result, 1213.637), result.qualityWarnings ?? []);
+		assert.deepEqual(validateResult(result, totalDuration), result.qualityWarnings ?? []);
 	}
 
 	// 2. 从 1/4 断点恢复（第 1 段携带质量告警；第 2/3/4 段均完全合规）：首段 0 重传，仅发 2/3/4 段，且续传后仍保留第 1 段质量告警
@@ -3637,4 +3683,505 @@ test("G4/Regression-066-FourSegments-Resume: 合成 1213.637s 四段第二段 HT
 	assert.equal(dirtyResumed.segments?.[0].utterances?.[1].words, undefined);
 	assert.ok(readQualitySummary(dirtyResumed)?.warnings?.includes("word_timestamps_degraded"));
 	assert.deepEqual(validateResult(dirtyResumed, 1213.637), dirtyResumed.qualityWarnings ?? []);
+});
+
+test("0.6.8/ModelPolicy: 双模型分模型策略解析、3.5 直传上限 1800s 与非 Google 策略不变", () => {
+	// 单一模型目录策略解析器严格白名单校验
+	const catPolicy1 = getGoogleTranscribeModelPolicy(GOOGLE_TRANSCRIBE_DEFAULT_MODEL);
+	assert.ok(catPolicy1);
+	assert.equal(catPolicy1.directMaxDurationSeconds, 900);
+	assert.equal(catPolicy1.directMaxDurationMinutes, 15);
+	assert.equal(catPolicy1.targetSegmentSeconds, 300);
+	assert.equal(catPolicy1.targetSegmentMinutes, 5);
+	assert.equal(catPolicy1.maxSegmentSeconds, 360);
+	assert.equal(catPolicy1.maxSegmentMinutes, 6);
+	assert.equal(catPolicy1.maxLocalSegmentJsonBytes, 16_000_000);
+	assert.equal(catPolicy1.maxLocalSegmentJsonMegabytes, 16);
+	assert.equal(catPolicy1.minSegmentSeconds, 30);
+	assert.equal(catPolicy1.maxInlineRequestBytes, 100_000_000);
+	assert.equal(catPolicy1.maxSpeakers, 8);
+
+	const catPolicy35 = getGoogleTranscribeModelPolicy(GOOGLE_TRANSCRIBE_35_MODEL_ID);
+	assert.ok(catPolicy35);
+	assert.equal(catPolicy35.directMaxDurationSeconds, 1800);
+	assert.equal(catPolicy35.directMaxDurationMinutes, 30);
+	assert.equal(catPolicy35.targetSegmentSeconds, 600);
+	assert.equal(catPolicy35.targetSegmentMinutes, 10);
+	assert.equal(catPolicy35.maxSegmentSeconds, 720);
+	assert.equal(catPolicy35.maxSegmentMinutes, 12);
+	assert.equal(catPolicy35.maxLocalSegmentJsonBytes, 32_000_000);
+	assert.equal(catPolicy35.maxLocalSegmentJsonMegabytes, 32);
+	assert.equal(catPolicy35.minSegmentSeconds, 30);
+	assert.equal(catPolicy35.maxInlineRequestBytes, 100_000_000);
+	assert.equal(catPolicy35.maxSpeakers, 8);
+
+	// 严格白名单拒绝未知模型/空白包裹，UI 兜底解析器回退默认模型
+	assert.equal(getGoogleTranscribeModelPolicy("gemini-2.5-flash"), undefined);
+	assert.equal(getGoogleTranscribeModelPolicy(" gemini-3.5-transcribe "), undefined);
+	assert.equal(getGoogleTranscribeModelPolicy(undefined), undefined);
+	assert.equal(resolveGoogleTranscribeModelPolicy("gemini-2.5-flash").modelId, GOOGLE_TRANSCRIBE_DEFAULT_MODEL);
+	assert.equal(resolveGoogleTranscribeModelPolicy(GOOGLE_TRANSCRIBE_35_MODEL_ID).modelId, GOOGLE_TRANSCRIBE_35_MODEL_ID);
+
+	const policy1 = resolveProviderTranscriptionPolicy({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL
+	});
+	assert.equal(policy1.supportsChunking, true);
+	assert.equal(policy1.maxSourceDurationSeconds, 900);
+	assert.equal(policy1.targetSegmentSeconds, 300);
+	assert.equal(policy1.maxLocalSegmentSeconds, 360);
+	assert.equal(policy1.maxLocalRequestJsonBytes, 16_000_000);
+	assert.equal(policy1.minSegmentSeconds, 30);
+
+	const policy35 = resolveProviderTranscriptionPolicy({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_35_MODEL_ID
+	});
+	assert.equal(policy35.supportsChunking, true);
+	assert.equal(policy35.maxSourceDurationSeconds, 1800, "gemini-3.5-transcribe 可直传上限必须为 30 分钟（1800s）");
+	assert.equal(policy35.targetSegmentSeconds, 600, "gemini-3.5-transcribe 本地切段目标必须为 10 分钟（600s）");
+	assert.equal(policy35.maxLocalSegmentSeconds, 720, "gemini-3.5-transcribe 本地最长分段必须为 12 分钟（720s）");
+	assert.equal(policy35.maxLocalRequestJsonBytes, 32_000_000, "gemini-3.5-transcribe 本地单段 JSON 上限必须为 32 MB");
+	assert.equal(policy35.minSegmentSeconds, 30);
+
+	// enforceGeminiChunkLimits 严格拒绝未知模型，且 3.5 默认使用 720s/<32MB
+	assert.throws(
+		() =>
+			enforceGeminiChunkLimits(
+				[{ index: 1, total: 1, startSeconds: 0, endSeconds: 60, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }],
+				{ model: "gemini-unknown" as never, language: "auto" }
+			),
+		(error: unknown) => error instanceof TranscriptionError && error.code === "invalid_model"
+	);
+	const kept680 = enforceGeminiChunkLimits(
+		[{ index: 1, total: 1, startSeconds: 0, endSeconds: 680, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }],
+		{ model: GOOGLE_TRANSCRIBE_35_MODEL_ID, language: "auto" }
+	);
+	assert.equal(kept680.length, 1, "3.5 下 680s (<=720s) 本地分段不得被旧 360s 拆开");
+
+	// 确认非 Google 服务商既有策略完全不受影响
+	const gsrPolicy = resolveProviderTranscriptionPolicy({
+		provider: "siliconflow",
+		model: "XingChenAGI/XingChenGSR-V1.0"
+	});
+	assert.equal(gsrPolicy.targetSegmentSeconds, 180);
+	const senseVoicePolicy = resolveProviderTranscriptionPolicy({
+		provider: "siliconflow",
+		model: "FunAudioLLM/SenseVoiceSmall"
+	});
+	assert.equal(senseVoicePolicy.targetSegmentSeconds, 600);
+	const mosiPolicy = resolveProviderTranscriptionPolicy({
+		provider: "mosi",
+		model: "moss-transcribe-diarize"
+	});
+	assert.equal(mosiPolicy.targetSegmentSeconds, 180);
+});
+
+test("0.6.8/DirectAndChunkBounds: 双模型直传临界与刚超限、>900s 词级时间、未知时长/超大体积、长尾 720s/32MB 与短尾兼容", async () => {
+	// 1. gemini-transcribe-1: 900s 临界直传 vs 901s 刚超限走 300s/360s/<16MB 本地分段
+	const m4a901 = createSyntheticM4a(901);
+	let t1SegmentOptions: { targetSegmentSeconds?: number; minSegmentSeconds?: number } | undefined;
+	const t1OverProvider = new GeminiTranscribeProvider(
+		createMockApp(m4a901),
+		createConfig({ model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL }),
+		SYNTHETIC_API_KEY,
+		{
+			createSegments: async (_buf, opts) => {
+				t1SegmentOptions = opts;
+				return [
+					{ index: 1, total: 3, startSeconds: 0, endSeconds: 300, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+					{ index: 2, total: 3, startSeconds: 300, endSeconds: 600, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+					{ index: 3, total: 3, startSeconds: 600, endSeconds: 901, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
+				];
+			}
+		}
+	);
+	queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: "t1段1。", speakerLabel: "spk:0", words: [{ word: "t1段1。", startOffset: "1s", endOffset: "2s" }] } }])));
+	queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: "t1段2。", speakerLabel: "spk:0", words: [{ word: "t1段2。", startOffset: "1s", endOffset: "2s" }] } }])));
+	queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: "t1段3。", speakerLabel: "spk:0", words: [{ word: "t1段3。", startOffset: "1s", endOffset: "2s" }] } }])));
+	const t1OverRes = await t1OverProvider.transcribe({
+		audioFile: createAudioFile({ extension: "m4a", size: m4a901.byteLength }),
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(requests.length, 3, "gemini-transcribe-1 901s 刚超 15 分钟必须走本地分段");
+	assert.equal(t1SegmentOptions?.targetSegmentSeconds, 300);
+	assert.equal(t1SegmentOptions?.minSegmentSeconds, 30);
+	assert.equal(t1OverRes.segments?.length, 3);
+
+	// 2. gemini-3.5-transcribe: 恰好 1800s 临界合法 m4a (<100MB, 无断点) -> 原格式直传 1 次且 >900s 词级时间正常通过
+	resetRequests();
+	const m4a1800 = createSyntheticM4a(1800);
+	let t35DirectCalledSegments = false;
+	const t35DirectProvider = new GeminiTranscribeProvider(
+		createMockApp(m4a1800),
+		createConfig({ model: GOOGLE_TRANSCRIBE_35_MODEL_ID }),
+		SYNTHETIC_API_KEY,
+		{
+			createSegments: async () => {
+				t35DirectCalledSegments = true;
+				throw new Error("1800s 合规 3.5 m4a 不应走本地分段");
+			}
+		}
+	);
+	queueResponse(
+		makeHttpResponse(
+			makeGeminiSuccessJson([
+				{
+					audioTranscription: {
+						text: "前半场发言。",
+						speakerLabel: "spk:0",
+						words: [{ word: "前半场发言。", startOffset: "12.5s", endOffset: "18.0s" }]
+					}
+				},
+				{
+					audioTranscription: {
+						text: "超过十五分钟后的发言。",
+						speakerLabel: "spk:1",
+						words: [
+							{ word: "超过十五分钟后的", startOffset: "950.2s", endOffset: "1210.4s" },
+							{ word: "发言。", startOffset: "1795.0s", endOffset: "1799.5s" }
+						]
+					}
+				}
+			])
+		)
+	);
+	const t35DirectRes = await t35DirectProvider.transcribe({
+		audioFile: createAudioFile({ extension: "m4a", size: m4a1800.byteLength }),
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(t35DirectCalledSegments, false, "gemini-3.5-transcribe 1800s 临界不得走本地切段");
+	assert.equal(requests.length, 1, "gemini-3.5-transcribe 1800s 临界必须原格式直传 1 次");
+	assert.equal(requests[0].url, buildGoogleTranscribeEndpoint(GOOGLE_TRANSCRIBE_35_MODEL_ID));
+	assert.equal(JSON.parse(String(requests[0].body)).contents[0].parts[0].inlineData.mimeType, "audio/m4a");
+	assert.equal(t35DirectRes.segments, undefined);
+	assert.equal(t35DirectRes.utterances?.length, 2);
+	assert.equal(t35DirectRes.utterances?.[1].startSeconds, 950.2, "3.5 直传必须保留 >900s 词级起始时间");
+	assert.equal(t35DirectRes.utterances?.[1].endSeconds, 1799.5, "3.5 直传必须保留近 1800s 词级结束时间");
+	assert.equal(t35DirectRes.qualityWarnings, undefined, "合法 >900s 词级时间不得被 900s 硬限误杀降级");
+	assert.deepEqual(validateResult(t35DirectRes, 1800), []);
+
+	// 3. 响应解析纯函数校验：3.5 放行 <=1800s 且拒绝 >1800s 越界；Transcribe 1 仍严格在 900s 拦截
+	const parsed35Over900 = parseGeminiGenerateContentResponse(
+		makeGeminiSuccessJson([
+			{
+				audioTranscription: {
+					text: "三点五长直传词级时间。",
+					speakerLabel: "spk:0",
+					words: [{ word: "长直传", startOffset: "1200.5s", endOffset: "1212.8s" }]
+				}
+			}
+		]),
+		{
+			segmentOffsetSeconds: 0,
+			segmentDurationSeconds: 1213.637,
+			errorDetails: { model: GOOGLE_TRANSCRIBE_35_MODEL_ID }
+		}
+	);
+	assert.equal(parsed35Over900.utterances?.[0].startSeconds, 1200.5);
+	assert.equal(parsed35Over900.utterances?.[0].endSeconds, 1212.8);
+	assert.deepEqual(parsed35Over900.qualityWarnings, []);
+
+	const parsed35Over1800 = parseGeminiGenerateContentResponse(
+		makeGeminiSuccessJson([
+			{
+				audioTranscription: {
+					text: "超过1800s的异常时间。",
+					speakerLabel: "spk:0",
+					words: [{ word: "异常", startOffset: "1850.0s", endOffset: "1855.0s" }]
+				}
+			}
+		]),
+		{
+			segmentOffsetSeconds: 0,
+			segmentDurationSeconds: 1800,
+			errorDetails: { model: GOOGLE_TRANSCRIBE_35_MODEL_ID }
+		}
+	);
+	assert.equal(parsed35Over1800.utterances?.[0].startSeconds, undefined, "3.5 超过 1800s 容差的时间仍须剥离");
+	assert.ok(parsed35Over1800.googleQuality?.warnings.includes("word_timestamps_degraded"));
+
+	const parsed1Over900 = parseGeminiGenerateContentResponse(
+		makeGeminiSuccessJson([
+			{
+				audioTranscription: {
+					text: "Transcribe1超过900s异常时间。",
+					speakerLabel: "spk:0",
+					words: [{ word: "异常", startOffset: "950.0s", endOffset: "955.0s" }]
+				}
+			}
+		]),
+		{
+			segmentOffsetSeconds: 0,
+			segmentDurationSeconds: 900,
+			errorDetails: { model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL }
+		}
+	);
+	assert.equal(parsed1Over900.utterances?.[0].startSeconds, undefined, "Transcribe 1 超过 900s 仍须剥离");
+	assert.ok(parsed1Over900.googleQuality?.warnings.includes("word_timestamps_degraded"));
+
+	// 4. gemini-3.5-transcribe: 1801s 刚超 30 分钟 -> 必须走本地分段，目标 600s、最长 720s、单段 JSON < 32MB，
+	//    680s 合法段不误拆，780s 过长尾段必须强制重切且每段 <= 720s
+	resetRequests();
+	const m4a1801 = createSyntheticM4a(1801);
+	let t35SegmentOptions: { targetSegmentSeconds?: number; minSegmentSeconds?: number } | undefined;
+	const t35OverProvider = new GeminiTranscribeProvider(
+		createMockApp(m4a1801),
+		createConfig({ model: GOOGLE_TRANSCRIBE_35_MODEL_ID }),
+		SYNTHETIC_API_KEY,
+		{
+			createSegments: async (_buf, opts) => {
+				t35SegmentOptions = opts;
+				// 段 1: 680s（<=720s 合法不拆），段 2: 341s，段 3: 780s（超 720s 长尾 -> 必须被强拆为 2 段各 390s）
+				return [
+					{ index: 1, total: 3, startSeconds: 0, endSeconds: 680, audioBuffer: createSyntheticPcmWav(10), mimeType: "audio/wav" },
+					{ index: 2, total: 3, startSeconds: 680, endSeconds: 1021, audioBuffer: createSyntheticPcmWav(10), mimeType: "audio/wav" },
+					{ index: 3, total: 3, startSeconds: 1021, endSeconds: 1801, audioBuffer: createSyntheticPcmWav(10), mimeType: "audio/wav" }
+				];
+			}
+		}
+	);
+	for (let i = 1; i <= 4; i += 1) {
+		queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: `t35段${i}。`, speakerLabel: "spk:0", words: [{ word: `t35段${i}。`, startOffset: "1s", endOffset: "2s" }] } }])));
+	}
+	const t35OverRes = await t35OverProvider.transcribe({
+		audioFile: createAudioFile({ extension: "m4a", size: m4a1801.byteLength }),
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(t35SegmentOptions?.targetSegmentSeconds, 600, "3.5 本地切段软目标必须为 600s");
+	assert.equal(t35SegmentOptions?.minSegmentSeconds, 30, "3.5 本地切段最短目标保持 30s");
+	assert.equal(requests.length, 4, "680s 合法段保持 1 段 + 341s 段 + 780s 超限长尾强拆 2 段 = 4 段");
+	assert.equal(t35OverRes.segments?.length, 4);
+	assert.equal(t35OverRes.segments?.[0].endSeconds, 680, "3.5 下 680s（<=720s）本地分段不得被旧 360s 误拆");
+	for (const seg of t35OverRes.segments ?? []) {
+		assert.ok(seg.endSeconds - seg.startSeconds <= 720, "3.5 每段本地切分必须严格 <= 720s");
+	}
+	assert.equal(t35OverRes.segments?.[3].endSeconds, 1801, "总时长必须完整覆盖至 1801s");
+
+	// 5. gemini-3.5-transcribe 未知时长与合规时长但整文件 JSON >= 100MB：均强制回落本地分段（目标 600s），并兼容短尾（15s < 30s）
+	resetRequests();
+	let unknown35Opts: { targetSegmentSeconds?: number; minSegmentSeconds?: number } | undefined;
+	const unknown35Provider = new GeminiTranscribeProvider(
+		createMockApp(new Uint8Array([1, 2, 3, 4]).buffer),
+		createConfig({ model: GOOGLE_TRANSCRIBE_35_MODEL_ID }),
+		SYNTHETIC_API_KEY,
+		{
+			probeDuration: async () => undefined,
+			createSegments: async (_buf, opts) => {
+				unknown35Opts = opts;
+				return [{ index: 1, total: 1, startSeconds: 0, endSeconds: 15, audioBuffer: createSyntheticPcmWav(15), mimeType: "audio/wav" }];
+			}
+		}
+	);
+	queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: "短尾15秒完成。", speakerLabel: "spk:0", words: [{ word: "短尾15秒", startOffset: "0s", endOffset: "14s" }] } }])));
+	const shortTailRes = await unknown35Provider.transcribe({
+		audioFile: createAudioFile({ extension: "m4a", size: 4 }),
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(unknown35Opts?.targetSegmentSeconds, 600);
+	assert.equal(unknown35Opts?.minSegmentSeconds, 30);
+	assert.equal(requests.length, 1);
+	assert.equal(JSON.parse(String(requests[0].body)).contents[0].parts[0].inlineData.mimeType, "audio/wav");
+	assert.equal(shortTailRes.text, "短尾15秒完成。");
+
+	// 6. 3.5 时长 1200s（<=1800s）但原始文件直传估算 JSON 超出上限 -> 拒绝原格式直传，走 600s 本地分段
+	resetRequests();
+	let oversized35Opts: { targetSegmentSeconds?: number; minSegmentSeconds?: number } | undefined;
+	const bigM4a = new ArrayBuffer(2048);
+	const oversized35Provider = new GeminiTranscribeProvider(
+		createMockApp(bigM4a),
+		createConfig({ model: GOOGLE_TRANSCRIBE_35_MODEL_ID }),
+		SYNTHETIC_API_KEY,
+		{
+			probeDuration: async () => 1200,
+			maxRequestJsonBytes: 1500,
+			createSegments: async (_buf, opts) => {
+				oversized35Opts = opts;
+				return [
+					{ index: 1, total: 2, startSeconds: 0, endSeconds: 600, audioBuffer: createSyntheticPcmWav(0.01), mimeType: "audio/wav" },
+					{ index: 2, total: 2, startSeconds: 600, endSeconds: 1200, audioBuffer: createSyntheticPcmWav(0.01), mimeType: "audio/wav" }
+				];
+			}
+		}
+	);
+	queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: "大文件段1。", speakerLabel: "spk:0", words: [{ word: "段1", startOffset: "0s", endOffset: "1s" }] } }])));
+	queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: "大文件段2。", speakerLabel: "spk:0", words: [{ word: "段2", startOffset: "0s", endOffset: "1s" }] } }])));
+	const oversized35Res = await oversized35Provider.transcribe({
+		audioFile: createAudioFile({ extension: "m4a", size: bigM4a.byteLength }),
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(oversized35Opts?.targetSegmentSeconds, 600);
+	assert.equal(requests.length, 2);
+	assert.equal(JSON.parse(String(requests[0].body)).contents[0].parts[0].inlineData.mimeType, "audio/wav");
+	assert.equal(oversized35Res.segments?.length, 2);
+});
+
+test("0.6.8/Legacy067Resume35: 3.5 指纹独立、0.6.7 旧首段断点重启禁止直传并按 600s/720s/<32MB 仅传余段、跨模型拒绝", async () => {
+	// 1. 指纹区分：Transcribe 1 与 3.5 各自携带自身策略指纹；3.5 新策略指纹不得与 0.6.7 旧策略（900/300/360/16MB）混同
+	const config1 = createConfig({ model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL, language: "auto" });
+	const config35 = createConfig({ model: GOOGLE_TRANSCRIBE_35_MODEL_ID, language: "auto" });
+	const fp1 = createTranscriptionConfigurationFingerprint(config1);
+	const fp35 = createTranscriptionConfigurationFingerprint(config35);
+	assert.notEqual(fp1, fp35);
+
+	// 用同一 0.6.7 规则手工比对：0.6.8 升级后，Transcribe 1 保持 0.6.7 原指纹不变；3.5 升级为 1800/600/720/32MB 新指纹
+	const legacy067Config35Fingerprint = (() => {
+		const serialized = JSON.stringify({
+			segmentationVersion: 1,
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			language: "auto",
+			credentialRevision: undefined,
+			aliyunFiletrans: undefined,
+			localEnhancement: undefined,
+			googleTranscribe: {
+				maxSegmentSeconds: 900,
+				softTargetSegmentSeconds: 300,
+				localChunkMaxSegmentSeconds: 360,
+				localChunkMaxRequestJsonBytes: 16_000_000,
+				maxSpeakers: 8,
+				mode: "VERBATIM",
+				diarization: true,
+				wordTimestamp: true
+			}
+		});
+		const hash32 = (value: string, seed: number): string => {
+			let hash = seed >>> 0;
+			for (let i = 0; i < value.length; i += 1) {
+				hash ^= value.charCodeAt(i);
+				hash = Math.imul(hash, 0x01000193) >>> 0;
+			}
+			return hash.toString(16).padStart(8, "0");
+		};
+		return `${hash32(serialized, 0x811c9dc5)}${hash32(serialized, 0x9e3779b9)}${serialized.length.toString(16).padStart(8, "0")}`;
+	})();
+	assert.notEqual(fp35, legacy067Config35Fingerprint, "3.5 0.6.8 新策略（1800/600/720/32MB）指纹必须区别于 0.6.7 旧策略指纹");
+
+	// 精确校验各模型历史指纹解析器：1 保持 0.6.4 兼容且无 0.6.7 迁移；3.5 仅识别 0.6.7 旧策略且不匹配 0.6.4；未知模型返回空
+	assert.equal(createLegacyGoogle067ConfigurationFingerprint(config1), null);
+	assert.equal(createLegacyGoogle067ConfigurationFingerprint(config35), legacy067Config35Fingerprint);
+	assert.equal(createLegacyGoogle064ConfigurationFingerprint(config35), null);
+	assert.deepEqual(
+		createLegacyGoogleConfigurationFingerprints(config1),
+		[createLegacyGoogle064ConfigurationFingerprint(config1)!]
+	);
+	assert.deepEqual(
+		createLegacyGoogleConfigurationFingerprints(config35),
+		[legacy067Config35Fingerprint]
+	);
+	assert.deepEqual(
+		createLegacyGoogleConfigurationFingerprints(createConfig({ model: "gemini-unknown" })),
+		[]
+	);
+
+	// 2. 跨模型拒绝 + 同模型 0.6.7 断点准确读入：3.5 的断点切到 gemini-transcribe-1（或反向）绝不可复用
+	const audioFile = createAudioFile({ extension: "m4a", size: 4096, mtime: 1_700_000_999_000 });
+	const legacy067Seg1: TranscriptionSegment = {
+		index: 1,
+		total: 4,
+		startSeconds: 0,
+		endSeconds: 292.9,
+		text: "0.6.7 3.5 已完成首段。",
+		traceId: "req-067-35-seg1",
+		utterances: [
+			{ speakerId: "spk:0", text: "0.6.7 3.5 已完成首段。", startSeconds: 1.0, endSeconds: 5.0 }
+		],
+		googleQuality: {
+			warnings: ["word_timestamps_degraded"],
+			affectedSegments: 1,
+			degradedTimestampCount: 1
+		}
+	};
+	const checkpoint35Doc = renderTranscriptionCheckpoint(
+		createTranscriptionCheckpoint(
+			{
+				...createTranscriptionCheckpointIdentity(audioFile, config35),
+				configurationFingerprint: legacy067Config35Fingerprint
+			},
+			[legacy067Seg1]
+		)
+	);
+	const loadedLegacy35 = readResumableTranscriptionSegments(
+		checkpoint35Doc,
+		createTranscriptionCheckpointIdentity(audioFile, config35),
+		createLegacyGoogleConfigurationFingerprints(config35)
+	);
+	assert.equal(loadedLegacy35.length, 1, "同模型 3.5 必须通过 createLegacyGoogleConfigurationFingerprints 精准读出 0.6.7 有效首段");
+	assert.equal(loadedLegacy35[0].endSeconds, 292.9);
+	assert.deepEqual(
+		readResumableTranscriptionSegments(
+			checkpoint35Doc,
+			createTranscriptionCheckpointIdentity(audioFile, config1),
+			createLegacyGoogleConfigurationFingerprints(config1)
+		),
+		[],
+		"切到 gemini-transcribe-1 时绝不可复用 gemini-3.5-transcribe 历史断点"
+	);
+	assert.deepEqual(
+		readResumableTranscriptionSegments(
+			checkpoint35Doc,
+			createTranscriptionCheckpointIdentity(audioFile, config1),
+			[legacy067Config35Fingerprint]
+		),
+		[],
+		"即使显式传入 3.5 旧指纹，切换模型仍必须被 base identity 拒绝"
+	);
+
+	// 3. 同模型 3.5 携带 0.6.7 已完成首段（0~292.9s），整文件 1213.637s 在新版虽可直传但因存在断点必须禁止直传，
+	//    保留首段（零重传）、以 3.5 新策略（600s/720s/<32MB）仅处理余段 920.737s 为 2 段、不合并跨段发言人且保留首段质量告警
+	resetRequests();
+	const decodedFor35: WavAudioSegment[] = [
+		{ index: 1, total: 2, startSeconds: 0, endSeconds: 600, audioBuffer: createSyntheticPcmWav(600), mimeType: "audio/wav" },
+		{ index: 2, total: 2, startSeconds: 600, endSeconds: 1213.637, audioBuffer: createSyntheticPcmWav(613.637), mimeType: "audio/wav" }
+	];
+	let decodeTargetSeconds: number | undefined;
+	const resume35Provider = new GeminiTranscribeProvider(
+		createMockApp(createSyntheticM4a(1213.637)),
+		config35,
+		SYNTHETIC_API_KEY,
+		{
+			createSegments: async (_buf, opts) => {
+				decodeTargetSeconds = opts?.targetSegmentSeconds;
+				return decodedFor35;
+			}
+		}
+	);
+	queueResponse(
+		makeHttpResponse(
+			makeGeminiSuccessJson([
+				{ audioTranscription: { text: "3.5新策略余段一。", speakerLabel: "spk:0", words: [{ word: "余段一", startOffset: "2.0s", endOffset: "5.0s" }] } }
+			]),
+			200,
+			{ "x-request-id": "req-35-tail-1" }
+		)
+	);
+	queueResponse(
+		makeHttpResponse(
+			makeGeminiSuccessJson([
+				{ audioTranscription: { text: "3.5新策略余段二。", speakerLabel: "spk:0", words: [{ word: "余段二", startOffset: "1.0s", endOffset: "4.0s" }] } }
+			]),
+			200,
+			{ "x-request-id": "req-35-tail-2" }
+		)
+	);
+	const resumed35 = await resume35Provider.transcribe({
+		audioFile,
+		language: "auto",
+		resumeSegments: [legacy067Seg1],
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(decodeTargetSeconds, 600, "3.5 续传解码目标必须为 600s");
+	assert.equal(requests.length, 2, "0.6.7 3.5 首段 0~292.9s 绝不重发；余段 920.737s 按 600s/720s 新策略应只发 2 段（非旧 300s 的 3 段）");
+	assert.equal(resumed35.segments?.length, 3, "旧首段 + 新余段 2 段 = 总计 3 段");
+	assert.equal(resumed35.utterances, undefined, "多段结果严禁扁平化合并跨段发言人");
+	assert.equal(resumed35.segments?.[0].text, "0.6.7 3.5 已完成首段。");
+	assert.equal(resumed35.segments?.[0].endSeconds, 292.9);
+	assert.ok(Math.abs((resumed35.segments?.[1].startSeconds ?? 0) - 292.9) <= 0.001);
+	assert.ok((resumed35.segments?.[1].endSeconds ?? 0) - (resumed35.segments?.[1].startSeconds ?? 0) <= 720);
+	assert.ok((resumed35.segments?.[2].endSeconds ?? 0) - (resumed35.segments?.[2].startSeconds ?? 0) <= 720);
+	assert.ok(Math.abs((resumed35.segments?.[2].endSeconds ?? 0) - 1213.637) <= 0.001);
+	assert.ok(resumed35.googleQuality?.warnings?.includes("word_timestamps_degraded"), "续传后必须保留旧首段质量告警");
+	assert.ok((resumed35.qualityWarnings?.length ?? 0) >= 1);
+	assert.deepEqual(validateResult(resumed35, 1213.637), resumed35.qualityWarnings ?? []);
 });

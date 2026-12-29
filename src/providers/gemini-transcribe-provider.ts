@@ -20,18 +20,14 @@ import {
 	createGoogleTimeoutError,
 	enforceGeminiChunkLimits,
 	estimateGeminiRequestJsonBytes,
+	getGoogleTranscribeModelPolicy,
 	GOOGLE_TRANSCRIBE_503_MAX_RETRIES,
 	GOOGLE_TRANSCRIBE_503_MAX_RETRY_WAIT_MS,
 	GOOGLE_TRANSCRIBE_503_RETRY_BASE_DELAYS_MS,
 	GOOGLE_TRANSCRIBE_DEFAULT_REQUEST_TIMEOUT_MS,
 	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
-	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
-	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
-	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
-	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
-	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
 	isGoogleTranscribeBaseUrl,
 	isRetryableGemini503Failure,
 	parseGeminiGenerateContentResponse,
@@ -81,7 +77,7 @@ export interface GeminiTranscribeProviderDependencies {
  * Google AI Studio 文件转写 Provider（严格双模型白名单：gemini-transcribe-1 / gemini-3.5-transcribe）。
  * 强制要求每次请求（含每次 503 重试）发前与收响后通过 assertGeminiCurrent 校验；
  * 默认不重试，仅在本次显式同意下对明确 HTTP 503 执行最多额外 2 次可取消退避重试；
- * 严格执行合规短文件统一保守 15 分钟直传上限与长录音 300s/360s/<16 MB 本地切段上限。
+ * 通过单一模型策略解析器按模型执行直传与本地切段上限（Transcribe 1: ≤15m / 5m / 6m / <16 MB；3.5: ≤30m / 10m / 12m / <32 MB）。
  */
 export class GeminiTranscribeProvider implements TranscriptionProvider {
 	readonly id = GOOGLE_TRANSCRIBE_PROVIDER_ID;
@@ -101,8 +97,8 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 	) => Promise<WavAudioSegment[]>;
 	private readonly requestTimeoutMs: number;
 	private readonly maxRequestJsonBytes: number;
-	private readonly localChunkMaxSegmentSeconds: number;
-	private readonly localChunkMaxRequestJsonBytes: number;
+	private readonly localChunkMaxSegmentSecondsOverride?: number;
+	private readonly localChunkMaxRequestJsonBytesOverride?: number;
 	private readonly customSleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	private readonly random: () => number;
 	private readonly now: () => number;
@@ -123,14 +119,8 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 		this.createSegments = dependencies.createSegments ?? createWavAudioSegments;
 		this.requestTimeoutMs = dependencies.requestTimeoutMs ?? GOOGLE_TRANSCRIBE_DEFAULT_REQUEST_TIMEOUT_MS;
 		this.maxRequestJsonBytes = dependencies.maxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES;
-		this.localChunkMaxSegmentSeconds = Math.min(
-			dependencies.localChunkMaxSegmentSeconds ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
-			GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS
-		);
-		this.localChunkMaxRequestJsonBytes = Math.min(
-			dependencies.localChunkMaxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
-			GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES
-		);
+		this.localChunkMaxSegmentSecondsOverride = dependencies.localChunkMaxSegmentSeconds;
+		this.localChunkMaxRequestJsonBytesOverride = dependencies.localChunkMaxRequestJsonBytes;
 		this.customSleep = dependencies.sleep;
 		this.random = dependencies.random ?? Math.random;
 		this.now = dependencies.now ?? Date.now;
@@ -159,8 +149,30 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			throw createControlledGoogleError("api_error", undefined, undefined, false, createGoogleErrorDetails("http_other", getRuntimeDetails()));
 		}
 		const selectedModel = resolveGoogleTranscribeModel(this.settings.model, getRuntimeDetails());
+		const modelPolicy = getGoogleTranscribeModelPolicy(selectedModel);
+		if (!modelPolicy) {
+			throw createControlledGoogleError(
+				"invalid_model",
+				undefined,
+				undefined,
+				false,
+				createGoogleErrorDetails("invalid_model", getRuntimeDetails())
+			);
+		}
 		const endpoint = buildGoogleTranscribeEndpoint(selectedModel);
 		runtimeDetails.model = selectedModel;
+		const directMaxSegmentSeconds = modelPolicy.directMaxDurationSeconds;
+		const directMaxRequestJsonBytes = Math.min(this.maxRequestJsonBytes, modelPolicy.maxInlineRequestBytes);
+		const localChunkTargetSegmentSeconds = modelPolicy.targetSegmentSeconds;
+		const localChunkMinSegmentSeconds = modelPolicy.minSegmentSeconds;
+		const localChunkMaxSegmentSeconds = Math.min(
+			this.localChunkMaxSegmentSecondsOverride ?? modelPolicy.maxSegmentSeconds,
+			directMaxSegmentSeconds
+		);
+		const localChunkMaxRequestJsonBytes = Math.min(
+			directMaxRequestJsonBytes,
+			this.localChunkMaxRequestJsonBytesOverride ?? modelPolicy.maxLocalSegmentJsonBytes
+		);
 
 		if (input.resumeRemoteTask || input.resumeLocalTask) {
 			throw createControlledGoogleError("api_error", undefined, undefined, false, createGoogleErrorDetails("http_other", getRuntimeDetails()));
@@ -216,7 +228,9 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 		await assertCurrent();
 
 		const hasRawResumeSegments = Boolean(input.resumeSegments && input.resumeSegments.length > 0);
-		const sanitizedResumeSegments = sanitizeGeminiResumeSegments(input.resumeSegments);
+		const sanitizedResumeSegments = sanitizeGeminiResumeSegments(input.resumeSegments, {
+			model: selectedModel
+		});
 		const directEstimatedJsonBytes = directMimeType
 			? estimateGeminiRequestJsonBytes(audioBuffer.byteLength, directMimeType, language)
 			: Number.POSITIVE_INFINITY;
@@ -226,8 +240,8 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			durationSeconds !== undefined &&
 			Number.isFinite(durationSeconds) &&
 			durationSeconds > 0 &&
-			durationSeconds <= GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS &&
-			directEstimatedJsonBytes < this.maxRequestJsonBytes;
+			durationSeconds <= directMaxSegmentSeconds &&
+			directEstimatedJsonBytes < directMaxRequestJsonBytes;
 
 		input.diagnostics?.event("configuration", "google-transcribe-configuration", {
 			provider: this.id,
@@ -238,6 +252,10 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			audioBytes: audioBuffer.byteLength,
 			durationSeconds,
 			directUpload: canDirectUpload,
+			directMaxDurationSeconds: directMaxSegmentSeconds,
+			localTargetSegmentSeconds: localChunkTargetSegmentSeconds,
+			localMaxSegmentSeconds: localChunkMaxSegmentSeconds,
+			localMaxRequestJsonBytes: localChunkMaxRequestJsonBytes,
 			resumedSegments: sanitizedResumeSegments.length,
 			allow503Retry: retryConsentGranted
 		});
@@ -260,7 +278,7 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 				input,
 				assertCurrent,
 				retryConsentGranted,
-				maxRequestJsonBytes: this.maxRequestJsonBytes,
+				maxRequestJsonBytes: directMaxRequestJsonBytes,
 				audioDurationSeconds: durationSeconds,
 				segmentOffsetSeconds: 0,
 				segmentDurationSeconds: durationSeconds,
@@ -279,13 +297,16 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			};
 		}
 
-		const localChunkMaxJsonBytes = Math.min(this.maxRequestJsonBytes, this.localChunkMaxRequestJsonBytes);
-		const decodedChunks = await this.decodeAndEnforceWavChunks(
+		const decodedChunks = await this.decodeAndEnforceWavChunks({
 			audioBuffer,
+			selectedModel,
 			language,
-			localChunkMaxJsonBytes,
-			getRuntimeDetails()
-		);
+			targetSegmentSeconds: localChunkTargetSegmentSeconds,
+			minSegmentSeconds: localChunkMinSegmentSeconds,
+			maxSegmentSeconds: localChunkMaxSegmentSeconds,
+			maxRequestJsonBytes: localChunkMaxRequestJsonBytes,
+			errorDetails: getRuntimeDetails()
+		});
 		const decodedTotalDuration = decodedChunks.at(-1)?.endSeconds;
 		if (
 			runtimeDetails.audioDurationSeconds === undefined &&
@@ -305,11 +326,12 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 		}
 		const preparedChunks = hasRawResumeSegments
 			? rebaseGeminiChunksAfterResumePrefix(decodedChunks, input.resumeSegments, {
+				model: selectedModel,
 				language,
-				targetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
-				minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
-				maxSegmentSeconds: this.localChunkMaxSegmentSeconds,
-				maxRequestJsonBytes: localChunkMaxJsonBytes,
+				targetSegmentSeconds: localChunkTargetSegmentSeconds,
+				minSegmentSeconds: localChunkMinSegmentSeconds,
+				maxSegmentSeconds: localChunkMaxSegmentSeconds,
+				maxRequestJsonBytes: localChunkMaxRequestJsonBytes,
 				errorDetails: getRuntimeDetails()
 			})
 			: decodedChunks;
@@ -329,7 +351,7 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			input,
 			assertCurrent,
 			retryConsentGranted,
-			maxRequestJsonBytes: localChunkMaxJsonBytes,
+			maxRequestJsonBytes: localChunkMaxRequestJsonBytes,
 			audioDurationSeconds: effectiveAudioDurationSeconds,
 			resumeSegments: sanitizedResumeSegments
 		});
@@ -529,17 +551,31 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 		};
 	}
 
-	private async decodeAndEnforceWavChunks(
-		audioBuffer: ArrayBuffer,
-		language: ReturnType<typeof resolveGoogleTranscribeLanguage>,
-		localChunkMaxJsonBytes: number,
-		errorDetails: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>
-	): Promise<WavAudioSegment[]> {
+	private async decodeAndEnforceWavChunks(params: {
+		audioBuffer: ArrayBuffer;
+		selectedModel: GoogleTranscribeModelId;
+		language: ReturnType<typeof resolveGoogleTranscribeLanguage>;
+		targetSegmentSeconds: number;
+		minSegmentSeconds: number;
+		maxSegmentSeconds: number;
+		maxRequestJsonBytes: number;
+		errorDetails: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>;
+	}): Promise<WavAudioSegment[]> {
+		const {
+			audioBuffer,
+			selectedModel,
+			language,
+			targetSegmentSeconds,
+			minSegmentSeconds,
+			maxSegmentSeconds,
+			maxRequestJsonBytes,
+			errorDetails
+		} = params;
 		let rawChunks: WavAudioSegment[];
 		try {
 			rawChunks = await this.createSegments(audioBuffer, {
-				targetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
-				minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS
+				targetSegmentSeconds,
+				minSegmentSeconds
 			});
 		} catch {
 			throw createControlledGoogleError(
@@ -552,9 +588,10 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 		}
 
 		return enforceGeminiChunkLimits(rawChunks, {
+			model: selectedModel,
 			language,
-			maxSegmentSeconds: this.localChunkMaxSegmentSeconds,
-			maxRequestJsonBytes: localChunkMaxJsonBytes,
+			maxSegmentSeconds,
+			maxRequestJsonBytes,
 			errorDetails
 		});
 	}
@@ -826,6 +863,7 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 
 			try {
 				return parseGeminiGenerateContentResponse(parsedJson, {
+					model: selectedModel,
 					segmentOffsetSeconds,
 					segmentDurationSeconds,
 					traceId,

@@ -105,6 +105,7 @@ import {
 	normalizeGoogleTranscribeLanguage,
 	normalizeGoogleTranscribeModel,
 	normalizeTranscriptionLanguageForProvider,
+	resolveGoogleTranscribeModelPolicy,
 	switchOfflineTranscriptionProvider,
 	validateLocalOpenAIBaseUrl,
 	parseRecognitionKeywordsInput,
@@ -228,6 +229,10 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	private localProbe?: AbortController;
 	private refreshModelInfo?: () => void;
 	private refreshFusionPrice?: () => void;
+	private refreshGooglePolicyNotice?: (modelId: string) => void;
+	private refreshGoogleReminderUi?: () => Promise<void>;
+	private syncGoogleAutomationConfirmUi?: (suppressed: boolean) => void;
+	private googleReminderSyncGeneration = 0;
 	private plugin: EchoNotesPlugin;
 	private settingsContainerEl: HTMLElement | null = null;
 	private activeSettingsStage: SettingsStage = "transcription";
@@ -383,6 +388,10 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		this.localProbe = undefined;
 		this.refreshModelInfo = undefined;
 		this.refreshFusionPrice = undefined;
+		this.refreshGooglePolicyNotice = undefined;
+		this.refreshGoogleReminderUi = undefined;
+		this.syncGoogleAutomationConfirmUi = undefined;
+		this.googleReminderSyncGeneration += 1;
 	}
 
 	private schedulePriceChange(): void {
@@ -614,6 +623,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	): void {
 		this.activeSettingsStage = stage;
 		if (stage !== "transcription") this.localAsrDiscoveryHandle?.cancel();
+		if (stage === "transcription") void this.refreshGoogleReminderUi?.();
 		for (const candidate of ENABLED_SETTINGS_STAGES) {
 			const isActive = candidate === stage;
 			const buttonEl = workflowEl.querySelector<HTMLButtonElement>(
@@ -922,22 +932,38 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			? (en
 				? "MeetingSense requires manual confirmation for each upload. Your other providers keep their settings."
 				: "MeetingSense 需要手动确认上传，后台任务会跳过。其他服务商仍沿用原有设置。")
-			: (en
-				? `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} requires manual confirmation for each file before upload. Background automation is skipped. Switching to another provider restores your previous setting.`
-				: `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 每次外发前必须逐文件手动确认，后台自动任务会跳过。切换到其他服务商后会恢复你原有的设置。`);
-		new Setting(containerEl)
+			: this.formatGoogleAutomationConfirmDescription(false, en);
+		let confirmToggle: ToggleComponent | null = null;
+		let syncingConfirmToggle = false;
+		const confirmSetting = new Setting(containerEl)
 			.setName("手动转写前确认上传")
 			.setDesc(manualUploadOnly ? manualOnly : "开启后，手动转写会先显示服务商、Base URL、模型和文件大小；自动化转写会跳过需要确认的上传，避免后台发送音频。")
-			.addToggle((toggle) =>
-				toggle
+			.addToggle((toggle) => {
+				confirmToggle = toggle;
+				return toggle
 					.setValue(manualUploadOnly || this.plugin.settings.confirmBeforeTranscription)
 					.setDisabled(manualUploadOnly)
 					.onChange(async (value) => {
-						if (manualUploadOnly) return;
+						if (manualUploadOnly || syncingConfirmToggle) return;
 						this.plugin.settings.confirmBeforeTranscription = value;
 						await this.plugin.saveSettings();
-					})
-			);
+					});
+			});
+		if (googleTranscribe) {
+			this.syncGoogleAutomationConfirmUi = (suppressed: boolean) => {
+				if (!confirmSetting.settingEl.isConnected || !confirmToggle) return;
+				syncingConfirmToggle = true;
+				try {
+					confirmToggle.setValue(!suppressed);
+					confirmToggle.setDisabled(true);
+				} finally {
+					syncingConfirmToggle = false;
+				}
+				confirmSetting.setDesc(this.formatGoogleAutomationConfirmDescription(suppressed, en));
+			};
+			// Ensure the automation panel reflects the live local reminder state even if opened directly.
+			void this.refreshGoogleReminderUi?.();
+		}
 
 		new Setting(containerEl)
 			.setName("跳过已存在 transcript")
@@ -980,8 +1006,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					? (en ? "New recordings are not uploaded automatically." : "新增录音不会自动上传。")
 					: googleTranscribe
 						? (en
-							? `New recordings are not uploaded automatically to ${GOOGLE_TRANSCRIBE_DISPLAY_NAME}. Transcribe each file manually after confirmation. Switching away restores your previous setting.`
-							: `新增录音不会自动上传到 ${GOOGLE_TRANSCRIBE_DISPLAY_NAME}；请在确认后手动逐文件发起转写。切换到其他服务商后会恢复原有设置。`)
+							? `New recordings are not uploaded automatically to ${GOOGLE_TRANSCRIBE_DISPLAY_NAME}. Start transcription manually instead. Switching away restores your previous setting.`
+							: `新增录音不会自动上传到 ${GOOGLE_TRANSCRIBE_DISPLAY_NAME}；请手动发起转写。切换到其他服务商后会恢复原有设置。`)
 						: "监听 Vault 新增音频文件，并在后台上传到当前转写服务商以自动生成转写稿；该模式没有来源笔记隐私标记，也不会回写来源笔记。"
 			)
 			.addToggle((toggle) =>
@@ -1085,6 +1111,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			(section) => {
 				this.activeTranscriptionSettingsSection = section;
 				if (section !== "advanced") this.localAsrDiscoveryHandle?.cancel();
+				if (section === "service" || section === "automation") void this.refreshGoogleReminderUi?.();
 			}
 		);
 	}
@@ -1165,8 +1192,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 							: "SenseVoice 仅限公司内网。确认后将整场录音上传到公司 Windows 服务，稿件不会自动发送给外部分析或记忆服务。")
 						: isGoogleTranscribe
 							? (en
-								? "Manually transcribes existing recordings with per-file confirmation before upload."
-								: "手动逐文件转写已有录音，每次外发前必须确认。")
+								? "Manually transcribes existing recordings; prompts before upload by default and skips background automation."
+								: "手动转写已有录音；默认上传前提醒确认，不支持后台自动上传。")
 							: "选择用于 Vault 中已有音频文件转写的服务商。"
 			)
 			.addDropdown((dropdown) => {
@@ -1191,7 +1218,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 		if (isGoogleTranscribe) {
 			this.renderGoogleTranscribeModelSetting(containerEl, config, en);
-			this.renderGoogleTranscribeNotice(containerEl, en);
+			this.renderGoogleTranscribeNotice(containerEl, config.model, en);
 		}
 
 		const apiKey = this.plugin.getApiKey(config.provider, config.baseUrl);
@@ -1227,6 +1254,9 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				if (this.getSelectedTranscriptionConfig().provider !== config.provider) return;
 				await this.plugin.saveApiKey(config.provider, value);
 				this.setSecretSaveStatus(apiKeyStatusEl, value ? "saved" : "cleared");
+				if (isGoogleTranscribe) {
+					void this.refreshGoogleReminderUi?.();
+				}
 			}, (value) => {
 				if (!value) return undefined;
 				if (isGoogleTranscribe) {
@@ -1237,6 +1267,10 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			return text;
 		});
 		if (!isMeetingSense) apiKeySetting.controlEl.append(apiKeyStatusEl);
+
+		if (isGoogleTranscribe) {
+			this.renderGoogleUploadReminderSetting(containerEl, en);
+		}
 
 		if (!isRealtime && config.provider === "aliyun-bailian") {
 			new Setting(containerEl)
@@ -1539,6 +1573,21 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 	}
 
+	private formatGoogleTranscribeModelDescription(modelId: string, lang: CopyLanguage): string {
+		const option = getGoogleTranscribeModelOption(modelId) ?? GOOGLE_TRANSCRIBE_MODEL_OPTIONS[0];
+		const policy = resolveGoogleTranscribeModelPolicy(option.id);
+		return lang === "en"
+			? `${option.description.en} Direct upload up to ${policy.directMaxDurationMinutes} min; longer audio splits locally into ~${policy.targetSegmentMinutes} min segments (max ${policy.maxSegmentMinutes} min).`
+			: `${option.description.zh} 直传上限 ${policy.directMaxDurationMinutes} 分钟；超限按约 ${policy.targetSegmentMinutes} 分钟分段（每段最长 ${policy.maxSegmentMinutes} 分钟）。`;
+	}
+
+	private formatGoogleTranscribePolicyNoticeText(modelId: string, en: boolean): string {
+		const policy = resolveGoogleTranscribeModelPolicy(modelId);
+		return en
+			? `${policy.modelId} supports up to ${policy.maxSpeakers} speakers and direct upload up to ${policy.directMaxDurationMinutes} minutes (<100 MB JSON); longer or unknown-duration audio splits locally into ~${policy.targetSegmentMinutes}-minute segments (max ${policy.maxSegmentMinutes} minutes, <${policy.maxLocalSegmentJsonMegabytes} MB JSON), and speaker numbers reset per segment.`
+			: `当前模型 ${policy.modelId} 支持最多 ${policy.maxSpeakers} 位说话人，已知时长不超过 ${policy.directMaxDurationMinutes} 分钟（单次 JSON 低于 100 MB）可直传；超限或时长未知时按约 ${policy.targetSegmentMinutes} 分钟本地分段上传（每段最长 ${policy.maxSegmentMinutes} 分钟、单段 JSON 低于 ${policy.maxLocalSegmentJsonMegabytes} MB），编号仅在段内有效。`;
+	}
+
 	private renderGoogleTranscribeModelSetting(
 		containerEl: HTMLElement,
 		config: TranscriptionConfig,
@@ -1547,10 +1596,9 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		const lang: CopyLanguage = en ? "en" : "zh";
 		const selectedModel = normalizeGoogleTranscribeModel(config.model);
 		this.googleModelSwitch.syncCommittedModel(selectedModel);
-		const currentOption = getGoogleTranscribeModelOption(selectedModel) ?? GOOGLE_TRANSCRIBE_MODEL_OPTIONS[0];
 		const modelSetting = new Setting(containerEl)
 			.setName("转写模型")
-			.setDesc(currentOption.description[lang]);
+			.setDesc(this.formatGoogleTranscribeModelDescription(selectedModel, lang));
 		modelSetting.addDropdown((dropdown) => {
 			for (const option of GOOGLE_TRANSCRIBE_MODEL_OPTIONS) {
 				dropdown.addOption(option.id, formatGoogleTranscribeModelDisplayLabel(option, lang));
@@ -1572,8 +1620,9 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 								return;
 							}
 							dropdown.setValue(model);
-							const option = getGoogleTranscribeModelOption(model) ?? GOOGLE_TRANSCRIBE_MODEL_OPTIONS[0];
-							modelSetting.setDesc(option.description[lang]);
+							modelSetting.setDesc(this.formatGoogleTranscribeModelDescription(model, lang));
+							this.refreshGooglePolicyNotice?.(model);
+							void this.refreshGoogleReminderUi?.();
 						},
 						onSaveError: (error) => {
 							new Notice(`模型保存失败：${getSanitizedErrorMessage(error)}`);
@@ -1591,7 +1640,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		});
 	}
 
-	private renderGoogleTranscribeNotice(containerEl: HTMLElement, en: boolean): void {
+	private renderGoogleTranscribeNotice(containerEl: HTMLElement, selectedModel: string, en: boolean): void {
 		const calloutEl = containerEl.createDiv({
 			cls: "echo-notes-settings-fusion-callout",
 			attr: { role: "note", "data-google-transcribe-notice": "true" }
@@ -1606,18 +1655,24 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			? [
 				"Available in the US; not currently available in mainland China.",
 				"Projects eligible for Google's Free Tier have a free quota; Paid Tier or billing-enabled projects may incur charges. Tier, quota, and billing cannot be determined from an API Key alone. Using a dedicated Free Tier API Key is recommended.",
-				"Under Google's unpaid service terms, submitted audio and outputs may be used to improve products and may be reviewed by humans. Do not upload personal, sensitive, or confidential content.",
-				"Both models support up to 8 speakers. Audio over 15 minutes or of unknown duration is split into ~5-minute segments (up to 6 minutes each), and speaker numbers reset per segment."
+				"Under Google's unpaid service terms, submitted audio and outputs may be used to improve products and may be reviewed by humans. Do not upload personal, sensitive, or confidential content."
 			]
 			: [
 				"美国可用，中国大陆地区暂未开放。",
 				"符合 Google Free Tier 条件的项目有免费额度，付费或已开通计费的项目可能产生费用；无法仅凭 API Key 判断层级、额度或账单。建议使用专用 Free Tier API Key。",
-				"免费服务条款下，提交的音频和转写结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。",
-				"两款模型均支持最多 8 位说话人。超过 15 分钟或时长未知时，按约 5 分钟分段上传，每段最长 6 分钟，编号仅在段内有效。"
+				"免费服务条款下，提交的音频和转写结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
 			];
 		for (const point of points) {
 			listEl.createEl("li", { text: point });
 		}
+		const policyLiEl = listEl.createEl("li", {
+			text: this.formatGoogleTranscribePolicyNoticeText(selectedModel, en),
+			attr: { "data-google-policy-notice": "true" }
+		});
+		this.refreshGooglePolicyNotice = (modelId: string) => {
+			if (!policyLiEl.isConnected) return;
+			policyLiEl.setText(this.formatGoogleTranscribePolicyNoticeText(modelId, en));
+		};
 		const linksEl = calloutEl.createEl("p");
 		linksEl.appendText(en ? "Official AI Studio portals: " : "官方管理入口：");
 		const portals = en
@@ -1644,6 +1699,183 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				}
 			});
 		});
+	}
+
+	private formatGoogleAutomationConfirmDescription(suppressed: boolean, en: boolean): string {
+		if (suppressed) {
+			return en
+				? `Upload reminders are currently skipped in this Vault for this model, key, and analysis target, so this toggle is shown off. Your global setting stays locked and unchanged (restored when switching providers); click Restore upload reminders in Transcription service to prompt again.`
+				: `当前模型、密钥与分析目标已在本机此库记住免提醒，因此此处显示为关闭。此全局开关保持锁定且不会改动你原有设置（切换其他服务商后恢复）；如需重新开启上传前提醒，请前往「转写服务」点击「恢复上传提醒」。`;
+		}
+		return en
+			? `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} runs manual transcriptions only, prompts before upload right now, and skips background automation. Your global setting stays locked and unchanged (restored when switching providers); you can remember skipping reminders in the dialog and restore them anytime in Transcription service.`
+			: `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 仅支持手动发起转写，当前会在上传前提醒确认，后台自动任务会跳过。此全局开关保持锁定且不会改动你原有设置（切换其他服务商后恢复）；可在弹窗记住本机免提醒，并在「转写服务」随时恢复上传提醒。`;
+	}
+
+	private renderGoogleUploadReminderSetting(containerEl: HTMLElement, en: boolean): void {
+		const reminderSetting = new Setting(containerEl)
+			.setName(en ? "Upload confirmation reminder" : "上传确认提醒")
+			.setClass("echo-notes-google-reminder-setting");
+		reminderSetting.settingEl.dataset.googleUploadReminderSetting = "true";
+
+		const descTextEl = reminderSetting.descEl.createDiv({
+			cls: "echo-notes-google-reminder-desc"
+		});
+		const statusRowEl = reminderSetting.descEl.createDiv({
+			cls: "echo-notes-google-reminder-status-row",
+			attr: { "aria-live": "polite" }
+		});
+		const statusIndicatorEl = statusRowEl.createSpan({
+			cls: "echo-notes-google-reminder-status",
+			attr: { "data-google-upload-reminder-status": "remind" }
+		});
+
+		let restoreButtonEl: HTMLButtonElement | null = null;
+		let resetInFlight = false;
+		const syncReminderUi = async (persistFailureReason: string | null = null): Promise<void> => {
+			const generation = ++this.googleReminderSyncGeneration;
+			if (!reminderSetting.settingEl.isConnected) return;
+			let snapshot: Awaited<ReturnType<EchoNotesPlugin["getGoogleUploadReminderStatus"]>>;
+			try {
+				snapshot = await Promise.resolve(this.plugin.getGoogleUploadReminderStatus());
+			} catch {
+				snapshot = {
+					status: "storage_unreadable",
+					suppressed: false,
+					hasStoredPreference: false,
+					reason: "storage-unreadable"
+				};
+			}
+			if (generation !== this.googleReminderSyncGeneration || !reminderSetting.settingEl.isConnected) {
+				return;
+			}
+			if (this.plugin.settings.offlineTranscription.provider !== "google-transcribe") {
+				return;
+			}
+
+			const effectiveSuppressed = persistFailureReason === null && snapshot.status === "suppressed" && snapshot.suppressed;
+			this.syncGoogleAutomationConfirmUi?.(effectiveSuppressed);
+
+			statusIndicatorEl.dataset.googleUploadReminderStatus = persistFailureReason ? "reset_not_persisted" : snapshot.status;
+			statusIndicatorEl.dataset.googleUploadReminderReason = snapshot.reason;
+			let tone: StatusIndicatorTone;
+			let statusText: string;
+			let detailText: string;
+			let canRestore: boolean;
+
+			if (persistFailureReason !== null) {
+				tone = "failed";
+				statusText = en
+					? "Reset not persisted (reminding this session only)"
+					: "清除未持久化（仅当前会话强制提醒）";
+				detailText = en
+					? `Could not clear the local upload reminder entry (${persistFailureReason}); this reset was not persisted to local storage. Reminders stay forced on for this session—check local storage and retry after restart.`
+					: `未能清除本机当前 Vault 的上传提醒记录（${persistFailureReason}），本次恢复未持久化。当前会话已按安全默认强制提醒，请检查本地存储并在重启后复核。`;
+				canRestore = true;
+			} else if (effectiveSuppressed) {
+				tone = "warning";
+				statusText = en
+					? "Skipped for current setup (this Vault only)"
+					: "已记住本机免提醒（仅本机当前 Vault）";
+				detailText = en
+					? "You chose \"I understand, don't remind me again\" in this Vault on this device for the current model, key, and AI analysis target. Later manual uploads to the same target skip the confirmation dialog; background auto-upload stays off and HTTP 503 retries are never remembered."
+					: "当前模型、密钥与 AI 分析配置已在本机当前 Vault 记住“我已知晓，不再提醒”。后续相同目标的手动转写（含批量与重试）将跳过上传确认弹窗；后台自动上传仍关闭，HTTP 503 重发绝不记住。";
+				canRestore = true;
+			} else if (snapshot.status === "storage_unreadable") {
+				tone = "warning";
+				statusText = en
+					? "Local preference unreadable (reminding by default)"
+					: "本机记录不可读（已按默认提醒处理）";
+				detailText = en
+					? "Could not reliably read the local preference in this Vault, so manual uploads still show the confirmation reminder. Click Restore upload reminders to clear the unreadable entry."
+					: "无法可信读取本机当前 Vault 的免提醒记录，已按安全默认继续在手动上传前提醒确认。可点击「恢复上传提醒」尝试清除异常记录。";
+				canRestore = true;
+			} else if (snapshot.hasStoredPreference) {
+				tone = "neutral";
+				statusText = en
+					? "Default: remind before manual upload"
+					: "默认：手动上传前提醒";
+				detailText = en
+					? "The saved local preference does not match the current model, key, or AI analysis target (or was invalidated), so manual uploads will show the confirmation reminder again. You can also clear the previous local entry."
+					: "已保存的本机免提醒记录与当前模型、密钥或 AI 分析配置不匹配（或已失效），手动上传前仍会提醒确认。你也可以清除旧的本机记录。";
+				canRestore = true;
+			} else {
+				tone = "neutral";
+				statusText = en
+					? "Default: remind before manual upload"
+					: "默认：手动上传前提醒";
+				detailText = en
+					? "Manual uploads show the confirmation dialog by default. Check \"I understand, don't remind me again\" in the dialog to skip reminders only in this Vault on this device for the same model, key, and AI analysis target."
+					: "默认在手动上传前显示确认弹窗。可在确认弹窗中勾选“我已知晓，不再提醒”，仅在本机当前 Vault 记住当前模型、密钥与 AI 分析目标的免提醒选择。";
+				canRestore = false;
+			}
+
+			descTextEl.setText(detailText);
+			renderStatusIndicator(statusIndicatorEl, { tone, text: statusText }, setIcon);
+			if (restoreButtonEl) {
+				const disabled = resetInFlight || !canRestore;
+				restoreButtonEl.disabled = disabled;
+				restoreButtonEl.setAttribute("aria-disabled", String(disabled));
+			}
+		};
+
+		reminderSetting.addButton((button) => {
+			button
+				.setButtonText(en ? "Restore upload reminders" : "恢复上传提醒")
+				.onClick(async () => {
+					if (resetInFlight) return;
+					resetInFlight = true;
+					const actionGeneration = ++this.googleReminderSyncGeneration;
+					if (restoreButtonEl) {
+						restoreButtonEl.disabled = true;
+						restoreButtonEl.setAttribute("aria-disabled", "true");
+					}
+					try {
+						const result = await Promise.resolve(this.plugin.resetGoogleUploadReminder());
+						if (actionGeneration !== this.googleReminderSyncGeneration || !reminderSetting.settingEl.isConnected) {
+							return;
+						}
+						resetInFlight = false;
+						if (result.ok && result.persisted) {
+							await syncReminderUi(null);
+							new Notice(
+								en
+									? "Google AI Studio upload reminders restored. The confirmation dialog will appear again before manual uploads."
+									: "已恢复 Google AI Studio 上传提醒：下次手动上传前将重新显示确认弹窗。"
+							);
+						} else {
+							const reason = result.error ? getSanitizedErrorMessage(result.error) : (en ? "local storage unavailable" : "本地存储不可用");
+							await syncReminderUi(reason);
+							new Notice(
+								result.message || (
+									en
+										? `Could not clear the local upload reminder entry; this reset was not persisted (${reason}). Reminders are forced on for this session—check local storage after restart.`
+										: `未能清除本机上传提醒记录，本次恢复未持久化（${reason}）。当前会话已强制恢复提醒，重启后请再次检查。`
+								)
+							);
+						}
+					} catch (error) {
+						if (actionGeneration !== this.googleReminderSyncGeneration || !reminderSetting.settingEl.isConnected) {
+							return;
+						}
+						resetInFlight = false;
+						const reason = getSanitizedErrorMessage(error);
+						await syncReminderUi(reason);
+						new Notice(
+							en
+								? `Could not clear the local upload reminder entry; this reset was not persisted (${reason}). Reminders are forced on for this session—check local storage after restart.`
+								: `未能清除本机上传提醒记录，本次恢复未持久化（${reason}）。当前会话已强制恢复提醒，重启后请再次检查。`
+						);
+					} finally {
+						resetInFlight = false;
+					}
+				});
+			restoreButtonEl = button.buttonEl;
+			restoreButtonEl.dataset.googleRestoreReminderButton = "true";
+		});
+
+		this.refreshGoogleReminderUi = () => syncReminderUi(null);
+		void syncReminderUi(null);
 	}
 
 	private bindMeetingSenseCredentials(addressSetting: Setting, keySetting: Setting, status: HTMLElement, baseUrl: string): void {
