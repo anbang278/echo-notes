@@ -3,7 +3,11 @@ import type { App, TFile } from "obsidian";
 import { extractTranscriptText } from "../analysis/analysis-output";
 import { evidenceSha256 as sha256 } from "../evidence/evidence-hash";
 import { PROOFREADING_READING_START, PROOFREADING_READING_END } from "../proofreading/proofreading-document";
-import type { TranscriptionResult } from "../providers/transcription-provider";
+import {
+	formatGoogleTranscribeQualityWarnings,
+	sanitizeGoogleTranscribeQualitySummary,
+	type TranscriptionResult
+} from "../providers/transcription-provider";
 import { getManagedBlock, TRANSCRIPT_MANAGED_START, TRANSCRIPT_MANAGED_END } from "./transcript-content";
 import { readTranscriptFields, type SourceAudioMetadata } from "./transcript-source-metadata";
 
@@ -82,6 +86,14 @@ export function qualityWarnings(content: string): string[] {
 /** Missing windows are fatal. A blank, possibly silent window or repeated speech is only advisory. */
 export function validateResult(result: TranscriptionResult, durationSeconds?: number): string[] {
 	const warnings = new Set(result.qualityWarnings ?? []);
+	if (result.provider === "google-transcribe" && warnings.size === 0 && result.googleQuality) {
+		const safeQuality = sanitizeGoogleTranscribeQualitySummary(result.googleQuality);
+		if (safeQuality) {
+			for (const warning of formatGoogleTranscribeQualityWarnings(safeQuality, "zh")) {
+				warnings.add(warning);
+			}
+		}
+	}
 	const segments = result.segments ?? [];
 	const utterances = result.utterances ?? [];
 	if (!result.text.trim() && !utterances.some(turn => turn.text.trim()) && !segments.some(segment => segment.text.trim())) {
@@ -118,13 +130,16 @@ export function validateResult(result: TranscriptionResult, durationSeconds?: nu
 				throw new Error("时间戳顺序异常，已保留原稿。");
 			}
 			if (result.provider === "google-transcribe") {
+				if ((turn.startSeconds === undefined) !== (turn.endSeconds === undefined)) {
+					throw new Error("分段内时间戳越界或顺序异常，已保留原稿。");
+				}
 				if (
 					(turn.startSeconds !== undefined &&
 						(turn.startSeconds < segmentStart - 0.001 ||
-							turn.startSeconds < segment.startSeconds - segmentTolerance ||
+							turn.startSeconds < segment.startSeconds - 0.001 ||
 							turn.startSeconds > segment.endSeconds + segmentTolerance)) ||
 					(turn.endSeconds !== undefined &&
-						(turn.endSeconds < segment.startSeconds - segmentTolerance ||
+						(turn.endSeconds < segment.startSeconds - 0.001 ||
 							turn.endSeconds > segment.endSeconds + segmentTolerance))
 				) {
 					throw new Error("分段内时间戳越界或顺序异常，已保留原稿。");
@@ -143,6 +158,12 @@ export function validateResult(result: TranscriptionResult, durationSeconds?: nu
 	let start = 0;
 	for (const turn of utterances) {
 		checkText(turn.text,"第 " + Math.floor(turn.startSeconds ?? 0) + " 秒附近");
+		if (
+			result.provider === "google-transcribe" &&
+			(turn.startSeconds === undefined) !== (turn.endSeconds === undefined)
+		) {
+			throw new Error("时间戳顺序异常，已保留原稿。");
+		}
 		if ((turn.startSeconds !== undefined && (!Number.isFinite(turn.startSeconds) || turn.startSeconds < start)) ||
 			(turn.endSeconds !== undefined && (!Number.isFinite(turn.endSeconds) || turn.endSeconds < (turn.startSeconds ?? 0) ||
 				(durationSeconds !== undefined && turn.endSeconds > durationSeconds + Math.max(1,durationSeconds * 0.001))))) {

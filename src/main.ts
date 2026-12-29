@@ -203,10 +203,13 @@ import {
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
 	GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
 	formatGoogleTranscribeControlledErrorMessage,
+	formatGoogleTranscribeQualityWarnings,
 	getGoogleTranscribeControlledErrorMessage,
 	inferGoogleFailureKindFromCode,
 	isControlledGoogleTranscribeErrorMessage,
+	mergeGoogleTranscribeQualitySummaries,
 	sanitizeGoogleTranscribeErrorDetails,
+	sanitizeGoogleTranscribeQualitySummary,
 	shouldStopBatchOnTranscriptionError,
 	shouldWriteFailedTranscript,
 	TranscriptionError,
@@ -4811,6 +4814,8 @@ export default class EchoNotesPlugin extends Plugin {
 				currentSegment: undefined,
 				totalSegments: undefined,
 				error: undefined,
+				googleFailure: undefined,
+				googleQuality: undefined,
 				traceId: undefined,
 				diagnosticSessionId: diagnostic.id,
 				diagnosticChainId: diagnostic.chainId,
@@ -4979,6 +4984,7 @@ export default class EchoNotesPlugin extends Plugin {
 			totalSegments: undefined,
 			error: undefined,
 			googleFailure: undefined,
+			googleQuality: undefined,
 			traceId: undefined,
 			diagnosticSessionId: diagnostic.id,
 			diagnosticChainId: diagnostic.chainId,
@@ -5404,6 +5410,13 @@ export default class EchoNotesPlugin extends Plugin {
 				});
 				return file ? { transcriptFile: file, analysisEligible: false, intranet: true, diagnosticChainId: diagnostic.chainId } : null;
 			}
+			const googleQuality = gemini ? sanitizeGoogleTranscribeQualitySummary(result.googleQuality) : undefined;
+			if (gemini) {
+				result.googleQuality = googleQuality;
+				result.qualityWarnings = googleQuality
+					? formatGoogleTranscribeQualityWarnings(googleQuality, this.settings.copyLanguage)
+					: undefined;
+			}
 			let transcriptFile: TFile;
 			let auxiliaryComplete = !dualModelEnabled;
 			let auxiliaryFailure: string | undefined;
@@ -5554,8 +5567,9 @@ export default class EchoNotesPlugin extends Plugin {
 				currentSegment: result.localTask?.completedSegments ?? result.segments?.length,
 				completedSegments: result.localTask?.completedSegments ?? result.segments?.length,
 				totalSegments: result.localTask?.totalSegments ?? result.segments?.length,
-				error: auxiliaryFailure ?? result.qualityWarnings?.join("；"),
+				error: gemini ? auxiliaryFailure : (auxiliaryFailure ?? result.qualityWarnings?.join("；")),
 				googleFailure: undefined,
+				googleQuality: gemini ? googleQuality : undefined,
 				completedAt: Date.now()
 			});
 			if (!auxiliaryComplete) this.taskCenter.updateTask(transcriptionTaskId, {
@@ -5571,7 +5585,8 @@ export default class EchoNotesPlugin extends Plugin {
 			if (transcriptionController.signal.aborted && !gemini) return null;
 			this.diagnostics.complete(diagnostic.id, "success", {
 				traceId: result.traceId,
-				segmentCount: result.segments?.length ?? 0
+				segmentCount: result.segments?.length ?? 0,
+				...(gemini && googleQuality ? { googleQualityWarnings: googleQuality.warnings } : {})
 			});
 			await this.markGettingStartedTranscriptionSuccess(audioFile.path, transcriptFile.path);
 			if (gemini) {
@@ -5587,7 +5602,13 @@ export default class EchoNotesPlugin extends Plugin {
 					new Notice(`转写完成并已保留转写稿：${audioFile.name}。由于 AI 分析服务或模型与上传确认时不一致，本次未自动外发给新目标，请核对后手动触发。`);
 					return { transcriptFile, analysisEligible: false, analysisBlockedByConfirmation: true, diagnosticChainId: diagnostic.chainId };
 				}
-				new Notice(`转写完成：${audioFile.name}`);
+				new Notice(
+					googleQuality && googleQuality.warnings.length > 0
+						? this.settings.copyLanguage === "en"
+							? `Transcription completed with metadata notice: ${audioFile.name}. Full transcript preserved; check Tasks for details.`
+							: `转写完成（含标注提醒）：${audioFile.name}。已完整保留正文，可在任务中心查看提示。`
+						: `转写完成：${audioFile.name}`
+				);
 				return {
 					transcriptFile,
 					analysisEligible: !partial && analysisApproval.allowed,
@@ -5727,6 +5748,13 @@ export default class EchoNotesPlugin extends Plugin {
 				options.modelUpgrade.stopBatchReason = message;
 			}
 			const traceId = error instanceof TranscriptionError ? error.traceId ?? streamingState?.traceId : streamingState?.traceId;
+			const preservedGoogleQuality =
+				gemini && completedSegments.length > 0
+					? mergeGoogleTranscribeQualitySummaries(
+						completedSegments.map((segment) => segment.googleQuality),
+						boundGoogleFailure?.totalSegments ?? currentTaskBeforeFail?.totalSegments ?? completedSegments.length
+					)
+					: undefined;
 			if (
 				gemini &&
 				(this.unloading ||
@@ -5749,6 +5777,9 @@ export default class EchoNotesPlugin extends Plugin {
 								? "source_changed"
 								: "local_configuration_changed",
 						httpStatus: undefined,
+						finishReason: undefined,
+						blockReason: undefined,
+						candidateCount: undefined,
 						retryAfterSeconds: undefined,
 						retryWaitExceeded: undefined,
 						suggestedWaitSeconds: undefined,
@@ -5768,6 +5799,7 @@ export default class EchoNotesPlugin extends Plugin {
 					stage: cancelled ? "已取消 Google 转写" : "配置或来源已变化，已中止 Google 转写",
 					error: terminalMessage,
 					googleFailure: terminalFailure,
+					googleQuality: preservedGoogleQuality,
 					completedSegments: completedSegments.length,
 					traceId,
 					completedAt: Date.now()
@@ -5786,14 +5818,22 @@ export default class EchoNotesPlugin extends Plugin {
 				status: error instanceof SiliconFlowBillingError ? "paused" : "failed",
 				stage: error instanceof SiliconFlowBillingError ? "费用待确认" : "转写失败",
 				error: message,
-				...(gemini ? { googleFailure: boundGoogleFailure, completedSegments: completedSegments.length } : {}),
+				...(gemini ? { googleFailure: boundGoogleFailure, googleQuality: preservedGoogleQuality, completedSegments: completedSegments.length } : {}),
 				traceId,
 				completedAt: Date.now()
 			});
 			this.diagnostics.complete(diagnostic.id, "failed", {
 				error: message,
 				traceId,
-				errorCategory: error instanceof TranscriptionError ? error.code : classifyDiagnosticError(error)
+				errorCategory: error instanceof TranscriptionError ? error.code : classifyDiagnosticError(error),
+				...(gemini && boundGoogleFailure
+					? {
+						failureKind: boundGoogleFailure.failureKind,
+						...(boundGoogleFailure.httpStatus !== undefined ? { httpStatus: boundGoogleFailure.httpStatus } : {}),
+						...(boundGoogleFailure.finishReason ? { finishReason: boundGoogleFailure.finishReason } : {}),
+						...(boundGoogleFailure.blockReason ? { blockReason: boundGoogleFailure.blockReason } : {})
+					}
+					: {})
 			});
 			await this.markGettingStartedFailure("transcription", audioFile.path, transcriptionTaskId);
 			new Notice(getTaskFailureNotice("transcription", message, gemini

@@ -1,6 +1,10 @@
 export type EchoNotesTaskKind = "transcription" | "analysis" | "memory";
 import { parseLocalTask } from "../providers/local-task-lifecycle";
 import {
+	sanitizeGoogleTranscribeQualitySummary,
+	type GoogleTranscribeQualitySummary
+} from "../providers/gemini-transcribe-errors";
+import {
 	sanitizeGoogleTranscribeErrorDetails,
 	type GoogleTranscribeErrorDetails,
 	type LocalTranscriptionTaskResume,
@@ -78,6 +82,8 @@ export interface EchoNotesTask {
 	error?: string;
 	/** Strictly sanitized structured Google failure metadata bound to this task's session. */
 	googleFailure?: GoogleTranscribeErrorDetails;
+	/** Strictly sanitized controlled quality warning summary for Google transcription tasks. */
+	googleQuality?: GoogleTranscribeQualitySummary;
 	traceId?: string;
 	diagnosticSessionId?: string;
 	diagnosticChainId?: string;
@@ -242,6 +248,14 @@ export function createTaskCenterState(tasks: readonly EchoNotesTask[]): TaskCent
 					persisted.googleFailure = safeGoogleFailure;
 				} else {
 					delete persisted.googleFailure;
+				}
+				const safeGoogleQuality = task.provider === "google-transcribe"
+					? sanitizeGoogleTranscribeQualitySummary(task.googleQuality)
+					: undefined;
+				if (safeGoogleQuality) {
+					persisted.googleQuality = safeGoogleQuality;
+				} else {
+					delete persisted.googleQuality;
 				}
 				const recovery = cloneRecovery(task.recovery);
 				if (recovery) {
@@ -410,6 +424,10 @@ function parsePersistedTask(value: unknown): PersistedEchoNotesTask | null {
 		const googleFailure = sanitizeGoogleTranscribeErrorDetails(value.googleFailure);
 		if (googleFailure) {
 			task.googleFailure = googleFailure;
+		}
+		const googleQuality = sanitizeGoogleTranscribeQualitySummary(value.googleQuality);
+		if (googleQuality) {
+			task.googleQuality = googleQuality;
 		}
 	}
 	if (value.resultUnknown === true) task.resultUnknown = true;

@@ -8,7 +8,12 @@ import {
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS
 } from "../providers/gemini-model-catalog";
-import type { TranscriptionSegment, TranscriptionUtterance } from "../providers/transcription-provider";
+import {
+	mergeGoogleTranscribeQualitySummaries,
+	sanitizeGoogleTranscribeQualitySummary,
+	type TranscriptionSegment,
+	type TranscriptionUtterance
+} from "../providers/transcription-provider";
 import type { TranscriptionConfig } from "../settings/settings";
 import { createSourceAudioMetadata, type SourceAudioMetadata } from "./transcript-source-metadata";
 
@@ -122,12 +127,13 @@ export function createTranscriptionCheckpoint(
 	segments: readonly TranscriptionSegment[],
 	updatedAt = new Date().toISOString()
 ): TranscriptionCheckpoint {
+	const isGoogle = identity.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
 	return {
 		schemaVersion: TRANSCRIPTION_CHECKPOINT_SCHEMA_VERSION,
 		segmentationVersion: TRANSCRIPTION_SEGMENTATION_VERSION,
 		...identity,
 		updatedAt,
-		segments: segments.map(cloneSegment)
+		segments: segments.map((segment) => cloneSegment(segment, isGoogle))
 	};
 }
 
@@ -145,9 +151,10 @@ export function readResumableTranscriptionSegments(
 	if (!checkpoint) {
 		return [];
 	}
+	const isGoogle = checkpoint.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
 	if (matchesIdentity(checkpoint, expected)) {
 		return isContinuousSegmentPrefix(checkpoint.segments)
-			? checkpoint.segments.map(cloneSegment)
+			? checkpoint.segments.map((segment) => cloneSegment(segment, isGoogle))
 			: [];
 	}
 	if (
@@ -157,7 +164,7 @@ export function readResumableTranscriptionSegments(
 		legacyConfigurationFingerprints.includes(checkpoint.configurationFingerprint)
 	) {
 		return isContinuousSegmentPrefix(checkpoint.segments)
-			? checkpoint.segments.map(cloneSegment)
+			? checkpoint.segments.map((segment) => cloneSegment(segment, isGoogle))
 			: [];
 	}
 	return [];
@@ -200,7 +207,8 @@ function parseCheckpoint(value: unknown): TranscriptionCheckpoint | null {
 	) {
 		return null;
 	}
-	const segments = value.segments.map(parseSegment);
+	const isGoogle = value.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
+	const segments = value.segments.map((segment) => parseSegment(segment, isGoogle));
 	if (segments.some((segment) => segment === null)) {
 		return null;
 	}
@@ -220,7 +228,7 @@ function parseCheckpoint(value: unknown): TranscriptionCheckpoint | null {
 	};
 }
 
-function parseSegment(value: unknown): TranscriptionSegment | null {
+function parseSegment(value: unknown, isGoogle: boolean): TranscriptionSegment | null {
 	if (
 		!isRecord(value) ||
 		!isPositiveInteger(value.index) ||
@@ -233,16 +241,28 @@ function parseSegment(value: unknown): TranscriptionSegment | null {
 		return null;
 	}
 	let utterances: TranscriptionUtterance[] | undefined;
+	let degradedTimestampCount = 0;
 	if (value.utterances !== undefined) {
 		if (!Array.isArray(value.utterances)) {
 			return null;
 		}
-		const parsedUtterances = value.utterances.map(parseUtterance);
-		if (parsedUtterances.some((utterance) => utterance === null)) {
-			return null;
+		const parsedUtterances: TranscriptionUtterance[] = [];
+		for (const rawUtterance of value.utterances) {
+			const parsed = parseUtterance(rawUtterance, isGoogle);
+			if (parsed === null) {
+				return null;
+			}
+			if (parsed.timestampDegraded) {
+				degradedTimestampCount += 1;
+			}
+			parsedUtterances.push(parsed.utterance);
 		}
-		utterances = parsedUtterances as TranscriptionUtterance[];
+		utterances = parsedUtterances;
 	}
+	const storedGoogleQuality = isGoogle ? sanitizeGoogleTranscribeQualitySummary(value.googleQuality) : undefined;
+	const googleQuality = isGoogle
+		? mergeSingleSegmentGoogleQuality(storedGoogleQuality, degradedTimestampCount)
+		: undefined;
 	return {
 		index: value.index,
 		total: value.total,
@@ -250,25 +270,49 @@ function parseSegment(value: unknown): TranscriptionSegment | null {
 		endSeconds: value.endSeconds,
 		text: value.text,
 		traceId: typeof value.traceId === "string" ? value.traceId : undefined,
-		utterances
+		utterances,
+		...(googleQuality ? { googleQuality } : {})
 	};
 }
 
-function parseUtterance(value: unknown): TranscriptionUtterance | null {
+function parseUtterance(value: unknown, isGoogle: boolean): { utterance: TranscriptionUtterance; timestampDegraded: boolean } | null {
 	if (
 		!isRecord(value) ||
 		typeof value.speakerId !== "string" ||
-		typeof value.text !== "string" ||
-		(value.startSeconds !== undefined && !isNonNegativeNumber(value.startSeconds)) ||
-		(value.endSeconds !== undefined && !isNonNegativeNumber(value.endSeconds))
+		typeof value.text !== "string"
 	) {
 		return null;
 	}
+	if (!isGoogle) {
+		if (
+			(value.startSeconds !== undefined && !isNonNegativeNumber(value.startSeconds)) ||
+			(value.endSeconds !== undefined && !isNonNegativeNumber(value.endSeconds))
+		) {
+			return null;
+		}
+		return {
+			utterance: {
+				speakerId: value.speakerId,
+				text: value.text,
+				startSeconds: typeof value.startSeconds === "number" ? value.startSeconds : undefined,
+				endSeconds: typeof value.endSeconds === "number" ? value.endSeconds : undefined
+			},
+			timestampDegraded: false
+		};
+	}
+	const rawStart = value.startSeconds;
+	const rawEnd = value.endSeconds;
+	const hasAnyTime = rawStart !== undefined || rawEnd !== undefined;
+	const startSeconds = isNonNegativeNumber(rawStart) ? rawStart : undefined;
+	const endSeconds = isNonNegativeNumber(rawEnd) ? rawEnd : undefined;
+	const hasValidRange = startSeconds !== undefined && endSeconds !== undefined && endSeconds >= startSeconds;
 	return {
-		speakerId: value.speakerId,
-		text: value.text,
-		startSeconds: typeof value.startSeconds === "number" ? value.startSeconds : undefined,
-		endSeconds: typeof value.endSeconds === "number" ? value.endSeconds : undefined
+		utterance: {
+			speakerId: value.speakerId,
+			text: value.text,
+			...(hasValidRange ? { startSeconds, endSeconds } : {})
+		},
+		timestampDegraded: hasAnyTime && !hasValidRange
 	};
 }
 
@@ -303,14 +347,74 @@ function isContinuousSegmentPrefix(segments: readonly TranscriptionSegment[]): b
 	return true;
 }
 
-function cloneSegment(segment: TranscriptionSegment): TranscriptionSegment {
+function cloneSegment(segment: TranscriptionSegment, isGoogle: boolean): TranscriptionSegment {
+	if (!isGoogle) {
+		return {
+			...segment,
+			utterances: segment.utterances?.map((utterance) => ({
+				...utterance,
+				words: utterance.words?.map((word) => ({ ...word }))
+			}))
+		};
+	}
+	let degradedTimestampCount = 0;
+	const utterances = segment.utterances?.map((utterance) => {
+		const hasAnyTime = utterance.startSeconds !== undefined || utterance.endSeconds !== undefined;
+		const hasValidRange =
+			isNonNegativeNumber(utterance.startSeconds) &&
+			isNonNegativeNumber(utterance.endSeconds) &&
+			utterance.endSeconds >= utterance.startSeconds;
+		if (hasAnyTime && !hasValidRange) {
+			degradedTimestampCount += 1;
+		}
+		return {
+			speakerId: utterance.speakerId,
+			text: utterance.text,
+			...(utterance.localSpeaker
+				? { localSpeaker: { ...utterance.localSpeaker, speakers: [...utterance.localSpeaker.speakers] } }
+				: {}),
+			...(hasValidRange ? { startSeconds: utterance.startSeconds, endSeconds: utterance.endSeconds } : {})
+		};
+	});
+	const storedGoogleQuality = sanitizeGoogleTranscribeQualitySummary(segment.googleQuality);
+	const googleQuality = mergeSingleSegmentGoogleQuality(storedGoogleQuality, degradedTimestampCount);
 	return {
-		...segment,
-		utterances: segment.utterances?.map((utterance) => ({
-			...utterance,
-			words: utterance.words?.map((word) => ({ ...word }))
-		}))
+		index: segment.index,
+		total: segment.total,
+		startSeconds: segment.startSeconds,
+		endSeconds: segment.endSeconds,
+		text: segment.text,
+		...(segment.traceId !== undefined ? { traceId: segment.traceId } : {}),
+		utterances,
+		...(googleQuality ? { googleQuality } : {})
 	};
+}
+
+function mergeSingleSegmentGoogleQuality(
+	stored: ReturnType<typeof sanitizeGoogleTranscribeQualitySummary>,
+	degradedTimestampCount: number
+): ReturnType<typeof sanitizeGoogleTranscribeQualitySummary> {
+	if (degradedTimestampCount <= 0) {
+		return stored;
+	}
+	const merged = mergeGoogleTranscribeQualitySummaries(
+		[
+			stored,
+			{
+				warnings: ["word_timestamps_degraded"],
+				affectedSegments: 1,
+				degradedTimestampCount
+			}
+		],
+		1
+	);
+	return merged
+		? sanitizeGoogleTranscribeQualitySummary({
+			...merged,
+			affectedSegments: 1,
+			totalSegments: 1
+		})
+		: undefined;
 }
 
 function createStableFingerprint(value: string): string {

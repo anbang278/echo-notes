@@ -5612,6 +5612,7 @@ async function verifyGoogleTranscribeSettings(page) {
 
 		// 第 4 类：任务中心 503 失败任务卡（纯合成数据，覆盖 0.6.5 双语 503 卡 + 0.6.4 中文旧失败卡首屏直达，均使用真实终态且无 tooltip 遮挡）。
 		await page.evaluate(async (id) => {
+			window.app.setting.close();
 			const plugin = window.app.plugins.plugins[id];
 			await plugin.activateTaskCenterView();
 		}, PLUGIN_ID);
@@ -6046,6 +6047,353 @@ async function verifyGoogleTranscribeSettings(page) {
 			await captureLegacy064TaskCenter503(viewport, viewport.name === VIEWPORTS[0].name);
 		}
 
+		// 第 5 类（0.6.6 验收修复）：隔离 Obsidian 整窗同屏同尺寸（1280x900）不裁剪验证中英文细分失败原因、历史 invalid_response 与成功态受控质量提示。
+		const feedbackShotDir = process.env.ECHO_NOTES_GOOGLE_FEEDBACK_SCREENSHOT_DIR
+			? path.resolve(process.env.ECHO_NOTES_GOOGLE_FEEDBACK_SCREENSHOT_DIR)
+			: OUTPUT_DIR;
+		await mkdir(feedbackShotDir, { recursive: true });
+
+		const captureGoogleFeedbackWindow = async (scenario, langTag) => {
+			const viewport = VIEWPORTS[0];
+			await setViewportMode(page, viewport, "light");
+			await page.evaluate(({ id, lang, mode }) => {
+				const plugin = window.app.plugins.plugins[id];
+				plugin.settings.copyLanguage = lang;
+				plugin.settings.offlineTranscription = {
+					provider: "google-transcribe",
+					baseUrl: "https://generativelanguage.googleapis.com",
+					model: "gemini-transcribe-1",
+					language: "auto"
+				};
+				const now = Date.now();
+				const baseRecovery = {
+					kind: "transcription",
+					audioPath: "google-transcribe-preview-test.wav",
+					sourcePath: "google-transcribe-preview-test.md",
+					audioLinkPath: "google-transcribe-preview-test.wav"
+				};
+				let task;
+				if (mode === "truncated") {
+					const sessionId = `diag-google-truncated-${lang}`;
+					task = {
+						id: "transcription:google-transcribe-preview-test.wav:",
+						kind: "transcription",
+						title: "google-transcribe-preview-test.wav",
+						status: "failed",
+						stage: "转写失败",
+						provider: "google-transcribe",
+						model: "gemini-transcribe-1",
+						targetPath: "google-transcribe-preview-test.wav",
+						sourcePath: "google-transcribe-preview-test.md",
+						bytes: 9_600_044,
+						currentSegment: 2,
+						totalSegments: 4,
+						completedSegments: 1,
+						totalSeconds: 1213.637,
+						diagnosticSessionId: sessionId,
+						recovery: baseRecovery,
+						googleFailure: {
+							failureKind: "response_truncated",
+							httpStatus: 200,
+							finishReason: "MAX_TOKENS",
+							model: "gemini-transcribe-1",
+							audioDurationSeconds: 1213.637,
+							segmentDurationSeconds: 308.3,
+							segmentStartSeconds: 292.9,
+							segmentEndSeconds: 601.2,
+							segmentRangeText: "04:53-10:01",
+							segmentIndex: 2,
+							totalSegments: 4,
+							completedSegments: 1,
+							retryAttempts: 0,
+							maxRetryAttempts: 2,
+							retryConsentGranted: false,
+							diagnosticSessionId: sessionId
+						},
+						error: "分段 2/4（04:53-10:01）转写失败：Google 返回的转写结果被截断（HTTP 200），已拒绝写入并保留原稿；已保留已完成分段（1/4）。",
+						createdAt: now - 40_000,
+						updatedAt: now - 1_000,
+						completedAt: now - 1_000
+					};
+				} else if (mode === "legacy-invalid") {
+					const sessionId = `diag-google-legacy-invalid-${lang}`;
+					const traceId = `trace-legacy-066-seg2-${lang}`;
+					plugin.diagnostics.restore({
+						schemaVersion: 1,
+						enabled: true,
+						sessions: [
+							{
+								id: sessionId,
+								chainId: `chain-legacy-066-${lang}`,
+								kind: "transcription",
+								status: "failed",
+								startedAt: now - 40_000,
+								updatedAt: now - 1_000,
+								completedAt: now - 1_000,
+								events: [
+									{
+										id: `evt-066-cfg-${lang}`,
+										timestamp: now - 39_000,
+										category: "configuration",
+										name: "google-transcribe-configuration",
+										data: {
+											provider: "google-transcribe",
+											model: "gemini-transcribe-1",
+											language: "auto",
+											durationSeconds: 1213.637
+										}
+									},
+									{
+										id: `evt-066-seg1-${lang}`,
+										timestamp: now - 38_000,
+										category: "progress",
+										name: "google-transcribe-segment-started",
+										data: {
+											model: "gemini-transcribe-1",
+											segmentIndex: 1,
+											totalSegments: 4,
+											startSeconds: 0,
+											endSeconds: 292.9
+										}
+									},
+									{
+										id: `evt-066-fin1-${lang}`,
+										timestamp: now - 17_600,
+										category: "request",
+										name: "google-transcribe-request-finished",
+										data: {
+											model: "gemini-transcribe-1",
+											status: 200,
+											traceId: `trace-legacy-066-seg1-${lang}`,
+											durationMs: 20407
+										}
+									},
+									{
+										id: `evt-066-done1-${lang}`,
+										timestamp: now - 17_500,
+										category: "progress",
+										name: "segment-completed",
+										data: { segmentIndex: 1 }
+									},
+									{
+										id: `evt-066-seg2-${lang}`,
+										timestamp: now - 16_500,
+										category: "progress",
+										name: "google-transcribe-segment-started",
+										data: {
+											model: "gemini-transcribe-1",
+											segmentIndex: 2,
+											totalSegments: 4,
+											startSeconds: 292.9,
+											endSeconds: 601.2
+										}
+									},
+									{
+										id: `evt-066-fin2-${lang}`,
+										timestamp: now - 1_500,
+										category: "request",
+										name: "google-transcribe-request-finished",
+										data: {
+											model: "gemini-transcribe-1",
+											status: 200,
+											traceId,
+											durationMs: 15006
+										}
+									}
+								]
+							}
+						]
+					});
+					task = {
+						id: "transcription:google-transcribe-preview-test.wav:",
+						kind: "transcription",
+						title: "google-transcribe-preview-test.wav",
+						status: "failed",
+						stage: "转写失败",
+						provider: "google-transcribe",
+						model: "gemini-transcribe-1",
+						targetPath: "google-transcribe-preview-test.wav",
+						sourcePath: "google-transcribe-preview-test.md",
+						bytes: 9_600_044,
+						currentSegment: 2,
+						totalSegments: 4,
+						completedSegments: 1,
+						totalSeconds: 1213.637,
+						traceId,
+						diagnosticSessionId: sessionId,
+						recovery: baseRecovery,
+						googleFailure: {
+							failureKind: "invalid_response",
+							model: "gemini-transcribe-1",
+							audioDurationSeconds: 1213.637,
+							segmentDurationSeconds: 308.3,
+							segmentStartSeconds: 292.9,
+							segmentEndSeconds: 601.2,
+							segmentRangeText: "04:53-10:01",
+							segmentIndex: 2,
+							totalSegments: 4,
+							completedSegments: 1,
+							retryAttempts: 0,
+							maxRetryAttempts: 2,
+							retryConsentGranted: false,
+							diagnosticSessionId: sessionId
+						},
+						error: "分段 2/4（04:53-10:01）转写失败：Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿；已保留已完成分段（1/4）。",
+						createdAt: now - 40_000,
+						updatedAt: now - 1_000,
+						completedAt: now - 1_000
+					};
+				} else {
+					task = {
+						id: "transcription:google-transcribe-preview-test.wav:",
+						kind: "transcription",
+						title: "google-transcribe-preview-test.wav",
+						status: "success",
+						stage: "转写完成",
+						provider: "google-transcribe",
+						model: "gemini-transcribe-1",
+						targetPath: "google-transcribe-preview-test.wav",
+						sourcePath: "google-transcribe-preview-test.md",
+						outputPath: "google-transcribe-preview-test/google-transcribe-preview-test.transcript.md",
+						bytes: 9_600_044,
+						currentSegment: 4,
+						totalSegments: 4,
+						completedSegments: 4,
+						totalSeconds: 1213.637,
+						googleQuality: {
+							warnings: ["word_timestamps_degraded", "speaker_labels_missing"],
+							affectedSegments: 1,
+							totalSegments: 4,
+							degradedTimestampCount: 3,
+							unidentifiedSpeakerParts: 1
+						},
+						createdAt: now - 60_000,
+						updatedAt: now - 1_000,
+						completedAt: now - 1_000
+					};
+				}
+				plugin.settings.taskCenterState = {
+					schemaVersion: 2,
+					tasks: [task]
+				};
+				plugin.restoreTaskCenter();
+			}, { id: PLUGIN_ID, lang: langTag, mode: scenario });
+
+			const tasksTab = taskCenter.getByRole("tab", { name: "任务列表", exact: true });
+			if ((await tasksTab.getAttribute("aria-selected")) !== "true") {
+				await tasksTab.click();
+			}
+			const card = taskCenter.locator(".echo-notes-task-card").first();
+			await card.waitFor({ state: "visible" });
+			await card.evaluate((cardEl) => {
+				for (const detailsEl of cardEl.querySelectorAll(".echo-notes-task-error-details, .echo-notes-task-quality-details")) {
+					detailsEl.open = true;
+				}
+			});
+
+			const fixture = await page.addStyleTag({ content: `
+				.workspace-split.mod-right-split:not(.is-sidedock-collapsed):has(.echo-notes-task-center) {
+					width: 554px !important;
+					min-width: 554px !important;
+					max-width: 554px !important;
+				}
+			` });
+			try {
+				await clearHoverTooltips();
+				await waitForNoticesToClear();
+				const metrics = await card.evaluate((cardEl) => {
+					const stageText = cardEl.querySelector(".echo-notes-task-stage")?.textContent?.trim() ?? "";
+					const nextStepText = cardEl.querySelector(".echo-notes-task-next-step")?.textContent?.trim() ?? "";
+					const errorBoxCount = cardEl.querySelectorAll(".echo-notes-task-error").length;
+					const qualityBoxCount = cardEl.querySelectorAll(".echo-notes-task-quality").length;
+					const causeText = cardEl.querySelector(".echo-notes-task-error-cause")?.textContent?.trim() ?? "";
+					const guidanceText = cardEl.querySelector(".echo-notes-task-error-next")?.textContent?.trim() ?? "";
+					const errorDetailsText = cardEl.querySelector(".echo-notes-task-error-details pre")?.textContent?.trim() ?? "";
+					const qualityTitleText = cardEl.querySelector(".echo-notes-task-quality-title")?.textContent?.trim() ?? "";
+					const qualitySummaryText = cardEl.querySelector(".echo-notes-task-quality-summary")?.textContent?.trim() ?? "";
+					const qualityDetailsText = cardEl.querySelector(".echo-notes-task-quality-details pre")?.textContent?.trim() ?? "";
+					const retryButton = cardEl.querySelector('button[aria-label="重试转写"]');
+					const retryRect = retryButton?.getBoundingClientRect();
+					const center = document.querySelector(".echo-notes-task-center");
+					return {
+						cardOverflow: cardEl.scrollWidth - cardEl.clientWidth,
+						centerOverflow: center ? center.scrollWidth - center.clientWidth : Number.POSITIVE_INFINITY,
+						documentOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+						activeToastCount: document.querySelectorAll(".notice").length,
+						activeTooltipCount: document.querySelectorAll(".tooltip").length,
+						errorBoxCount,
+						qualityBoxCount,
+						retryButtonVisible: Boolean(retryRect && retryRect.width > 0 && retryRect.height > 0),
+						stageText,
+						nextStepText,
+						causeText,
+						guidanceText,
+						errorDetailsText,
+						qualityTitleText,
+						qualitySummaryText,
+						qualityDetailsText
+					};
+				});
+				assert(
+					metrics.cardOverflow <= 1 &&
+					metrics.centerOverflow <= 1 &&
+					metrics.documentOverflow <= 1 &&
+					metrics.activeToastCount === 0 &&
+					metrics.activeTooltipCount === 0,
+					`Google 0.6.7 任务状态卡溢出或被遮挡 ${scenario}/${langTag}：${JSON.stringify(metrics)}`
+				);
+				if (scenario === "truncated") {
+					const combined = `${metrics.stageText}\n${metrics.nextStepText}\n${metrics.causeText}\n${metrics.guidanceText}\n${metrics.errorDetailsText}`;
+					assert(metrics.errorBoxCount === 1 && metrics.qualityBoxCount === 0 && metrics.retryButtonVisible, `truncated 卡结构异常：${JSON.stringify(metrics)}`);
+					assert(combined.includes("HTTP 200") && combined.includes("MAX_TOKENS") && combined.includes("response_truncated") && combined.includes("2/4") && combined.includes("04:53-10:01") && combined.includes("1/4"), `truncated 卡信息不全：${combined}`);
+					if (langTag === "zh") {
+						assert(metrics.causeText.includes("截断"), `中文 truncated 卡未区分截断：${metrics.causeText}`);
+					} else {
+						assert(/truncat/i.test(metrics.causeText) && !/[\u4e00-\u9fff]/.test(combined), `英文 truncated 卡文案或中文残留异常：${combined}`);
+					}
+				} else if (scenario === "legacy-invalid") {
+					const combined = `${metrics.stageText}\n${metrics.nextStepText}\n${metrics.causeText}\n${metrics.guidanceText}\n${metrics.errorDetailsText}`;
+					const persistedHttpStatus = await page.evaluate((id) => {
+						const plugin = window.app.plugins.plugins[id];
+						return plugin.settings.taskCenterState?.tasks?.[0]?.googleFailure?.httpStatus;
+					}, PLUGIN_ID);
+					assert(metrics.errorBoxCount === 1 && metrics.qualityBoxCount === 0 && metrics.retryButtonVisible, `legacy-invalid 卡结构异常：${JSON.stringify(metrics)}`);
+					assert(persistedHttpStatus === undefined, `历史 invalid_response 只读补显绝不可写回持久化 httpStatus：${persistedHttpStatus}`);
+					assert(!metrics.causeText.includes("invalid_response") && !metrics.guidanceText.includes("invalid_response"), `历史卡片正文不得暴露 invalid_response 技术词：${metrics.causeText} / ${metrics.guidanceText}`);
+					assert(metrics.errorDetailsText.includes("invalid_response") && metrics.errorDetailsText.includes("HTTP 200") && metrics.causeText.includes("HTTP 200"), `精确绑定会话的历史 invalid_response 应只读补显确证 HTTP 200 且技术详情保留 invalid_response：${combined}`);
+					assert(combined.includes("2/4") && combined.includes("04:53-10:01") && combined.includes("1/4"), `legacy-invalid 卡缺少分段或进度：${combined}`);
+					if (langTag === "zh") {
+						assert(metrics.causeText.includes("历史记录未保存具体原因"), `中文历史 invalid_response 应简明说明未保存具体原因：${metrics.causeText}`);
+					} else {
+						assert(/legacy|not recorded/i.test(metrics.causeText) && !/[\u4e00-\u9fff]/.test(combined), `英文历史 invalid_response 文案或中文残留异常：${combined}`);
+					}
+				} else {
+					const combined = `${metrics.stageText}\n${metrics.nextStepText}\n${metrics.qualityTitleText}\n${metrics.qualitySummaryText}\n${metrics.qualityDetailsText}`;
+					assert(metrics.errorBoxCount === 0, `Google 成功带质量提示绝不可渲染红色错误框：${JSON.stringify(metrics)}`);
+					assert(metrics.qualityBoxCount === 1, `Google 成功带质量提示必须渲染受控质量提示区：${JSON.stringify(metrics)}`);
+					assert(metrics.qualityDetailsText.includes("word_timestamps_degraded") && metrics.qualityDetailsText.includes("speaker_labels_missing"), `质量技术详情缺少受控枚举：${metrics.qualityDetailsText}`);
+					if (langTag === "zh") {
+						assert(metrics.stageText === "转写完成" && metrics.qualityTitleText.includes("正文") && metrics.qualitySummaryText.includes("时间戳"), `中文成功质量提示不全：${combined}`);
+					} else {
+						assert(metrics.stageText === "Transcription complete" && /transcript/i.test(metrics.qualityTitleText) && /timestamp/i.test(metrics.qualitySummaryText) && !/[\u4e00-\u9fff]/.test(combined), `英文成功质量提示文案或中文残留异常：${combined}`);
+					}
+				}
+
+				const fileName = `google-transcribe-task-${scenario}-${langTag}-${viewport.name}-light.png`;
+				const absPath = path.join(feedbackShotDir, fileName);
+				await page.screenshot({ path: absPath, fullPage: false });
+				screenshots.push({ kind: `task-${scenario}-${langTag}`, viewport: viewport.name, theme: "light", fileName, absPath });
+				layouts.push({ lang: langTag, modelTag: `task-${scenario}`, viewport: viewport.name, theme: "light", fileName, metrics });
+			} finally {
+				await fixture.evaluate((element) => element.remove());
+			}
+		};
+
+		for (const scenario of ["truncated", "legacy-invalid", "quality-success"]) {
+			await captureGoogleFeedbackWindow(scenario, "zh");
+			await captureGoogleFeedbackWindow(scenario, "en");
+		}
+
 		console.log("Google AI Studio 可查截图（绝对路径）：");
 		for (const item of screenshots) {
 			console.log(`  - [${item.kind} / ${item.viewport} / ${item.theme}] ${item.absPath}`);
@@ -6068,6 +6416,7 @@ async function verifyGoogleTranscribeSettings(page) {
 			taskCenter503CardBilingualAndZeroCompletedGuarded: true,
 			taskCenterLegacy064CardFirstScreen503Verified: true,
 			taskCenterLegacy064RealRetryClickCancelVerified: true,
+			taskCenterGoogleFeedbackBilingualAndQualityNoRedErrorVerified: true,
 			layouts,
 			screenshots
 		};
@@ -8216,6 +8565,13 @@ try {
 		}, null, "\t"));
 		console.log("MeetingSense 隔离验证通过。交付仍须运行完整 package。");
 	} else if (process.argv.includes("--google-transcribe-only")) {
+		const trustButton = page.locator(".modal-container.mod-confirmation:visible")
+			.getByRole("button", { name: "信任仓库作者并启用插件", exact: true });
+		if (await trustButton.count()) {
+			await trustButton.click();
+			await page.waitForFunction((pluginId) => Boolean(window.app.plugins.plugins[pluginId]), PLUGIN_ID);
+			await page.evaluate(() => window.app.setting.close());
+		}
 		await setViewportMode(page, VIEWPORTS[0], "light");
 		await openSettings(page);
 		const googleTranscribeSettings = await verifyGoogleTranscribeSettings(page);

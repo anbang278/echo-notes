@@ -25,6 +25,12 @@ export type GoogleTranscribeFailureKind =
 	| "quota_exceeded"
 	| "invalid_model"
 	| "invalid_response"
+	| "response_truncated"
+	| "response_blocked"
+	| "response_incomplete"
+	| "response_empty"
+	| "response_structure_invalid"
+	| "response_json_invalid"
 	| "audio_decode_error"
 	| "missing_api_key"
 	| "unsupported_format"
@@ -35,11 +41,58 @@ export type GoogleTranscribeFailureKind =
 	| "source_changed"
 	| "local_configuration_changed";
 
+export type GoogleTranscribeControlledFinishReason =
+	| "MAX_TOKENS"
+	| "SAFETY"
+	| "RECITATION"
+	| "LANGUAGE"
+	| "OTHER"
+	| "BLOCKLIST"
+	| "PROHIBITED_CONTENT"
+	| "SPII"
+	| "MALFORMED_FUNCTION_CALL"
+	| "IMAGE_SAFETY"
+	| "IMAGE_PROHIBITED_CONTENT"
+	| "IMAGE_RECITATION"
+	| "FINISH_REASON_UNSPECIFIED"
+	| "MISSING"
+	| "UNKNOWN";
+
+export type GoogleTranscribeControlledBlockReason =
+	| "SAFETY"
+	| "OTHER"
+	| "BLOCKLIST"
+	| "PROHIBITED_CONTENT"
+	| "IMAGE_SAFETY"
+	| "UNKNOWN";
+
+export type GoogleTranscribeQualityWarningCode =
+	| "word_timestamps_degraded"
+	| "word_timestamps_missing"
+	| "speaker_labels_missing"
+	| "speaker_labels_invalid"
+	| "metadata_absent_plain_text";
+
+export interface GoogleTranscribeQualitySummary {
+	warnings: GoogleTranscribeQualityWarningCode[];
+	affectedSegments?: number;
+	totalSegments?: number;
+	degradedTimestampCount?: number;
+	missingTimestampParts?: number;
+	unidentifiedSpeakerParts?: number;
+}
+
 export interface GoogleTranscribeErrorDetails {
 	failureKind: GoogleTranscribeFailureKind;
 	httpStatus?: number;
 	/** Whitelisted Google model ID only; unknown or injected values are dropped. */
 	model?: GoogleTranscribeModelId;
+	/** Whitelisted controlled finishReason only; unknown strings collapse to "UNKNOWN". */
+	finishReason?: GoogleTranscribeControlledFinishReason;
+	/** Whitelisted controlled blockReason only; unknown strings collapse to "UNKNOWN". */
+	blockReason?: GoogleTranscribeControlledBlockReason;
+	/** Non-negative integer candidate count for candidate/structure anomalies. */
+	candidateCount?: number;
 	audioDurationSeconds?: number;
 	segmentDurationSeconds?: number;
 	segmentStartSeconds?: number;
@@ -78,6 +131,12 @@ const VALID_GOOGLE_FAILURE_KINDS = new Set<GoogleTranscribeFailureKind>([
 	"quota_exceeded",
 	"invalid_model",
 	"invalid_response",
+	"response_truncated",
+	"response_blocked",
+	"response_incomplete",
+	"response_empty",
+	"response_structure_invalid",
+	"response_json_invalid",
 	"audio_decode_error",
 	"missing_api_key",
 	"unsupported_format",
@@ -89,8 +148,252 @@ const VALID_GOOGLE_FAILURE_KINDS = new Set<GoogleTranscribeFailureKind>([
 	"local_configuration_changed"
 ]);
 
+const VALID_GOOGLE_FINISH_REASONS = new Set<GoogleTranscribeControlledFinishReason>([
+	"MAX_TOKENS",
+	"SAFETY",
+	"RECITATION",
+	"LANGUAGE",
+	"OTHER",
+	"BLOCKLIST",
+	"PROHIBITED_CONTENT",
+	"SPII",
+	"MALFORMED_FUNCTION_CALL",
+	"IMAGE_SAFETY",
+	"IMAGE_PROHIBITED_CONTENT",
+	"IMAGE_RECITATION",
+	"FINISH_REASON_UNSPECIFIED",
+	"MISSING",
+	"UNKNOWN"
+]);
+
+const VALID_GOOGLE_BLOCK_REASONS = new Set<GoogleTranscribeControlledBlockReason>([
+	"SAFETY",
+	"OTHER",
+	"BLOCKLIST",
+	"PROHIBITED_CONTENT",
+	"IMAGE_SAFETY",
+	"UNKNOWN"
+]);
+
+const GOOGLE_QUALITY_WARNING_ORDER: readonly GoogleTranscribeQualityWarningCode[] = [
+	"word_timestamps_degraded",
+	"word_timestamps_missing",
+	"speaker_labels_missing",
+	"speaker_labels_invalid",
+	"metadata_absent_plain_text"
+];
+
+const VALID_GOOGLE_QUALITY_WARNING_CODES = new Set<GoogleTranscribeQualityWarningCode>(
+	GOOGLE_QUALITY_WARNING_ORDER
+);
+
+const GOOGLE_QUALITY_WARNING_COPY: Readonly<
+	Record<GoogleTranscribeQualityWarningCode, Readonly<Record<GoogleTranscribeCopyLanguage, string>>>
+> = {
+	word_timestamps_degraded: {
+		zh: "部分词级或片段时间戳存在异常（如倒退、错位、缺单侧或越界），已忽略不可靠时间戳并完整保留转写正文与有效时间，请对照录音核对。",
+		en: "Some word or segment timestamps were unreliable (such as out-of-order, incomplete, or out-of-range offsets); unreliable timestamps were ignored while the full transcript text and valid timings were preserved. Please verify against the recording."
+	},
+	word_timestamps_missing: {
+		zh: "部分或全部片段缺少词级时间戳，已保留完整正文并跳过缺失时段的时间显示，请对照录音核对时间。",
+		en: "Some or all segments lacked word-level timestamps; the full transcript text was preserved with missing timings omitted. Please verify timing against the recording."
+	},
+	speaker_labels_missing: {
+		zh: "部分转写片段缺少发言人标记，已保留全部正文与有效时间且未杜撰发言人，请对照录音核对。",
+		en: "Some transcript segments lacked speaker labels; all text and valid timings were preserved without inventing speakers. Please verify against the recording."
+	},
+	speaker_labels_invalid: {
+		zh: "部分发言人标记不完整或超出单段最多 8 位发言人范围，已保留完整转写正文与有效时间且未杜撰发言人，请对照录音核对。",
+		en: "Some speaker labels were malformed or exceeded the 8-speaker per-segment limit; full transcript text and valid timings were preserved without inventing speakers. Please verify against the recording."
+	},
+	metadata_absent_plain_text: {
+		zh: "Google 未返回可靠的发言人或时间标记，已降级保留完整纯文本转写正文，请对照录音核对。",
+		en: "Google returned no reliable speaker or timestamp metadata; the full plain-text transcript was preserved. Please verify against the recording."
+	}
+};
+
+/** Exact legacy quality warning texts from 0.6.4–0.6.6 mapped strictly back to controlled codes; never echoes arbitrary strings. */
+const LEGACY_GOOGLE_QUALITY_TEXT_TO_CODE: ReadonlyArray<readonly [string, GoogleTranscribeQualityWarningCode]> = [
+	["Google 未返回发言人或时间标记，已保留完整转写正文，请对照录音核对。", "metadata_absent_plain_text"],
+	["Google 未返回可靠的发言人或时间标记，已降级保留完整纯文本转写正文，请对照录音核对。", "metadata_absent_plain_text"],
+	["发言人标记超出支持范围（最多 8 位匿名发言人），已保留完整转写正文，请对照录音核对。", "speaker_labels_invalid"],
+	["部分发言人标记不完整或超出单段最多 8 位发言人范围，已保留完整转写正文与有效时间且未杜撰发言人，请对照录音核对。", "speaker_labels_invalid"],
+	["部分转写片段缺少发言人标记，已保留全部正文与有效时间且未杜撰发言人，请对照录音核对。", "speaker_labels_missing"],
+	["部分或全部片段缺少词级时间戳，已保留正文并跳过缺失时段的时间显示，请对照录音核对时间。", "word_timestamps_missing"],
+	["部分或全部片段缺少词级时间戳，已保留完整正文并跳过缺失时段的时间显示，请对照录音核对时间。", "word_timestamps_missing"],
+	[GOOGLE_QUALITY_WARNING_COPY.word_timestamps_degraded.zh, "word_timestamps_degraded"]
+];
+
 const SAFE_SEGMENT_RANGE_PATTERN = /^\d{2}:\d{2}(?::\d{2})?-\d{2}:\d{2}(?::\d{2})?$/;
 const SAFE_DIAGNOSTIC_SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
+
+function readStrictNonNegativeInt(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0
+		? value
+		: undefined;
+}
+
+export function normalizeGoogleTranscribeFinishReason(
+	value: unknown
+): GoogleTranscribeControlledFinishReason | undefined {
+	if (value === undefined || value === null) {
+		return undefined;
+	}
+	if (typeof value !== "string") {
+		return "UNKNOWN";
+	}
+	const normalized = value.trim().toUpperCase();
+	if (!normalized) {
+		return "MISSING";
+	}
+	return VALID_GOOGLE_FINISH_REASONS.has(normalized as GoogleTranscribeControlledFinishReason)
+		? (normalized as GoogleTranscribeControlledFinishReason)
+		: "UNKNOWN";
+}
+
+export function normalizeGoogleTranscribeBlockReason(
+	value: unknown
+): GoogleTranscribeControlledBlockReason | undefined {
+	if (value === undefined || value === null) {
+		return undefined;
+	}
+	if (typeof value !== "string") {
+		return "UNKNOWN";
+	}
+	const normalized = value.trim().toUpperCase();
+	if (!normalized || normalized === "BLOCK_REASON_UNSPECIFIED") {
+		return undefined;
+	}
+	return VALID_GOOGLE_BLOCK_REASONS.has(normalized as GoogleTranscribeControlledBlockReason)
+		? (normalized as GoogleTranscribeControlledBlockReason)
+		: "UNKNOWN";
+}
+
+/** Strictly sanitize structured Google quality warnings so only controlled enum codes and non-negative integers persist. */
+export function sanitizeGoogleTranscribeQualitySummary(value: unknown): GoogleTranscribeQualitySummary | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		return undefined;
+	}
+	const raw = value as Record<string, unknown>;
+	if (!Array.isArray(raw.warnings)) {
+		return undefined;
+	}
+	const seen = new Set<GoogleTranscribeQualityWarningCode>();
+	for (const entry of raw.warnings) {
+		if (typeof entry === "string" && VALID_GOOGLE_QUALITY_WARNING_CODES.has(entry as GoogleTranscribeQualityWarningCode)) {
+			seen.add(entry as GoogleTranscribeQualityWarningCode);
+		}
+	}
+	if (seen.size === 0) {
+		return undefined;
+	}
+	const warnings = GOOGLE_QUALITY_WARNING_ORDER.filter((code) => seen.has(code));
+	const totalSegments = readPositiveInt(raw.totalSegments);
+	const rawAffectedSegments = readPositiveInt(raw.affectedSegments);
+	const affectedSegments =
+		rawAffectedSegments !== undefined
+			? totalSegments !== undefined
+				? Math.min(rawAffectedSegments, totalSegments)
+				: rawAffectedSegments
+			: undefined;
+	const degradedTimestampCount = readPositiveInt(raw.degradedTimestampCount);
+	const missingTimestampParts = readPositiveInt(raw.missingTimestampParts);
+	const unidentifiedSpeakerParts = readPositiveInt(raw.unidentifiedSpeakerParts);
+
+	return {
+		warnings,
+		...(affectedSegments !== undefined ? { affectedSegments } : {}),
+		...(totalSegments !== undefined ? { totalSegments } : {}),
+		...(degradedTimestampCount !== undefined ? { degradedTimestampCount } : {}),
+		...(missingTimestampParts !== undefined ? { missingTimestampParts } : {}),
+		...(unidentifiedSpeakerParts !== undefined ? { unidentifiedSpeakerParts } : {})
+	};
+}
+
+export function mergeGoogleTranscribeQualitySummaries(
+	summaries: readonly (GoogleTranscribeQualitySummary | undefined)[],
+	totalSegments?: number
+): GoogleTranscribeQualitySummary | undefined {
+	const seen = new Set<GoogleTranscribeQualityWarningCode>();
+	let affectedSegments = 0;
+	let maxTotalSegments = readPositiveInt(totalSegments);
+	let degradedTimestampCount = 0;
+	let missingTimestampParts = 0;
+	let unidentifiedSpeakerParts = 0;
+
+	for (const item of summaries) {
+		const safe = sanitizeGoogleTranscribeQualitySummary(item);
+		if (!safe) {
+			continue;
+		}
+		for (const code of safe.warnings) {
+			seen.add(code);
+		}
+		affectedSegments += safe.affectedSegments ?? 1;
+		if (safe.totalSegments !== undefined) {
+			maxTotalSegments = maxTotalSegments !== undefined
+				? Math.max(maxTotalSegments, safe.totalSegments)
+				: safe.totalSegments;
+		}
+		degradedTimestampCount += safe.degradedTimestampCount ?? 0;
+		missingTimestampParts += safe.missingTimestampParts ?? 0;
+		unidentifiedSpeakerParts += safe.unidentifiedSpeakerParts ?? 0;
+	}
+
+	if (seen.size === 0) {
+		return undefined;
+	}
+
+	return sanitizeGoogleTranscribeQualitySummary({
+		warnings: GOOGLE_QUALITY_WARNING_ORDER.filter((code) => seen.has(code)),
+		...(affectedSegments > 0 ? { affectedSegments } : {}),
+		...(maxTotalSegments !== undefined ? { totalSegments: maxTotalSegments } : {}),
+		...(degradedTimestampCount > 0 ? { degradedTimestampCount } : {}),
+		...(missingTimestampParts > 0 ? { missingTimestampParts } : {}),
+		...(unidentifiedSpeakerParts > 0 ? { unidentifiedSpeakerParts } : {})
+	});
+}
+
+export function formatGoogleTranscribeQualityWarning(
+	code: GoogleTranscribeQualityWarningCode,
+	language: GoogleTranscribeCopyLanguage = "zh"
+): string {
+	return GOOGLE_QUALITY_WARNING_COPY[code][language];
+}
+
+export function formatGoogleTranscribeQualityWarnings(
+	summary: GoogleTranscribeQualitySummary | undefined,
+	language: GoogleTranscribeCopyLanguage = "zh"
+): string[] {
+	const safe = sanitizeGoogleTranscribeQualitySummary(summary);
+	if (!safe) {
+		return [];
+	}
+	return safe.warnings.map((code) => formatGoogleTranscribeQualityWarning(code, language));
+}
+
+export function inferLegacyGoogleQualitySummaryFromText(
+	text: string | undefined
+): GoogleTranscribeQualitySummary | undefined {
+	if (!text) {
+		return undefined;
+	}
+	const parts = text.split(/[；;\n]+/).map((part) => part.trim()).filter(Boolean);
+	if (parts.length === 0) {
+		return undefined;
+	}
+	const matched = new Set<GoogleTranscribeQualityWarningCode>();
+	for (const part of parts) {
+		const hit = LEGACY_GOOGLE_QUALITY_TEXT_TO_CODE.find(([legacyText]) => legacyText === part);
+		if (!hit) {
+			return undefined;
+		}
+		matched.add(hit[1]);
+	}
+	return matched.size > 0
+		? sanitizeGoogleTranscribeQualitySummary({ warnings: Array.from(matched) })
+		: undefined;
+}
 
 function readNonNegativeFinite(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -147,6 +450,9 @@ export function sanitizeGoogleTranscribeErrorDetails(value: unknown): GoogleTran
 	const httpStatus = readPositiveInt(raw.httpStatus);
 	const safeHttpStatus = httpStatus !== undefined && httpStatus >= 100 && httpStatus <= 599 ? httpStatus : undefined;
 	const model = typeof raw.model === "string" && isGoogleTranscribeModelId(raw.model) ? raw.model : undefined;
+	const finishReason = normalizeGoogleTranscribeFinishReason(raw.finishReason);
+	const blockReason = normalizeGoogleTranscribeBlockReason(raw.blockReason);
+	const candidateCount = readStrictNonNegativeInt(raw.candidateCount);
 	const audioDurationSeconds = readNonNegativeFinite(raw.audioDurationSeconds);
 	const segmentDurationSeconds = readNonNegativeFinite(raw.segmentDurationSeconds);
 	const segmentStartSeconds = readNonNegativeFinite(raw.segmentStartSeconds);
@@ -173,6 +479,9 @@ export function sanitizeGoogleTranscribeErrorDetails(value: unknown): GoogleTran
 		failureKind: raw.failureKind as GoogleTranscribeFailureKind,
 		...(safeHttpStatus !== undefined ? { httpStatus: safeHttpStatus } : {}),
 		...(model ? { model } : {}),
+		...(finishReason ? { finishReason } : {}),
+		...(blockReason ? { blockReason } : {}),
+		...(candidateCount !== undefined ? { candidateCount } : {}),
 		...(audioDurationSeconds !== undefined ? { audioDurationSeconds } : {}),
 		...(segmentDurationSeconds !== undefined ? { segmentDurationSeconds } : {}),
 		...(segmentStartSeconds !== undefined ? { segmentStartSeconds } : {}),
@@ -274,7 +583,7 @@ export const GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS = {
 	unsupported_audio: "无法读取录音文件，请检查文件是否存在及访问权限。",
 	invalid_model: "当前选中的 Google 转写模型不可用或配置异常，请核对模型设置与官方服务状态后重试。",
 	audio_decode_error: "音频无法在本机安全解码为 16kHz 单声道 WAV，请先转换为常见音频格式后再试。",
-	invalid_response: "Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿。",
+	invalid_response: "Google 响应校验未通过（未记录具体响应子原因），已拒绝写入并保留原稿。",
 	network_error: "无法连接 Google 转写服务或请求超时；已发出的请求不保证可撤销，请检查网络后手动重试。",
 	api_error: "Google 转写服务返回异常或暂不可用，请稍后手动重试。",
 	cancelled: "已停止本地等待并取消 Google 转写任务；已发出的请求不保证可撤销。",
@@ -291,7 +600,8 @@ const LEGACY_064_CONTROLLED_MESSAGES = new Set<string>([
 	"模型 gemini-transcribe-1 不可用或配置异常，请核对官方服务状态后重试。",
 	"无法连接 Google 转写服务或请求超时，已保留已完成分段；已发出的请求不保证可撤销，请检查网络后手动重试。",
 	"Google 转写服务暂时不可用或返回异常，已保留已完成分段，请稍后手动重试。",
-	"Google 转写配置、语言、确认状态或 API Key 已变化，已中止旧请求，请重新核对后发起。"
+	"Google 转写配置、语言、确认状态或 API Key 已变化，已中止旧请求，请重新核对后发起。",
+	"Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿。"
 ]);
 
 const STATIC_CONTROLLED_MESSAGES = new Set<string>([
@@ -433,8 +743,32 @@ const MAIN_CLAUSE_TEMPLATES: Readonly<Record<GoogleTranscribeFailureKind, Readon
 		en: ["Audio could not be safely decoded locally to 16kHz mono WAV"]
 	},
 	invalid_response: {
-		zh: ["Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿"],
-		en: ["Google returned an empty, blocked, truncated, or malformed transcript response; original note preserved"]
+		zh: ["Google 响应校验未通过（历史记录未记录具体响应子原因）", slot("optStatusZh"), "，已拒绝写入并保留原稿"],
+		en: ["Google response validation failed (legacy record; specific sub-reason not recorded)", slot("optStatusEn"), "; original note preserved"]
+	},
+	response_truncated: {
+		zh: ["Google 返回的转写结果被截断", slot("optStatusZh"), "，已拒绝写入并保留原稿"],
+		en: ["Google returned a truncated transcript response", slot("optStatusEn"), "; original note preserved"]
+	},
+	response_blocked: {
+		zh: ["Google 响应被安全或内容策略阻断", slot("optStatusZh"), "，已拒绝写入并保留原稿"],
+		en: ["Google blocked the transcription response due to safety or policy restrictions", slot("optStatusEn"), "; original note preserved"]
+	},
+	response_incomplete: {
+		zh: ["Google 响应未正常结束（非 STOP 完成状态）", slot("optStatusZh"), "，已拒绝写入并保留原稿"],
+		en: ["Google transcription response did not finish normally (non-STOP status)", slot("optStatusEn"), "; original note preserved"]
+	},
+	response_empty: {
+		zh: ["Google 返回了空转写结果（无可靠正文）", slot("optStatusZh"), "，已拒绝写入并保留原稿"],
+		en: ["Google returned an empty transcript response (no reliable text)", slot("optStatusEn"), "; original note preserved"]
+	},
+	response_structure_invalid: {
+		zh: ["Google 返回的响应结构或候选内容异常", slot("optStatusZh"), "，已拒绝写入并保留原稿"],
+		en: ["Google returned a response with invalid structure or candidate data", slot("optStatusEn"), "; original note preserved"]
+	},
+	response_json_invalid: {
+		zh: ["Google 返回的响应无法按 JSON 解码", slot("optStatusZh"), "，已拒绝写入并保留原稿"],
+		en: ["Google returned a response that could not be decoded as valid JSON", slot("optStatusEn"), "; original note preserved"]
 	},
 	missing_api_key: {
 		zh: ["未配置 Google AI Studio API Key，请先在设置中保存 API Key 后再试"],
@@ -616,6 +950,16 @@ const PRECOMPILED_SEGMENT_PREFIX_ZH =
 const PRECOMPILED_SEGMENT_PREFIX_EN =
 	/^Segment [1-9]\d*\/[1-9]\d*(?: \(\d{2}:\d{2}(?::\d{2})?-\d{2}:\d{2}(?::\d{2})?\))? failed: /;
 
+/** Legacy 0.6.4–0.6.6 structured invalid_response main clauses kept solely for backwards-compatible recognition of persisted task errors. */
+const LEGACY_STRUCTURED_MAIN_CLAUSES: Readonly<Record<GoogleTranscribeCopyLanguage, readonly (readonly TemplatePart[])[]>> = {
+	zh: [
+		["Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿"]
+	],
+	en: [
+		["Google returned an empty, blocked, truncated, or malformed transcript response; original note preserved"]
+	]
+};
+
 const PRECOMPILED_MATCHERS: Readonly<Record<GoogleTranscribeCopyLanguage, {
 	main: readonly RegExp[];
 	progress: readonly RegExp[];
@@ -623,13 +967,19 @@ const PRECOMPILED_MATCHERS: Readonly<Record<GoogleTranscribeCopyLanguage, {
 	ending: string;
 }>> = {
 	zh: {
-		main: compilePrefixMatchers(Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.zh), "；"),
+		main: compilePrefixMatchers(
+			[...Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.zh), ...LEGACY_STRUCTURED_MAIN_CLAUSES.zh],
+			"；"
+		),
 		progress: compilePrefixMatchers(Object.values(PROGRESS_CLAUSE_TEMPLATES).map((entry) => entry.zh), "；"),
 		retryWait: compilePrefixMatchers(Object.values(RETRY_WAIT_CLAUSE_TEMPLATES).map((entry) => entry.zh), "；"),
 		ending: "。"
 	},
 	en: {
-		main: compilePrefixMatchers(Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.en), "; "),
+		main: compilePrefixMatchers(
+			[...Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.en), ...LEGACY_STRUCTURED_MAIN_CLAUSES.en],
+			"; "
+		),
 		progress: compilePrefixMatchers(Object.values(PROGRESS_CLAUSE_TEMPLATES).map((entry) => entry.en), "; "),
 		retryWait: compilePrefixMatchers(Object.values(RETRY_WAIT_CLAUSE_TEMPLATES).map((entry) => entry.en), "; "),
 		ending: "."

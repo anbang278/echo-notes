@@ -47,7 +47,9 @@ import {
 	type GoogleTranscribeModelId
 } from "./gemini-transcribe-protocol";
 import {
+	formatGoogleTranscribeQualityWarnings,
 	inferGoogleFailureKindFromCode,
+	mergeGoogleTranscribeQualitySummaries,
 	TranscriptionError,
 	type GoogleTranscribeErrorDetails,
 	type TranscriptionInput,
@@ -271,6 +273,7 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 				model: selectedModel,
 				traceId: parsed.traceId,
 				utterances: parsed.utterances,
+				...(parsed.googleQuality ? { googleQuality: parsed.googleQuality } : {}),
 				...(parsed.qualityWarnings.length > 0 ? { qualityWarnings: parsed.qualityWarnings } : {}),
 				configurationFingerprint: input.configurationFingerprint
 			};
@@ -409,6 +412,7 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 					model: selectedModel,
 					traceId: parsed.traceId,
 					utterances: parsed.utterances,
+					...(parsed.googleQuality ? { googleQuality: parsed.googleQuality } : {}),
 					...(parsed.qualityWarnings.length > 0 ? { qualityWarnings: parsed.qualityWarnings } : {}),
 					configurationFingerprint: input.configurationFingerprint
 				};
@@ -423,7 +427,6 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			total: preparedChunks.length
 		}));
 
-		const collectedWarnings = new Set<string>();
 		let completedSegmentsSnapshot: TranscriptionSegment[] = [];
 		const wrappedOnProgress = async (progress: TranscriptionProgress): Promise<void> => {
 			if (
@@ -485,13 +488,11 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 						},
 						completedSegmentsSnapshot: [...completedSegmentsSnapshot]
 					});
-					for (const warning of parsed.qualityWarnings) {
-						collectedWarnings.add(warning);
-					}
 					return {
 						text: parsed.text,
 						traceId: parsed.traceId,
 						utterances: parsed.utterances,
+						...(parsed.googleQuality ? { googleQuality: parsed.googleQuality } : {}),
 						raw: undefined
 					};
 				}
@@ -509,6 +510,12 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			totalSegments: normalizedFinalSegments.length,
 			completedSegments: normalizedFinalSegments.length
 		});
+		// 合并已恢复断点段与本轮新完成段的受控质量摘要，确保断点重启续传后绝不丢失早期段告警。
+		const mergedGoogleQuality = mergeGoogleTranscribeQualitySummaries(
+			normalizedFinalSegments.map((segment) => segment.googleQuality),
+			normalizedFinalSegments.length
+		);
+		const finalQualityWarnings = formatGoogleTranscribeQualityWarnings(mergedGoogleQuality, "zh");
 		// 多段结果严禁把各段 utterances 扁平化到顶层，确保按段重置匿名发言人编号。
 		return {
 			text: pipelineResult.text,
@@ -516,7 +523,8 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			model: selectedModel,
 			traceId: pipelineResult.traceId,
 			segments: normalizedFinalSegments,
-			...(collectedWarnings.size > 0 ? { qualityWarnings: Array.from(collectedWarnings) } : {}),
+			...(mergedGoogleQuality ? { googleQuality: mergedGoogleQuality } : {}),
+			...(finalQualityWarnings.length > 0 ? { qualityWarnings: finalQualityWarnings } : {}),
 			configurationFingerprint: input.configurationFingerprint
 		};
 	}
@@ -793,22 +801,61 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			}
 
 			if (jsonParseFailed) {
-				throw createControlledGoogleError(
+				const jsonFailure = createControlledGoogleError(
 					"invalid_response",
 					traceId,
 					response.status,
 					false,
-					createGoogleErrorDetails("invalid_response", makeContextDetails(retryAttempt, { httpStatus: response.status }))
+					createGoogleErrorDetails(
+						"response_json_invalid",
+						makeContextDetails(retryAttempt, { httpStatus: response.status })
+					)
 				);
+				input.diagnostics?.event("result", "google-transcribe-request-failed", {
+					model: selectedModel,
+					code: jsonFailure.code,
+					failureKind: jsonFailure.googleDetails?.failureKind,
+					httpStatus: response.status,
+					stopBatch: false,
+					retryAttempt,
+					durationMs: Math.max(0, this.now() - startedAt),
+					traceId
+				});
+				throw jsonFailure;
 			}
 
-			return parseGeminiGenerateContentResponse(parsedJson, {
-				segmentOffsetSeconds,
-				segmentDurationSeconds,
-				traceId,
-				apiKey,
-				errorDetails: makeContextDetails(retryAttempt)
-			});
+			try {
+				return parseGeminiGenerateContentResponse(parsedJson, {
+					segmentOffsetSeconds,
+					segmentDurationSeconds,
+					traceId,
+					apiKey,
+					errorDetails: makeContextDetails(retryAttempt, { httpStatus: response.status })
+				});
+			} catch (error) {
+				if (error instanceof TranscriptionError) {
+					input.diagnostics?.event("result", "google-transcribe-request-failed", {
+						model: selectedModel,
+						code: error.code,
+						failureKind: error.googleDetails?.failureKind,
+						...(error.httpStatus !== undefined ? { httpStatus: error.httpStatus } : {}),
+						...(error.googleDetails?.finishReason !== undefined
+							? { finishReason: error.googleDetails.finishReason }
+							: {}),
+						...(error.googleDetails?.blockReason !== undefined
+							? { blockReason: error.googleDetails.blockReason }
+							: {}),
+						...(error.googleDetails?.candidateCount !== undefined
+							? { candidateCount: error.googleDetails.candidateCount }
+							: {}),
+						stopBatch: error.stopBatch === true,
+						retryAttempt,
+						durationMs: Math.max(0, this.now() - startedAt),
+						traceId: error.traceId ?? traceId
+					});
+				}
+				throw error;
+			}
 		}
 
 		// 理论上循环总在 return 或 throw 结束；兜底返回受控 503 错误。

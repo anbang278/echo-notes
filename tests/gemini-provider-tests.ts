@@ -33,7 +33,8 @@ import {
 	parseGeminiGenerateContentResponse,
 	parseRetryAfterHeader,
 	rebaseGeminiChunksAfterResumePrefix,
-	resolveGoogleDirectAudioMimeType
+	resolveGoogleDirectAudioMimeType,
+	sanitizeGeminiResumeSegments
 } from "../src/providers/gemini-transcribe-protocol";
 import {
 	getProviderCapabilitySummary,
@@ -848,8 +849,11 @@ test("G2/Errors: 全量 HTTP/网络错误分类、受控常量无回显、停发
 		assertNoLeak([caught.message, caught.googleDetails, caught.traceId, events]);
 	}
 
-	// 200 和 502 返回损坏非 JSON 时不泄漏底层 SyntaxError 原文
-	for (const [status, expectedCode] of [[200, "invalid_response"], [502, "api_error"]] as const) {
+	// 200 和 502 返回损坏非 JSON 时不泄漏底层 SyntaxError 原文，且 200 精确归类 response_json_invalid 并带确认 HTTP 状态
+	for (const [status, expectedCode, expectedFailureKind] of [
+		[200, "invalid_response", "response_json_invalid"],
+		[502, "api_error", "http_502"]
+	] as const) {
 		resetRequests();
 		const malformed = makeHttpResponse(undefined, status, { "x-request-id": "req-bad-json" }, SENSITIVE_MARKER);
 		Object.defineProperty(malformed, "json", {
@@ -863,8 +867,11 @@ test("G2/Errors: 全量 HTTP/网络错误分类、受控常量无回显、停发
 			(error: unknown) => {
 				assert.ok(error instanceof TranscriptionError);
 				assert.equal(error.code, expectedCode);
+				assert.equal(error.httpStatus, status);
+				assert.equal(error.googleDetails?.httpStatus, status);
+				assert.equal(error.googleDetails?.failureKind, expectedFailureKind);
 				assert.equal(isControlledGoogleTranscribeErrorMessage(error.message), true);
-				assertNoLeak(error.message);
+				assertNoLeak([error.message, error.googleDetails]);
 				return true;
 			}
 		);
@@ -1123,7 +1130,11 @@ test("G3/Parsing: 双字段去重、多 part 普通话与英文标点、spk:0..7
 	assert.equal(mixed.utterances?.[4].speakerId, "", "超范围 spk:8 不得放行或杜撰");
 	assert.equal(mixed.utterances?.[4].startSeconds, 106);
 	assert.equal(mixed.utterances?.[4].endSeconds, 108.5);
-	assert.ok(mixed.qualityWarnings.length >= 2, "应同时给出缺发言人与缺时间提示");
+	assert.ok(mixed.qualityWarnings.length >= 3, "同段混合非法说话人、缺失说话人与缺时间时均须完整上报");
+	assert.deepEqual(
+		mixed.googleQuality?.warnings,
+		["word_timestamps_missing", "speaker_labels_missing", "speaker_labels_invalid"]
+	);
 
 	// 端到端核验模板渲染 + 校验 + 检查点持久化：所有文字与有效时间 100% 保留，未杜撰发言人编号
 	const renderedZh = renderTranscriptionUtterances(
@@ -1188,12 +1199,31 @@ test("G3/Parsing: 双字段去重、多 part 普通话与英文标点、spk:0..7
 	assert.equal(segmentMarkdown.includes("第二段独立编号。"), true);
 });
 
-test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/非 STOP/被屏蔽/截断/多候选响应且不泄漏正文", () => {
-	const invalidPayloads: Array<{ name: string; payload: unknown; duration?: number }> = [
-		{ name: "null 响应", payload: null },
-		{ name: "顶层含 error", payload: { error: { message: SENSITIVE_MARKER } } },
-		{ name: "promptFeedback 屏蔽", payload: { promptFeedback: { blockReason: "SAFETY" }, candidates: [] } },
-		{ name: "空候选数组", payload: { candidates: [] } },
+test("G3/Validation: 安全红线严格精确拦截且不臆造 HTTP 状态，STOP 有效正文遇局部词级时间异常保全正文并剥离不可信时间", () => {
+	// 1. 不可接纳响应仍必须严格拦截，并精确校验受控子码、白名单原因与无 httpStatus 臆造
+	const rejectedPayloads: Array<{
+		name: string;
+		payload: unknown;
+		duration?: number;
+		expectedFailureKind: string;
+		expectedFinishReason?: string;
+		expectedBlockReason?: string;
+		expectedCandidateCount?: number;
+	}> = [
+		{ name: "null 响应", payload: null, expectedFailureKind: "response_structure_invalid" },
+		{ name: "顶层含 error", payload: { error: { message: SENSITIVE_MARKER } }, expectedFailureKind: "response_structure_invalid" },
+		{
+			name: "promptFeedback 屏蔽",
+			payload: { promptFeedback: { blockReason: "SAFETY" }, candidates: [] },
+			expectedFailureKind: "response_blocked",
+			expectedBlockReason: "SAFETY"
+		},
+		{
+			name: "空候选数组",
+			payload: { candidates: [] },
+			expectedFailureKind: "response_structure_invalid",
+			expectedCandidateCount: 0
+		},
 		{
 			name: "多候选异常",
 			payload: {
@@ -1201,30 +1231,77 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 					{ finishReason: "STOP", content: { parts: [{ text: SENSITIVE_MARKER }] } },
 					{ finishReason: "STOP", content: { parts: [{ text: "候选二" }] } }
 				]
-			}
+			},
+			expectedFailureKind: "response_structure_invalid",
+			expectedCandidateCount: 2
 		},
 		{
 			name: "截断 MAX_TOKENS",
 			payload: {
 				candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: SENSITIVE_MARKER }] } }]
-			}
+			},
+			expectedFailureKind: "response_truncated",
+			expectedFinishReason: "MAX_TOKENS"
 		},
 		{
 			name: "被屏蔽 SAFETY",
 			payload: {
 				candidates: [{ finishReason: "SAFETY", content: { parts: [{ text: SENSITIVE_MARKER }] } }]
-			}
+			},
+			expectedFailureKind: "response_blocked",
+			expectedFinishReason: "SAFETY"
 		},
 		{
 			name: "缺失 finishReason",
 			payload: {
 				candidates: [{ content: { parts: [{ text: SENSITIVE_MARKER }] } }]
-			}
+			},
+			expectedFailureKind: "response_incomplete",
+			expectedFinishReason: "MISSING"
 		},
 		{
 			name: "空正文",
-			payload: makeGeminiSuccessJson([{ text: "   \n  " }])
-		},
+			payload: makeGeminiSuccessJson([{ text: "   \n  " }]),
+			expectedFailureKind: "response_empty"
+		}
+	];
+
+	for (const item of rejectedPayloads) {
+		assert.throws(
+			() => parseGeminiGenerateContentResponse(item.payload, { segmentDurationSeconds: item.duration }),
+			(error: unknown) => {
+				assert.ok(error instanceof TranscriptionError, item.name);
+				assert.equal(error.code, "invalid_response", item.name);
+				assert.equal(error.httpStatus, undefined, `${item.name}: 未传 httpStatus 时绝不臆造 HTTP 状态`);
+				assert.equal(error.googleDetails?.httpStatus, undefined, item.name);
+				assert.equal(error.googleDetails?.failureKind, item.expectedFailureKind, `${item.name}: failureKind`);
+				if (item.expectedFinishReason !== undefined) {
+					assert.equal(error.googleDetails?.finishReason, item.expectedFinishReason, `${item.name}: finishReason`);
+				}
+				if (item.expectedBlockReason !== undefined) {
+					assert.equal(error.googleDetails?.blockReason, item.expectedBlockReason, `${item.name}: blockReason`);
+				}
+				if (item.expectedCandidateCount !== undefined) {
+					assert.equal(error.googleDetails?.candidateCount, item.expectedCandidateCount, `${item.name}: candidateCount`);
+				}
+				assert.equal(isControlledGoogleTranscribeErrorMessage(error.message), true, item.name);
+				assertNoLeak([error.message, error.googleDetails]);
+				return true;
+			},
+			item.name
+		);
+	}
+
+	// 2. 原先误拒的 STOP 有效正文 + 局部词级/跨 part 时间异常：升级为更强断言（正文保全 + 说话人保全 + 不可信时间剥离 + 受控告警 + 脱敏 + 校验通过）
+	const degradedTimingPayloads: Array<{
+		name: string;
+		payload: unknown;
+		duration?: number;
+		expectedText: string;
+		expectedUtteranceCount: number;
+		expectedKeptStartAtZero?: number;
+		expectedDegradedIndex: number;
+	}> = [
 		{
 			name: "词级乱序/前移（同 part 内）",
 			payload: makeGeminiSuccessJson([
@@ -1239,10 +1316,13 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 					}
 				}
 			]),
-			duration: 20
+			duration: 20,
+			expectedText: SENSITIVE_MARKER,
+			expectedUtteranceCount: 1,
+			expectedDegradedIndex: 0
 		},
 		{
-			name: "词级乱序/前移（跨 part）",
+			name: "词级乱序/前移（跨 part 句起点回退）",
 			payload: makeGeminiSuccessJson([
 				{
 					audioTranscription: {
@@ -1259,7 +1339,11 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 					}
 				}
 			]),
-			duration: 20
+			duration: 20,
+			expectedText: "第一句第二句",
+			expectedUtteranceCount: 2,
+			expectedKeptStartAtZero: 8.0,
+			expectedDegradedIndex: 1
 		},
 		{
 			name: "endOffset < startOffset",
@@ -1272,7 +1356,10 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 					}
 				}
 			]),
-			duration: 20
+			duration: 20,
+			expectedText: "反转时间",
+			expectedUtteranceCount: 1,
+			expectedDegradedIndex: 0
 		},
 		{
 			name: "负值时间",
@@ -1285,7 +1372,10 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 					}
 				}
 			]),
-			duration: 20
+			duration: 20,
+			expectedText: "负时间",
+			expectedUtteranceCount: 1,
+			expectedDegradedIndex: 0
 		},
 		{
 			name: "NaN 时间",
@@ -1298,7 +1388,10 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 					}
 				}
 			]),
-			duration: 20
+			duration: 20,
+			expectedText: "NaN",
+			expectedUtteranceCount: 1,
+			expectedDegradedIndex: 0
 		},
 		{
 			name: "Infinity 时间",
@@ -1311,7 +1404,10 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 					}
 				}
 			]),
-			duration: 20
+			duration: 20,
+			expectedText: "Inf",
+			expectedUtteranceCount: 1,
+			expectedDegradedIndex: 0
 		},
 		{
 			name: "半残时间（仅 startOffset 缺 endOffset）",
@@ -1324,7 +1420,10 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 					}
 				}
 			]),
-			duration: 20
+			duration: 20,
+			expectedText: "缺结束",
+			expectedUtteranceCount: 1,
+			expectedDegradedIndex: 0
 		},
 		{
 			name: "超出本段时长上限",
@@ -1337,7 +1436,10 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 					}
 				}
 			]),
-			duration: 10
+			duration: 10,
+			expectedText: "越界时间",
+			expectedUtteranceCount: 1,
+			expectedDegradedIndex: 0
 		},
 		{
 			name: "超出 900s 硬限",
@@ -1349,21 +1451,42 @@ test("G3/Validation: 严格拒绝乱序、超限、负值、NaN/Infinity、空/�
 						words: [{ word: "超限", startOffset: "899s", endOffset: "905s" }]
 					}
 				}
-			])
+			]),
+			expectedText: "超 15 分钟",
+			expectedUtteranceCount: 1,
+			expectedDegradedIndex: 0
 		}
 	];
 
-	for (const item of invalidPayloads) {
-		assert.throws(
-			() => parseGeminiGenerateContentResponse(item.payload, { segmentDurationSeconds: item.duration }),
-			(error: unknown) => {
-				assert.ok(error instanceof TranscriptionError, item.name);
-				assert.equal(error.code, "invalid_response", item.name);
-				assert.equal(isControlledGoogleTranscribeErrorMessage(error.message), true, item.name);
-				assertNoLeak(error.message);
-				return true;
-			},
-			item.name
+	for (const item of degradedTimingPayloads) {
+		const parsed = parseGeminiGenerateContentResponse(item.payload, { segmentDurationSeconds: item.duration });
+		assert.equal(parsed.text, item.expectedText, `${item.name}: 正文与原文顺序必须完整保全`);
+		assert.equal(parsed.utterances?.length, item.expectedUtteranceCount, `${item.name}: 句子数量不变`);
+		assert.equal(parsed.utterances?.[0].speakerId, "spk:0", `${item.name}: 合规匿名说话人保留`);
+		if (item.expectedKeptStartAtZero !== undefined) {
+			assert.equal(parsed.utterances?.[0].startSeconds, item.expectedKeptStartAtZero, `${item.name}: 合规句时间保留`);
+		}
+		const degraded = parsed.utterances?.[item.expectedDegradedIndex];
+		assert.equal(degraded?.startSeconds, undefined, `${item.name}: 异常句不可信 startSeconds 必须剥离`);
+		assert.equal(degraded?.endSeconds, undefined, `${item.name}: 异常句不可信 endSeconds 必须剥离`);
+		assert.equal(degraded?.words, undefined, `${item.name}: 异常句不可信 words 必须剥离`);
+		assert.ok(parsed.googleQuality?.warnings.includes("word_timestamps_degraded"), `${item.name}: 产出受控枚举告警`);
+		assert.ok(parsed.qualityWarnings.length >= 1, `${item.name}: 产出受控质量警告`);
+		// 即便正文含敏感标记，质量警告与结构化摘要也绝不可回显正文或服务端字符串
+		assertNoLeak([parsed.qualityWarnings, parsed.googleQuality]);
+		assert.deepEqual(
+			validateResult(
+				{
+					provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+					model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+					text: parsed.text,
+					utterances: parsed.utterances,
+					qualityWarnings: parsed.qualityWarnings
+				},
+				item.duration
+			),
+			parsed.qualityWarnings,
+			`${item.name}: 剥离不可信时间后必须通过校验层`
 		);
 	}
 });
@@ -2619,4 +2742,899 @@ test("G2/ErrorContext: 解码/切段/断点/多段门禁取消与非受控门禁
 		}
 	);
 	assert.equal(requests.length, 1, "第 2 段发前取消不得发出第 2 次请求");
+});
+
+test("G3/Regression-200-Metadata: STOP 有效正文遇局部词级时间异常、跨说话人重叠与空 part 不整段失败且剥离不可信时间", async () => {
+	const readQualityWarnings = (value: unknown): string[] => {
+		const summary = (value as { googleQuality?: { warnings?: unknown } } | undefined)?.googleQuality;
+		return Array.isArray(summary?.warnings) ? summary.warnings.filter((item): item is string => typeof item === "string") : [];
+	};
+
+	const badMiddleCases: Array<{ name: string; words: unknown[] }> = [
+		{
+			name: "同 part 词级倒退",
+			words: [
+				{ word: "前词", startOffset: "5.0s", endOffset: "5.5s" },
+				{ word: "后词", startOffset: "4.0s", endOffset: "4.5s" }
+			]
+		},
+		{
+			name: "单侧缺失（缺 endOffset）",
+			words: [{ word: "单侧", startOffset: "4.0s" }]
+		},
+		{
+			name: "单侧缺失（缺 startOffset）",
+			words: [{ word: "单侧", endOffset: "5.0s" }]
+		},
+		{
+			name: "词级时间不全（部分词缺时间）",
+			words: [
+				{ word: "无时间词" },
+				{ word: "有时间词", startOffset: "4.0s", endOffset: "5.0s" }
+			]
+		},
+		{
+			name: "格式错误",
+			words: [{ word: "错格式", startOffset: "bad-ts", endOffset: "5.0s" }]
+		},
+		{
+			name: "负数时间",
+			words: [{ word: "负值", startOffset: "-1.0s", endOffset: "5.0s" }]
+		},
+		{
+			name: "NaN/Infinity 时间",
+			words: [{ word: "非有限", startOffset: "NaNs", endOffset: "Infinitys" }]
+		},
+		{
+			name: "endOffset < startOffset",
+			words: [{ word: "倒挂", startOffset: "6.0s", endOffset: "4.0s" }]
+		},
+		{
+			name: "超出本段局部时长上限（模拟误返全局或超界秒数）",
+			words: [{ word: "越界", startOffset: "450.0s", endOffset: "455.0s" }]
+		}
+	];
+
+	for (const item of badMiddleCases) {
+		const parsed = parseGeminiGenerateContentResponse(
+			makeGeminiSuccessJson([
+				{
+					text: "第一句合规。",
+					audioTranscription: {
+						text: "第一句合规。",
+						speakerLabel: "spk:0",
+						words: [{ word: "第一句合规。", startOffset: "0.5s", endOffset: "2.0s" }]
+					}
+				},
+				{
+					text: "第二句局部时间异常。",
+					audioTranscription: {
+						text: "第二句局部时间异常。",
+						speakerLabel: "spk:1",
+						words: item.words
+					}
+				},
+				{
+					text: "第三句恢复正常。",
+					audioTranscription: {
+						text: "第三句恢复正常。",
+						speakerLabel: "spk:0",
+						words: [{ word: "第三句恢复正常。", startOffset: "10.0s", endOffset: "12.0s" }]
+					}
+				}
+			]),
+			{ segmentOffsetSeconds: 292.9, segmentDurationSeconds: 308.3 }
+		);
+
+		assert.equal(parsed.text, "第一句合规。第二句局部时间异常。第三句恢复正常。", `${item.name}: 必须保全全部正文与原文顺序`);
+		assert.equal(parsed.utterances?.length, 3, `${item.name}: 不得丢句或复制正文`);
+		assert.equal(parsed.utterances?.[0].speakerId, "spk:0", item.name);
+		assert.equal(parsed.utterances?.[0].startSeconds, 293.4, `${item.name}: 合法前句时间仅偏移一次`);
+		assert.equal(parsed.utterances?.[0].endSeconds, 294.9, item.name);
+		assert.equal(parsed.utterances?.[1].speakerId, "spk:1", `${item.name}: 异常时间句必须保留合规说话人`);
+		assert.equal(parsed.utterances?.[1].startSeconds, undefined, `${item.name}: 必须剥离不可信 startSeconds，不补造假时间`);
+		assert.equal(parsed.utterances?.[1].endSeconds, undefined, `${item.name}: 必须剥离不可信 endSeconds，不补造假时间`);
+		assert.equal(parsed.utterances?.[1].words, undefined, `${item.name}: 必须剥离不可信 words`);
+		assert.equal(parsed.utterances?.[2].startSeconds, 302.9, `${item.name}: 合法后句时间仅偏移一次`);
+		assert.equal(parsed.utterances?.[2].endSeconds, 304.9, item.name);
+		assert.ok(parsed.qualityWarnings.length >= 1, `${item.name}: 必须产出受控质量警告`);
+		assert.ok(readQualityWarnings(parsed).includes("word_timestamps_degraded"), `${item.name}: 必须带受控枚举 word_timestamps_degraded`);
+		assertNoLeak([parsed.qualityWarnings, (parsed as { googleQuality?: unknown }).googleQuality]);
+
+		const rendered = renderTranscriptionUtterances(parsed.utterances!, "zh", "speaker-with-time", GOOGLE_TRANSCRIBE_PROVIDER_ID);
+		assert.equal(rendered.includes("第二句局部时间异常。"), true, item.name);
+		assert.equal(rendered.includes("00:00-00:00"), false, `${item.name}: 严禁渲染假时间`);
+		assert.deepEqual(
+			validateResult(
+				{
+					provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+					model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+					text: parsed.text,
+					segments: [
+						{ index: 1, total: 2, startSeconds: 0, endSeconds: 292.9, text: "首段正文。" },
+						{ index: 2, total: 2, startSeconds: 292.9, endSeconds: 601.2, text: parsed.text, utterances: parsed.utterances }
+					],
+					qualityWarnings: parsed.qualityWarnings
+				},
+				601.2
+			),
+			parsed.qualityWarnings,
+			`${item.name}: 剥离不可信元数据后不得在校验层触发二次失败`
+		);
+	}
+
+	// 跨说话人插话重叠（句起点有序且各句内部合法）+ 空 part 不污染下一句：
+	// 乙的句起点 3.0s 晚于甲起点 1.0s（仅早于甲末词 3.5s），必须保留甲、乙双方的合法全局时刻，不得错杀降级！
+	const overlapParsed = parseGeminiGenerateContentResponse(
+		makeGeminiSuccessJson([
+			{
+				audioTranscription: {
+					text: "甲先发言。",
+					speakerLabel: "spk:0",
+					words: [
+						{ word: "甲先", startOffset: "1.0s", endOffset: "3.0s" },
+						{ word: "发言。", startOffset: "3.5s", endOffset: "5.0s" }
+					]
+				}
+			},
+			{
+				audioTranscription: {
+					text: "乙重叠插话。",
+					speakerLabel: "spk:1",
+					words: [{ word: "乙重叠插话。", startOffset: "3.0s", endOffset: "6.0s" }]
+				}
+			},
+			{
+				// 空 part 即使带有极大或错误时间，也绝不能污染下一句
+				text: "   ",
+				audioTranscription: {
+					text: "",
+					words: [{ word: "", startOffset: "280.0s", endOffset: "285.0s" }]
+				}
+			},
+			{
+				audioTranscription: {
+					text: "甲继续说完。",
+					speakerLabel: "spk:0",
+					words: [{ word: "甲继续说完。", startOffset: "6.5s", endOffset: "8.0s" }]
+				}
+			}
+		]),
+		{ segmentOffsetSeconds: 292.9, segmentDurationSeconds: 308.3 }
+	);
+	assert.equal(overlapParsed.text, "甲先发言。乙重叠插话。甲继续说完。");
+	assert.equal(overlapParsed.utterances?.length, 3, "空 part 跳过且不得丢失或打乱其余 3 句");
+	assert.equal(overlapParsed.utterances?.[0].startSeconds, 293.9);
+	assert.equal(overlapParsed.utterances?.[0].endSeconds, 297.9);
+	assert.equal(overlapParsed.utterances?.[1].speakerId, "spk:1");
+	assert.equal(overlapParsed.utterances?.[1].startSeconds, 295.9, "跨说话人合法插话重叠必须保留乙的合法起点 (292.9 + 3.0)");
+	assert.equal(overlapParsed.utterances?.[1].endSeconds, 298.9, "跨说话人合法插话重叠必须保留乙的合法终点 (292.9 + 6.0)");
+	assert.equal(overlapParsed.utterances?.[2].startSeconds, 299.4, "空 part 与插话重叠不得污染下一句合法时间");
+	assert.equal(overlapParsed.utterances?.[2].endSeconds, 300.9);
+	assert.equal(overlapParsed.qualityWarnings.length, 0, "合法跨说话人插话重叠不应误报时间降级告警");
+	assert.deepEqual(
+		validateResult(
+			{
+				provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+				model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+				text: overlapParsed.text,
+				segments: [
+					{ index: 1, total: 2, startSeconds: 0, endSeconds: 292.9, text: "首段正文。" },
+					{ index: 2, total: 2, startSeconds: 292.9, endSeconds: 601.2, text: overlapParsed.text, utterances: overlapParsed.utterances }
+				]
+			},
+			601.2
+		),
+		[],
+		"合法跨说话人插话重叠必须通过校验层"
+	);
+
+	// 真正的跨 part 句起点回退：保留原文顺序与说话人，仅剥离回退句的不可信时间并发出受控质量警告
+	const backwardStartParsed = parseGeminiGenerateContentResponse(
+		makeGeminiSuccessJson([
+			{ audioTranscription: { text: "先说八秒。", speakerLabel: "spk:0", words: [{ word: "先说八秒。", startOffset: "8.0s", endOffset: "9.0s" }] } },
+			{ audioTranscription: { text: "回退六秒。", speakerLabel: "spk:1", words: [{ word: "回退六秒。", startOffset: "6.0s", endOffset: "7.0s" }] } },
+			{ audioTranscription: { text: "恢复九秒半。", speakerLabel: "spk:0", words: [{ word: "恢复九秒半。", startOffset: "9.5s", endOffset: "11.0s" }] } }
+		]),
+		{ segmentOffsetSeconds: 292.9, segmentDurationSeconds: 308.3 }
+	);
+	assert.equal(backwardStartParsed.text, "先说八秒。回退六秒。恢复九秒半。", "句起点回退必须保留原文顺序，绝不排序改文");
+	assert.equal(backwardStartParsed.utterances?.length, 3);
+	assert.equal(backwardStartParsed.utterances?.[0].startSeconds, 300.9);
+	assert.equal(backwardStartParsed.utterances?.[0].endSeconds, 301.9);
+	assert.equal(backwardStartParsed.utterances?.[1].speakerId, "spk:1");
+	assert.equal(backwardStartParsed.utterances?.[1].startSeconds, undefined, "真正句起点回退的句子时间必须被剥离");
+	assert.equal(backwardStartParsed.utterances?.[1].endSeconds, undefined);
+	assert.equal(backwardStartParsed.utterances?.[1].words, undefined);
+	assert.equal(backwardStartParsed.utterances?.[2].startSeconds, 302.4);
+	assert.equal(backwardStartParsed.utterances?.[2].endSeconds, 303.9);
+	assert.ok(readQualityWarnings(backwardStartParsed).includes("word_timestamps_degraded"));
+	assert.deepEqual(
+		validateResult(
+			{
+				provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+				model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+				text: backwardStartParsed.text,
+				segments: [
+					{ index: 1, total: 2, startSeconds: 0, endSeconds: 292.9, text: "首段正文。" },
+					{ index: 2, total: 2, startSeconds: 292.9, endSeconds: 601.2, text: backwardStartParsed.text, utterances: backwardStartParsed.utterances }
+				],
+				qualityWarnings: backwardStartParsed.qualityWarnings
+			},
+			601.2
+		),
+		backwardStartParsed.qualityWarnings
+	);
+
+	// 单点跳高错位：不得误杀后续合规句时间
+	const spikeParsed = parseGeminiGenerateContentResponse(
+		makeGeminiSuccessJson([
+			{ audioTranscription: { text: "句一。", speakerLabel: "spk:0", words: [{ word: "句一。", startOffset: "1.0s", endOffset: "3.0s" }] } },
+			{ audioTranscription: { text: "句二跳高。", speakerLabel: "spk:1", words: [{ word: "句二跳高。", startOffset: "250.0s", endOffset: "255.0s" }] } },
+			{ audioTranscription: { text: "句三正常。", speakerLabel: "spk:0", words: [{ word: "句三正常。", startOffset: "4.0s", endOffset: "6.0s" }] } },
+			{ audioTranscription: { text: "句四正常。", speakerLabel: "spk:1", words: [{ word: "句四正常。", startOffset: "7.0s", endOffset: "9.0s" }] } }
+		]),
+		{ segmentDurationSeconds: 300 }
+	);
+	assert.equal(spikeParsed.text, "句一。句二跳高。句三正常。句四正常。");
+	assert.equal(spikeParsed.utterances?.[0].startSeconds, 1);
+	assert.equal(spikeParsed.utterances?.[1].startSeconds, undefined, "孤立跳高句时间应剥离");
+	assert.equal(spikeParsed.utterances?.[2].startSeconds, 4, "跳高句后正常句时间应完整保留");
+	assert.equal(spikeParsed.utterances?.[3].startSeconds, 7);
+	assert.ok(readQualityWarnings(spikeParsed).includes("word_timestamps_degraded"));
+
+	// 亚毫秒段起点（如 createWavAudioSegments 产出的 292.9004375）遇合法 startOffset="0s" 绝不得因下舍入误杀降级
+	const subMillisecondParsed = parseGeminiGenerateContentResponse(
+		makeGeminiSuccessJson([
+			{
+				audioTranscription: {
+					text: "亚毫秒段首句。",
+					speakerLabel: "spk:0",
+					words: [{ word: "亚毫秒段首句。", startOffset: "0s", endOffset: "1.5s" }]
+				}
+			}
+		]),
+		{ segmentOffsetSeconds: 292.9004375, segmentDurationSeconds: 308.2995625 }
+	);
+	assert.equal(subMillisecondParsed.qualityWarnings.length, 0, "亚毫秒段起点合法 0s 时间戳绝不得误杀降级");
+	assert.equal(subMillisecondParsed.googleQuality, undefined);
+	assert.equal(subMillisecondParsed.utterances?.[0].startSeconds, 292.901, "应上齐至不小于段起点的最小毫秒值");
+	assert.equal(subMillisecondParsed.utterances?.[0].endSeconds, 294.4);
+	assert.equal(subMillisecondParsed.utterances?.[0].words?.[0].startSeconds, 292.901);
+	assert.deepEqual(
+		validateResult(
+			{
+				provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+				model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+				text: subMillisecondParsed.text,
+				segments: [
+					{ index: 1, total: 2, startSeconds: 0, endSeconds: 292.9004375, text: "首段正文。" },
+					{
+						index: 2,
+						total: 2,
+						startSeconds: 292.9004375,
+						endSeconds: 601.2,
+						text: subMillisecondParsed.text,
+						utterances: subMillisecondParsed.utterances
+					}
+				]
+			},
+			601.2
+		),
+		[]
+	);
+
+	// 断点清理严格非递减（无容差链漂移）：缓慢递减序列 [10.000, 9.9992, 9.9984, 9.9976] 仅保留首句时间并剥离后续倒退句
+	const driftingSanitized = sanitizeGeminiResumeSegments([
+		{
+			index: 1,
+			total: 2,
+			startSeconds: 0,
+			endSeconds: 292.9,
+			text: "一二三四",
+			utterances: [
+				{ speakerId: "spk:0", text: "一", startSeconds: 10.0, endSeconds: 10.5 },
+				{ speakerId: "spk:1", text: "二", startSeconds: 9.9992, endSeconds: 10.4 },
+				{ speakerId: "spk:0", text: "三", startSeconds: 9.9984, endSeconds: 10.3 },
+				{ speakerId: "spk:1", text: "四", startSeconds: 9.9976, endSeconds: 10.2 }
+			]
+		}
+	]);
+	assert.equal(driftingSanitized.length, 1);
+	assert.equal(driftingSanitized[0].utterances?.[0].startSeconds, 10.0);
+	assert.equal(driftingSanitized[0].utterances?.[1].startSeconds, undefined, "缓慢递减序列不得借容差链漂移通过");
+	assert.equal(driftingSanitized[0].utterances?.[2].startSeconds, undefined);
+	assert.equal(driftingSanitized[0].utterances?.[3].startSeconds, undefined);
+	assert.ok(driftingSanitized[0].googleQuality?.warnings.includes("word_timestamps_degraded"));
+
+	// 断点安全防漏字：空白 segment.text 绝不放行复用；utterances 缺句时回退纯文本以保全完整 segment.text 并补受控告警
+	assert.deepEqual(
+		sanitizeGeminiResumeSegments([
+			{
+				index: 1,
+				total: 2,
+				startSeconds: 0,
+				endSeconds: 292.9,
+				text: "   \n  ",
+				utterances: [{ speakerId: "spk:0", text: "幽灵句" }]
+			}
+		]),
+		[],
+		"空白 segment.text 的损坏断点绝不能当作成功段复用"
+	);
+	const truncatedUtterancesSanitized = sanitizeGeminiResumeSegments([
+		{
+			index: 1,
+			total: 2,
+			startSeconds: 0,
+			endSeconds: 292.9,
+			text: "第一句完整。第二句绝不能漏掉。",
+			utterances: [
+				{ speakerId: "spk:0", text: "第一句完整。", startSeconds: 1.0, endSeconds: 3.0 }
+			]
+		}
+	]);
+	assert.equal(truncatedUtterancesSanitized.length, 1);
+	assert.equal(truncatedUtterancesSanitized[0].text, "第一句完整。第二句绝不能漏掉。");
+	assert.equal(
+		truncatedUtterancesSanitized[0].utterances,
+		undefined,
+		"utterances 缺句时必须回退纯文本，避免模板仅渲染残缺 utterances 造成漏字"
+	);
+	assert.ok(truncatedUtterancesSanitized[0].googleQuality?.warnings.includes("metadata_absent_plain_text"));
+	// 合法旧断点（含段落间换行差异）不得被误伤
+	const legacyNewlineResume = sanitizeGeminiResumeSegments([
+		{
+			index: 1,
+			total: 2,
+			startSeconds: 0,
+			endSeconds: 292.9,
+			text: "第一句完整。\n第二句也完整。",
+			utterances: [
+				{ speakerId: "spk:0", text: "第一句完整。", startSeconds: 1.0, endSeconds: 3.0 },
+				{ speakerId: "spk:1", text: "第二句也完整。", startSeconds: 4.0, endSeconds: 6.0 }
+			]
+		}
+	]);
+	assert.equal(legacyNewlineResume.length, 1);
+	assert.equal(legacyNewlineResume[0].utterances?.length, 2, "合法旧断点换行差异绝不得被误降级");
+	assert.equal(legacyNewlineResume[0].googleQuality, undefined);
+
+	// 双模型经真实工厂处理 HTTP 200 局部时间异常响应：均成功保全正文且仅发 1 次请求
+	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
+		resetRequests();
+		const m4a = createSyntheticM4a(60);
+		const provider = createTranscriptionProvider(createMockApp(m4a), createConfig({ model }), SYNTHETIC_API_KEY);
+		queueResponse(
+			makeHttpResponse(
+				makeGeminiSuccessJson([
+					{
+						audioTranscription: {
+							text: "模型正常前句。",
+							speakerLabel: "spk:0",
+							words: [{ word: "模型正常前句。", startOffset: "1.0s", endOffset: "2.5s" }]
+						}
+					},
+					{
+						audioTranscription: {
+							text: "模型异常时间句。",
+							speakerLabel: "spk:1",
+							words: [{ word: "模型异常时间句。", startOffset: "2.0s", endOffset: "1.5s" }]
+						}
+					}
+				]),
+				200
+			)
+		);
+		const result = await provider.transcribe({
+			audioFile: createAudioFile({ extension: "m4a", size: m4a.byteLength }),
+			assertGeminiCurrent: async () => undefined
+		});
+		assert.equal(requests.length, 1, `${model}: 仅发 1 次请求，无额外请求`);
+		assert.equal(result.model, model);
+		assert.equal(result.text, "模型正常前句。模型异常时间句。");
+		assert.equal(result.utterances?.length, 2);
+		assert.equal(result.utterances?.[1].startSeconds, undefined);
+		assert.ok(readQualityWarnings(result).includes("word_timestamps_degraded"));
+	}
+});
+
+test("G3/Regression-200-Classification: 不可接纳响应严格拦截、精确受控子码、HTTP 状态仅经确认附带、绝不自动重试或泄露", async () => {
+	// 1. 直接调用协议解析器（无 httpStatus 上下文）：绝不臆造 HTTP 200，精准区分 5 类结构/截断/阻断/非 STOP/空正文
+	const directCases: Array<{
+		name: string;
+		payload: unknown;
+		expectedFailureKind: string;
+		expectedFinishReason?: string;
+		expectedBlockReason?: string;
+		expectedCandidateCount?: number;
+	}> = [
+		{
+			name: "截断 MAX_TOKENS",
+			payload: { candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: SENSITIVE_MARKER }] } }] },
+			expectedFailureKind: "response_truncated",
+			expectedFinishReason: "MAX_TOKENS"
+		},
+		{
+			name: "promptFeedback SAFETY 阻断",
+			payload: { promptFeedback: { blockReason: "SAFETY" }, candidates: [] },
+			expectedFailureKind: "response_blocked",
+			expectedBlockReason: "SAFETY"
+		},
+		{
+			name: "未知 blockReason 归一 UNKNOWN 且不泄露原文",
+			payload: { promptFeedback: { blockReason: `RAW_BLOCK_${SENSITIVE_MARKER}` }, candidates: [] },
+			expectedFailureKind: "response_blocked",
+			expectedBlockReason: "UNKNOWN"
+		},
+		{
+			name: "候选 finishReason SAFETY 阻断",
+			payload: { candidates: [{ finishReason: "SAFETY", content: { parts: [{ text: SENSITIVE_MARKER }] } }] },
+			expectedFailureKind: "response_blocked",
+			expectedFinishReason: "SAFETY"
+		},
+		{
+			name: "候选 finishReason RECITATION 阻断",
+			payload: { candidates: [{ finishReason: "RECITATION", content: { parts: [{ text: SENSITIVE_MARKER }] } }] },
+			expectedFailureKind: "response_blocked",
+			expectedFinishReason: "RECITATION"
+		},
+		{
+			name: "promptFeedback.safetyRatings 明示 blocked=true 即使带 STOP 正文仍必须阻断",
+			payload: {
+				promptFeedback: {
+					safetyRatings: [
+						{ category: "HARM_CATEGORY_HARASSMENT", probability: "HIGH", blocked: true }
+					]
+				},
+				candidates: [
+					{
+						finishReason: "STOP",
+						content: {
+							parts: [{ text: `严禁放行的被阻断正文 ${SENSITIVE_MARKER}` }]
+						}
+					}
+				]
+			},
+			expectedFailureKind: "response_blocked",
+			expectedBlockReason: "SAFETY"
+		},
+		{
+			name: "candidate.safetyRatings 明示 blocked=true 即使带 STOP 正文仍必须阻断",
+			payload: {
+				candidates: [
+					{
+						finishReason: "STOP",
+						safetyRatings: [
+							{ category: "HARM_CATEGORY_HATE_SPEECH", probability: "HIGH", blocked: true }
+						],
+						content: {
+							parts: [{ text: `严禁放行的候选阻断正文 ${SENSITIVE_MARKER}` }]
+						}
+					}
+				]
+			},
+			expectedFailureKind: "response_blocked",
+			expectedFinishReason: "SAFETY"
+		},
+		{
+			name: "缺失 finishReason 归为未完成",
+			payload: { candidates: [{ content: { parts: [{ text: SENSITIVE_MARKER }] } }] },
+			expectedFailureKind: "response_incomplete",
+			expectedFinishReason: "MISSING"
+		},
+		{
+			name: "未知非 STOP finishReason 归一 UNKNOWN 且不泄露原文",
+			payload: { candidates: [{ finishReason: `CUSTOM_${SENSITIVE_MARKER}`, content: { parts: [{ text: SENSITIVE_MARKER }] } }] },
+			expectedFailureKind: "response_incomplete",
+			expectedFinishReason: "UNKNOWN"
+		},
+		{
+			name: "明确 STOP 但无可靠正文（全空 part）",
+			payload: makeGeminiSuccessJson([{ text: "   \n " }]),
+			expectedFailureKind: "response_empty"
+		},
+		{
+			name: "明确 STOP 但 parts 为空数组",
+			payload: makeGeminiSuccessJson([]),
+			expectedFailureKind: "response_empty"
+		},
+		{
+			name: "多候选异常",
+			payload: {
+				candidates: [
+					{ finishReason: "STOP", content: { parts: [{ text: SENSITIVE_MARKER }] } },
+					{ finishReason: "STOP", content: { parts: [{ text: "第二候选" }] } }
+				]
+			},
+			expectedFailureKind: "response_structure_invalid",
+			expectedCandidateCount: 2
+		},
+		{
+			name: "空候选数组",
+			payload: { candidates: [] },
+			expectedFailureKind: "response_structure_invalid",
+			expectedCandidateCount: 0
+		},
+		{
+			name: "含文字但无法解析的 part（缺 text 仅 words 含词，绝不拼接猜测正文）",
+			payload: makeGeminiSuccessJson([
+				{ text: "正常第一句。" },
+				{
+					audioTranscription: {
+						speakerLabel: "spk:1",
+						words: [{ word: `漏句${SENSITIVE_MARKER}`, startOffset: "2.0s", endOffset: "3.0s" }]
+					}
+				}
+			]),
+			expectedFailureKind: "response_structure_invalid"
+		},
+		{
+			name: "含文字但无法解析的 part（未知载荷字段携带文本）",
+			payload: makeGeminiSuccessJson([
+				{ text: "正常第一句。" },
+				{ transcript: `隐藏文本${SENSITIVE_MARKER}` }
+			]),
+			expectedFailureKind: "response_structure_invalid"
+		},
+		{
+			name: "思考块 thought=true 不得当作转写正文放行",
+			payload: makeGeminiSuccessJson([
+				{ thought: true, text: `思考内容${SENSITIVE_MARKER}` }
+			]),
+			expectedFailureKind: "response_structure_invalid"
+		}
+	];
+
+	for (const item of directCases) {
+		assert.throws(
+			() => parseGeminiGenerateContentResponse(item.payload, { segmentDurationSeconds: 60 }),
+			(error: unknown) => {
+				assert.ok(error instanceof TranscriptionError, item.name);
+				assert.equal(error.code, "invalid_response", item.name);
+				assert.equal(error.httpStatus, undefined, `${item.name}: 未传 httpStatus 时绝不可臆造 HTTP 200`);
+				assert.equal(error.googleDetails?.httpStatus, undefined, `${item.name}: googleDetails 不得臆造 httpStatus`);
+				assert.equal(error.googleDetails?.failureKind, item.expectedFailureKind, `${item.name}: failureKind`);
+				const detailsRecord = error.googleDetails as unknown as Record<string, unknown>;
+				if (item.expectedFinishReason !== undefined) {
+					assert.equal(detailsRecord.finishReason, item.expectedFinishReason, `${item.name}: finishReason`);
+				}
+				if (item.expectedBlockReason !== undefined) {
+					assert.equal(detailsRecord.blockReason, item.expectedBlockReason, `${item.name}: blockReason`);
+				}
+				if (item.expectedCandidateCount !== undefined) {
+					assert.equal(detailsRecord.candidateCount, item.expectedCandidateCount, `${item.name}: candidateCount`);
+				}
+				assert.equal(isControlledGoogleTranscribeErrorMessage(error.message), true, `${item.name}: 受控文案`);
+				assertNoLeak([error.message, error.googleDetails]);
+				return true;
+			},
+			item.name
+		);
+	}
+
+	// 正向对照：safetyRatings 仅包含 blocked=false / 未阻断评级时，合法 STOP 响应正常放行
+	const safeRatingsParsed = parseGeminiGenerateContentResponse(
+		{
+			promptFeedback: {
+				safetyRatings: [{ category: "HARM_CATEGORY_HARASSMENT", probability: "NEGLIGIBLE", blocked: false }]
+			},
+			candidates: [
+				{
+					finishReason: "STOP",
+					safetyRatings: [{ category: "HARM_CATEGORY_HATE_SPEECH", probability: "NEGLIGIBLE", blocked: false }],
+					content: {
+						parts: [
+							{
+								audioTranscription: {
+									text: "安全评级未阻断时正常通过。",
+									speakerLabel: "spk:0",
+									words: [{ word: "安全评级未阻断时正常通过。", startOffset: "0.5s", endOffset: "2.0s" }]
+								}
+							}
+						]
+					}
+				}
+			]
+		},
+		{ segmentDurationSeconds: 10 }
+	);
+	assert.equal(safeRatingsParsed.text, "安全评级未阻断时正常通过。");
+	assert.equal(safeRatingsParsed.qualityWarnings.length, 0);
+
+	// 2. 经真实工厂 Provider 收到确认 HTTP 200 不可接纳响应：附带 httpStatus=200、细分 failureKind、脱敏诊断、绝不重试
+	const m4a = createSyntheticM4a(30);
+	const audioFile = createAudioFile({ extension: "m4a", size: m4a.byteLength });
+	const provider = createTranscriptionProvider(createMockApp(m4a), createConfig(), SYNTHETIC_API_KEY);
+	const provider200Cases: Array<{ name: string; response: RequestUrlResponse; expectedFailureKind: string }> = [
+		{
+			name: "HTTP 200 JSON 解码失败",
+			response: (() => {
+				const malformed = makeHttpResponse(undefined, 200, { "x-request-id": "req-200-bad-json" }, SENSITIVE_MARKER);
+				Object.defineProperty(malformed, "json", {
+					get() {
+						throw new SyntaxError(`Unexpected token ${SENSITIVE_MARKER} ${SYNTHETIC_API_KEY}`);
+					}
+				});
+				return malformed;
+			})(),
+			expectedFailureKind: "response_json_invalid"
+		},
+		{
+			name: "HTTP 200 MAX_TOKENS 截断",
+			response: makeHttpResponse({ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: SENSITIVE_MARKER }] } }] }, 200),
+			expectedFailureKind: "response_truncated"
+		},
+		{
+			name: "HTTP 200 SAFETY 阻断",
+			response: makeHttpResponse({ promptFeedback: { blockReason: "SAFETY" }, candidates: [] }, 200),
+			expectedFailureKind: "response_blocked"
+		},
+		{
+			name: "HTTP 200 candidate.safetyRatings blocked=true 阻断（含 STOP 正文不放行且零泄露）",
+			response: makeHttpResponse(
+				{
+					candidates: [
+						{
+							finishReason: "STOP",
+							safetyRatings: [{ category: "HARM_CATEGORY_DANGEROUS_CONTENT", probability: "HIGH", blocked: true }],
+							content: { parts: [{ text: `敏感阻断原文 ${SENSITIVE_MARKER}` }] }
+						}
+					]
+				},
+				200
+			),
+			expectedFailureKind: "response_blocked"
+		},
+		{
+			name: "HTTP 200 空正文",
+			response: makeHttpResponse(makeGeminiSuccessJson([{ text: "   " }]), 200),
+			expectedFailureKind: "response_empty"
+		},
+		{
+			name: "HTTP 200 多候选",
+			response: makeHttpResponse(
+				{
+					candidates: [
+						{ finishReason: "STOP", content: { parts: [{ text: "A" }] } },
+						{ finishReason: "STOP", content: { parts: [{ text: "B" }] } }
+					]
+				},
+				200
+			),
+			expectedFailureKind: "response_structure_invalid"
+		}
+	];
+
+	for (const item of provider200Cases) {
+		resetRequests();
+		const events: Array<[string, string, Record<string, unknown> | undefined]> = [];
+		queueResponse(item.response);
+		await assert.rejects(
+			provider.transcribe({
+				audioFile,
+				allowGoogle503Retry: true,
+				assertGeminiCurrent: async () => undefined,
+				diagnostics: {
+					event: (category, name, data) => {
+						events.push([category, name, data as Record<string, unknown> | undefined]);
+					}
+				}
+			}),
+			(error: unknown) => {
+				assert.ok(error instanceof TranscriptionError, item.name);
+				assert.equal(error.code, "invalid_response", item.name);
+				assert.equal(error.httpStatus, 200, `${item.name}: 确认 HTTP 200 后必须附带 httpStatus`);
+				assert.equal(error.googleDetails?.httpStatus, 200, `${item.name}: googleDetails.httpStatus=200`);
+				assert.equal(error.googleDetails?.failureKind, item.expectedFailureKind, `${item.name}: failureKind`);
+				assert.equal(isControlledGoogleTranscribeErrorMessage(error.message), true, item.name);
+				assertNoLeak([error.message, error.googleDetails, events]);
+				return true;
+			},
+			item.name
+		);
+		assert.equal(requests.length, 1, `${item.name}: 绝不自动重试或发额外请求`);
+		const failEvent = events.find((entry) => entry[1] === "google-transcribe-request-failed");
+		assert.ok(failEvent, `${item.name}: 必须记录脱敏 google-transcribe-request-failed 诊断事件`);
+		assert.equal(failEvent?.[2]?.failureKind, item.expectedFailureKind, `${item.name}: 诊断事件含受控 failureKind`);
+		assert.equal(failEvent?.[2]?.httpStatus, 200, `${item.name}: 诊断事件含已确认 httpStatus=200`);
+	}
+});
+
+test("G4/Regression-066-FourSegments-Resume: 合成 1213.637s 四段第二段 HTTP 200 局部异常与 1/4 断点续传保留首段告警且首段零重传", async () => {
+	const readQualitySummary = (value: unknown): { warnings?: string[]; affectedSegments?: number; totalSegments?: number } | undefined =>
+		(value as { googleQuality?: { warnings?: string[]; affectedSegments?: number; totalSegments?: number } } | undefined)?.googleQuality;
+
+	const make066Chunks = (): WavAudioSegment[] => [
+		{ index: 1, total: 4, startSeconds: 0, endSeconds: 292.9, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+		{ index: 2, total: 4, startSeconds: 292.9, endSeconds: 601.2, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+		{ index: 3, total: 4, startSeconds: 601.2, endSeconds: 900.0, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" },
+		{ index: 4, total: 4, startSeconds: 900.0, endSeconds: 1213.637, audioBuffer: createSyntheticPcmWav(1), mimeType: "audio/wav" }
+	];
+
+	// 1. 双模型：从头跑四段，第 2 段 HTTP 200 含局部词级倒退/单侧缺失/越界/跨说话人重叠 -> 全段成功且仅偏移一次
+	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
+		resetRequests();
+		const chunks = make066Chunks();
+		const provider = new GeminiTranscribeProvider(
+			createMockApp(createSyntheticM4a(1213.637)),
+			createConfig({ model, language: "auto" }),
+			SYNTHETIC_API_KEY,
+			{ createSegments: async () => chunks }
+		);
+		queueResponse(
+			makeHttpResponse(
+				makeGeminiSuccessJson([
+					{ audioTranscription: { text: "第一段正常。", speakerLabel: "spk:0", words: [{ word: "第一段正常。", startOffset: "1.0s", endOffset: "4.0s" }] } }
+				]),
+				200,
+				{ "x-request-id": "req-066-seg1" }
+			)
+		);
+		queueResponse(
+			makeHttpResponse(
+				makeGeminiSuccessJson([
+					{ audioTranscription: { text: "第二段首句正常。", speakerLabel: "spk:0", words: [{ word: "第二段首句正常。", startOffset: "2.0s", endOffset: "5.0s" }] } },
+					{
+						audioTranscription: {
+							text: "第二段局部词时间异常。",
+							speakerLabel: "spk:1",
+							words: [
+								{ word: "第二段", startOffset: "450.0s", endOffset: "455.0s" },
+								{ word: "异常", startOffset: "3.0s" }
+							]
+						}
+					},
+					{ audioTranscription: { text: "第二段尾句正常。", speakerLabel: "spk:0", words: [{ word: "第二段尾句正常。", startOffset: "12.0s", endOffset: "15.0s" }] } }
+				]),
+				200,
+				{ "x-request-id": "req-066-seg2" }
+			)
+		);
+		queueResponse(
+			makeHttpResponse(
+				makeGeminiSuccessJson([
+					{ audioTranscription: { text: "第三段正常。", speakerLabel: "spk:0", words: [{ word: "第三段正常。", startOffset: "3.0s", endOffset: "6.0s" }] } }
+				]),
+				200,
+				{ "x-request-id": "req-066-seg3" }
+			)
+		);
+		queueResponse(
+			makeHttpResponse(
+				makeGeminiSuccessJson([
+					{ audioTranscription: { text: "第四段正常。", speakerLabel: "spk:1", words: [{ word: "第四段正常。", startOffset: "5.0s", endOffset: "8.0s" }] } }
+				]),
+				200,
+				{ "x-request-id": "req-066-seg4" }
+			)
+		);
+
+		const result = await provider.transcribe({
+			audioFile: createAudioFile({ extension: "m4a", size: 4096 }),
+			language: "auto",
+			assertGeminiCurrent: async () => undefined
+		});
+		assert.equal(requests.length, 4, `${model}: 四段各自仅发 1 次请求`);
+		assert.equal(result.segments?.length, 4);
+		assert.equal(result.segments?.[1].text, "第二段首句正常。第二段局部词时间异常。第二段尾句正常。");
+		assert.equal(result.segments?.[1].utterances?.[0].startSeconds, 294.9, `${model}: 第二段偏移一次 (292.9 + 2.0)`);
+		assert.equal(result.segments?.[1].utterances?.[1].startSeconds, undefined, `${model}: 第二段异常句剥离时间`);
+		assert.equal(result.segments?.[1].utterances?.[2].startSeconds, 304.9, `${model}: 第二段尾句偏移一次 (292.9 + 12.0)`);
+		assert.equal(result.segments?.[2].utterances?.[0].startSeconds, 604.2);
+		assert.equal(result.segments?.[3].utterances?.[0].startSeconds, 905.0);
+		const summary = readQualitySummary(result);
+		assert.ok(summary?.warnings?.includes("word_timestamps_degraded"), `${model}: 顶层 googleQuality 必须包含 word_timestamps_degraded`);
+		assert.equal(summary?.affectedSegments, 1);
+		assert.equal(summary?.totalSegments, 4);
+		assert.deepEqual(validateResult(result, 1213.637), result.qualityWarnings ?? []);
+	}
+
+	// 2. 从 1/4 断点恢复（第 1 段携带质量告警；第 2/3/4 段均完全合规）：首段 0 重传，仅发 2/3/4 段，且续传后仍保留第 1 段质量告警
+	resetRequests();
+	const resumeChunks = make066Chunks();
+	const resumedSegment1: TranscriptionSegment & { googleQuality?: unknown } = {
+		index: 1,
+		total: 4,
+		startSeconds: 0,
+		endSeconds: 292.9,
+		text: "第一段已保存正文。",
+		traceId: "req-prev-seg1",
+		utterances: [{ speakerId: "spk:0", text: "第一段已保存正文。" }],
+		googleQuality: {
+			warnings: ["word_timestamps_degraded"],
+			affectedSegments: 1,
+			totalSegments: 1,
+			degradedTimestampCount: 1
+		}
+	};
+	const resumeProvider = new GeminiTranscribeProvider(
+		createMockApp(createSyntheticM4a(1213.637)),
+		createConfig({ model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL, language: "auto" }),
+		SYNTHETIC_API_KEY,
+		{ createSegments: async () => resumeChunks }
+	);
+	queueResponse(
+		makeHttpResponse(
+			makeGeminiSuccessJson([{ audioTranscription: { text: "续传第二段。", speakerLabel: "spk:0", words: [{ word: "续传第二段。", startOffset: "1.0s", endOffset: "3.0s" }] } }]),
+			200,
+			{ "x-request-id": "req-resume-seg2" }
+		)
+	);
+	queueResponse(
+		makeHttpResponse(
+			makeGeminiSuccessJson([{ audioTranscription: { text: "续传第三段。", speakerLabel: "spk:0", words: [{ word: "续传第三段。", startOffset: "1.0s", endOffset: "3.0s" }] } }]),
+			200,
+			{ "x-request-id": "req-resume-seg3" }
+		)
+	);
+	queueResponse(
+		makeHttpResponse(
+			makeGeminiSuccessJson([{ audioTranscription: { text: "续传第四段。", speakerLabel: "spk:0", words: [{ word: "续传第四段。", startOffset: "1.0s", endOffset: "3.0s" }] } }]),
+			200,
+			{ "x-request-id": "req-resume-seg4" }
+		)
+	);
+	const resumed = await resumeProvider.transcribe({
+		audioFile: createAudioFile({ extension: "m4a", size: 4096 }),
+		language: "auto",
+		resumeSegments: [resumedSegment1],
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(requests.length, 3, "1/4 断点恢复必须仅请求第 2、3、4 段，首段绝对不重发");
+	assert.equal(resumeChunks[0].audioBuffer.byteLength, 0, "跳过首段后应释放首段缓存");
+	assert.equal(resumed.segments?.length, 4);
+	assert.equal(resumed.segments?.[0].text, "第一段已保存正文。");
+	const resumedSummary = readQualitySummary(resumed);
+	assert.ok(
+		resumedSummary?.warnings?.includes("word_timestamps_degraded"),
+		"断点续传后必须保留已完成首段产生的受控质量告警"
+	);
+	assert.equal(resumedSummary?.affectedSegments, 1);
+	assert.equal(resumedSummary?.totalSegments, 4);
+	assert.ok((resumed.qualityWarnings?.length ?? 0) >= 1, "顶层 qualityWarnings 也必须保留首段告警");
+	assert.deepEqual(validateResult(resumed, 1213.637), resumed.qualityWarnings ?? []);
+
+	// 3. 旧断点第 1 段携带异常元数据（越界/单侧时间/坏 words）：续传不得二次失败或重发首段，安全剥离坏时间并补齐受控告警
+	resetRequests();
+	const dirtyResumeChunks = make066Chunks();
+	const dirtySegment1: TranscriptionSegment = {
+		index: 1,
+		total: 4,
+		startSeconds: 0,
+		endSeconds: 292.9,
+		text: "旧断点首句。旧断点坏时间句。",
+		traceId: "req-dirty-seg1",
+		utterances: [
+			{ speakerId: "spk:0", text: "旧断点首句。", startSeconds: 1.0, endSeconds: 3.0 },
+			{
+				speakerId: "spk:1",
+				text: "旧断点坏时间句。",
+				startSeconds: 500.0,
+				words: [{ text: "坏词", startSeconds: -5, endSeconds: 999 }]
+			}
+		]
+	};
+	const dirtyResumeProvider = new GeminiTranscribeProvider(
+		createMockApp(createSyntheticM4a(1213.637)),
+		createConfig({ model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL, language: "auto" }),
+		SYNTHETIC_API_KEY,
+		{ createSegments: async () => dirtyResumeChunks }
+	);
+	queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: "续传二。", speakerLabel: "spk:0", words: [{ word: "续传二。", startOffset: "1s", endOffset: "2s" }] } }])));
+	queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: "续传三。", speakerLabel: "spk:0", words: [{ word: "续传三。", startOffset: "1s", endOffset: "2s" }] } }])));
+	queueResponse(makeHttpResponse(makeGeminiSuccessJson([{ audioTranscription: { text: "续传四。", speakerLabel: "spk:0", words: [{ word: "续传四。", startOffset: "1s", endOffset: "2s" }] } }])));
+	const dirtyResumed = await dirtyResumeProvider.transcribe({
+		audioFile: createAudioFile({ extension: "m4a", size: 4096 }),
+		language: "auto",
+		resumeSegments: [dirtySegment1],
+		assertGeminiCurrent: async () => undefined
+	});
+	assert.equal(requests.length, 3, "旧断点含坏元数据时仍须复用首段且仅发 2/3/4 段");
+	assert.equal(dirtyResumed.segments?.[0].utterances?.[0].startSeconds, 1.0);
+	assert.equal(dirtyResumed.segments?.[0].utterances?.[1].startSeconds, undefined, "断点坏时间必须剥离，不引发二次校验失败");
+	assert.equal(dirtyResumed.segments?.[0].utterances?.[1].endSeconds, undefined);
+	assert.equal(dirtyResumed.segments?.[0].utterances?.[1].words, undefined);
+	assert.ok(readQualitySummary(dirtyResumed)?.warnings?.includes("word_timestamps_degraded"));
+	assert.deepEqual(validateResult(dirtyResumed, 1213.637), dirtyResumed.qualityWarnings ?? []);
 });

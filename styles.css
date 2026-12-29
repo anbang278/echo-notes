@@ -3405,6 +3405,43 @@ button.echo-notes-task-center-tab.is-active {
 	background: var(--background-secondary);
 }
 
+.echo-notes-task-quality {
+	margin-top: 9px;
+	padding: 8px 10px;
+	border: 1px solid var(--background-modifier-border);
+	border-left: 3px solid var(--color-orange);
+	border-radius: 8px;
+	color: var(--text-normal);
+	background: var(--background-primary);
+	font-size: var(--font-ui-small);
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+}
+
+.echo-notes-task-quality-title {
+	font-weight: 600;
+}
+
+.echo-notes-task-quality-summary {
+	margin-top: 3px;
+	color: var(--text-muted);
+}
+
+.echo-notes-task-quality-details {
+	margin-top: 7px;
+	color: var(--text-muted);
+}
+
+.echo-notes-task-quality-details pre {
+	max-height: 180px;
+	margin: 6px 0 0;
+	padding: 8px;
+	white-space: pre-wrap;
+	overflow: auto;
+	font-size: var(--font-ui-smaller);
+	background: var(--background-secondary);
+}
+
 .echo-notes-task-text-action {
 	display: inline-flex;
 	align-items: center;

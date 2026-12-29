@@ -68,14 +68,18 @@ import {
 	type EchoNotesTask
 } from "../src/task-center/task-center-store";
 import { EchoNotesTaskCenterView } from "../src/task-center/task-center-view";
+import { runAudioChunkPipeline } from "../src/audio/audio-chunk-pipeline";
+import { WAV_SEGMENT_SAMPLE_RATE } from "../src/audio/audio-segmenter";
 import {
 	createLegacyGoogle064ConfigurationFingerprint,
 	createTranscriptionCheckpoint,
 	createTranscriptionCheckpointIdentity,
+	parseTranscriptionCheckpoint,
+	readResumableTranscriptionSegments,
 	renderTranscriptionCheckpoint
 } from "../src/transcript/transcript-checkpoint";
 import { TranscriptService } from "../src/transcript/transcript-service";
-import { renderTranscriptTemplate } from "../src/transcript/transcript-template";
+import { renderTranscriptTemplate, renderTranscriptionUtterances } from "../src/transcript/transcript-template";
 import { formalBody, qualityWarnings, sealGeneratedBlock, validateResult } from "../src/transcript/transcript-validation";
 
 const bridge = {
@@ -1403,6 +1407,12 @@ test("0.6.5 验收 A：全量中英文受控错误格式化、0 已完成分段�
 		"quota_exceeded",
 		"invalid_model",
 		"invalid_response",
+		"response_truncated",
+		"response_blocked",
+		"response_incomplete",
+		"response_empty",
+		"response_structure_invalid",
+		"response_json_invalid",
 		"audio_decode_error",
 		"missing_api_key",
 		"unsupported_format",
@@ -2336,4 +2346,1015 @@ test("0.6.5 验收 E：真实脱敏 1213.6s 首段 503 合成样本走真实工�
 	}).handleTranscribeAllAudioInCurrentNote({ getValue: () => h429Batch.textFiles.get(bNote.path)! }, { file: bNote });
 	assert.equal(h429Batch.confirmCalls.length, 1, "batch must stop after 429 on 1st file");
 	assert.equal(h429Batch.bridge.requests.length, 1, "429 must NEVER retry even with 503 retry checked");
+});
+
+function createSyntheticM4aHeader(durationSeconds: number, timescale = 1000): ArrayBuffer {
+	const mvhdSize = 32;
+	const moovSize = 8 + mvhdSize;
+	const ftypSize = 16;
+	const buffer = new ArrayBuffer(ftypSize + moovSize);
+	const view = new DataView(buffer);
+	const writeTag = (offset: number, tag: string): void => {
+		for (let i = 0; i < 4; i += 1) view.setUint8(offset + i, tag.charCodeAt(i));
+	};
+	view.setUint32(0, ftypSize, false);
+	writeTag(4, "ftyp");
+	writeTag(8, "M4A ");
+	view.setUint32(12, 0, false);
+	view.setUint32(ftypSize, moovSize, false);
+	writeTag(ftypSize + 4, "moov");
+	const mvhdOffset = ftypSize + 8;
+	view.setUint32(mvhdOffset, mvhdSize, false);
+	writeTag(mvhdOffset + 4, "mvhd");
+	view.setUint8(mvhdOffset + 8, 0);
+	view.setUint32(mvhdOffset + 20, timescale, false);
+	view.setUint32(mvhdOffset + 24, Math.round(durationSeconds * timescale), false);
+	return buffer;
+}
+
+test("0.6.6 验收修复 A：Google 成功态受控质量提示不得污染 task.error 或渲染红框失败原因，且不影响他厂", async () => {
+	// 1. Google 成功返回有效正文但局部词级时间戳异常/缺失 -> task.status === "success", task.error === undefined, googleQuality 持久化且无红框
+	const h = createPluginHarness({ provider: GOOGLE_TRANSCRIBE_PROVIDER_ID, copyLanguage: "zh" });
+	const audio = h.addAudio("audio/google-quality-warn.wav");
+	const note = h.addMarkdown("notes/google-quality-warn.md", "![[audio/google-quality-warn.wav]]");
+	// 无标记纯文本（在旧代码 0eb0f27 上也会产生 qualityWarnings，精准复现旧代码将 qualityWarnings 误写入 task.error 的红框缺陷）
+	h.bridge.queueResponse({
+		status: 200,
+		headers: { "x-request-id": "req-google-warn-ok" },
+		arrayBuffer: new ArrayBuffer(0),
+		json: {
+			candidates: [
+				{
+					finishReason: "STOP",
+					content: {
+						parts: [{ text: "成功转写但缺少时间与发言人标记的完整正文。" }]
+					}
+				}
+			]
+		},
+		text: '{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"成功转写但缺少时间与发言人标记的完整正文。"}]}}]}'
+	});
+	const res = await (h.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(audio, note, { audioLinkPath: "audio/google-quality-warn.wav" });
+	assert.ok(res?.transcriptFile);
+	const task = h.plugin.getTaskCenterTasks().find((t) => t.targetPath === audio.path);
+	assert.ok(task);
+	assert.equal(task.status, "success");
+	assert.equal(task.error, undefined, "Google 成功态质量警告绝不能写入 task.error");
+	const quality = (task as unknown as { googleQuality?: { warnings?: string[] } }).googleQuality;
+	assert.ok((quality?.warnings?.length ?? 0) >= 1, "Google 成功态任务必须保存受控 googleQuality");
+
+	// 渲染中/英文任务卡，断言不出现红框 .echo-notes-task-error 且绝不误报“未完成/did not complete”
+	for (const lang of ["zh", "en"] as const) {
+		h.plugin.settings.copyLanguage = lang;
+		const view = new EchoNotesTaskCenterView({} as never, h.plugin);
+		(view as unknown as { contentEl: MockDomElement }).contentEl = new MockDomElement("div");
+		(view as unknown as { render(): void }).render();
+		const root = (view as unknown as { contentEl: MockDomElement }).contentEl;
+		const redErrorEl = root.findFirst((el) => el.className.split(/\s+/).includes("echo-notes-task-error"));
+		assert.equal(redErrorEl, undefined, `成功态 Google 质量提醒不得渲染红框错误 (${lang})`);
+		const qualityNoticeEl = root.findFirst((el) => el.className.split(/\s+/).includes("echo-notes-task-quality"));
+		assert.ok(qualityNoticeEl, `成功态 Google 质量提醒应渲染非错误质量提示区 (${lang})`);
+		const cardText = root.getAllText();
+		assert.doesNotMatch(cardText, /发生原因|Google 转写未完成|did not complete/i, `不得误报失败原因 (${lang})`);
+		if (lang === "zh") {
+			assert.match(cardText, /正文|标记|质量/);
+		} else {
+			assert.match(cardText, /transcript|timestamp|speaker|quality/i);
+		}
+	}
+
+	// Frontmatter echo_notes_quality 保留受控本地词条
+	const doc = h.textFiles.get(res.transcriptFile.path) ?? "";
+	assert.ok(qualityWarnings(doc).length >= 1);
+	assert.match(doc, /成功转写但缺少时间与发言人标记的完整正文/);
+});
+
+test("0.6.6 验收修复 B：真实工厂主流程 1213.637s 四段 1/4 旧断点恢复（重确认同意、原指纹匹配、只发 2/3/4 段、续传不丢段 1 告警、旧稿手改 AI 与回链保护）", async () => {
+	const duration = 1213.637;
+	const sampleRate = WAV_SEGMENT_SAMPLE_RATE;
+	const sampleCount = Math.round(duration * sampleRate);
+	const channelData = new Float32Array(sampleCount);
+	for (let i = 0; i < sampleCount; i += 1) channelData[i] = Math.sin(i * 0.08) * 0.12;
+	for (const anchor of [292.9, 601.2, 900.0]) {
+		const start = Math.max(0, Math.floor((anchor - 0.12) * sampleRate));
+		const end = Math.min(sampleCount, Math.ceil((anchor + 0.12) * sampleRate));
+		channelData.fill(0, start, end);
+	}
+
+	const originalWindow = (globalThis as { window?: unknown }).window;
+	Object.defineProperty(globalThis, "window", {
+		configurable: true,
+		value: {
+			setTimeout,
+			clearTimeout,
+			AudioContext: class {
+				async decodeAudioData() {
+					return {
+						sampleRate,
+						length: sampleCount,
+						duration: sampleCount / sampleRate,
+						numberOfChannels: 1,
+						getChannelData: () => channelData
+					};
+				}
+				async close() { return undefined; }
+			}
+		}
+	});
+
+	try {
+		const h = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			language: "auto",
+			skipExistingTranscript: false
+		});
+		const m4aBytes = createSyntheticM4aHeader(duration);
+		const audioPath = "audio/meeting-1213s.m4a";
+		const audio = new TFile(audioPath, { size: m4aBytes.byteLength, mtime: 1_700_000_001_000, ctime: 1_700_000_001_000 });
+		h.tree.set(audioPath, audio);
+		h.binaryFiles.set(audioPath, m4aBytes);
+		const note = h.addMarkdown("notes/meeting-1213s.md", `会议录音\n![[${audioPath}]]\n`);
+
+		// 先准备已有安全旧稿（含自定义属性 + AI 纪要 + 人工批注，保持托管区未篡改以便自动归档合并，同时再测试手改保护分支）
+		const svc = new TranscriptService(h.app as never, h.plugin.settings);
+		const analysis = new AnalysisService(h.app as never);
+		const template = { id: "minutes", name: "会议纪要", version: "1" };
+		const oldFile = await svc.writeSuccessTranscript(audio, note, {
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			text: "历史旧稿正文。"
+		});
+		await analysis.readTranscriptText(oldFile, template.id);
+		await analysis.writeAnalysisToTranscript(oldFile, template as never, {
+			provider: "openai-official",
+			model: "gpt-5.4-mini",
+			text: "需要保留的既有 AI 纪要。"
+		}, "zh");
+		h.textFiles.set(
+			oldFile.path,
+			(h.textFiles.get(oldFile.path) ?? "").replace("---\n", "---\ncustom_tag: keep-me\n") + "\n## 人工批注\n必须保留的人工笔记。\n"
+		);
+
+		// 第 1 轮：模拟段 1 成功（带局部词级时间戳异常告警），段 2 发生 HTTP 200 真实截断（MAX_TOKENS）导致中断保存 1/4 断点
+		h.bridge.queueResponse({
+			status: 200,
+			headers: { "x-request-id": "req-round1-seg1" },
+			arrayBuffer: new ArrayBuffer(0),
+			json: {
+				candidates: [
+					{
+						finishReason: "STOP",
+						content: {
+							parts: [
+								{
+									text: "第一段正常开头。",
+									audioTranscription: {
+										text: "第一段正常开头。",
+										speakerLabel: "spk:0",
+										words: [{ word: "第一段正常开头", startOffset: "2.0s", endOffset: "5.0s" }]
+									}
+								},
+								{
+									text: "第一段局部词时间倒退但正文完整。",
+									audioTranscription: {
+										text: "第一段局部词时间倒退但正文完整。",
+										speakerLabel: "spk:1",
+										words: [{ word: "倒退", startOffset: "1.0s", endOffset: "1.5s" }]
+									}
+								}
+							]
+						}
+					}
+				]
+			},
+			text: "{}"
+		});
+		h.bridge.queueResponse({
+			status: 200,
+			headers: { "x-request-id": "req-round1-seg2-trunc" },
+			arrayBuffer: new ArrayBuffer(0),
+			json: {
+				candidates: [
+					{
+						finishReason: "MAX_TOKENS",
+						content: { parts: [{ text: "被截断的部分内容不应写入" }] }
+					}
+				]
+			},
+			text: "{}"
+		});
+
+		const round1Res = await (h.plugin as unknown as {
+			processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+		}).processAudioToTranscript(audio, note, { forceTranscription: true, audioLinkPath: audioPath });
+		assert.equal(h.bridge.requests.length, 2, "第 1 轮应发 2 段后因截断中止，绝不自动重试");
+		assert.equal((round1Res as { analysisEligible?: boolean } | null)?.analysisEligible ?? false, false);
+		// 旧稿、AI 纪要与人工批注丝毫无损
+		const afterRound1Doc = h.textFiles.get(oldFile.path) ?? "";
+		assert.match(afterRound1Doc, /历史旧稿正文/);
+		assert.match(afterRound1Doc, /需要保留的既有 AI 纪要/);
+		assert.match(afterRound1Doc, /必须保留的人工笔记/);
+		assert.doesNotMatch(afterRound1Doc, /被截断的部分内容不应写入/);
+		const failedTask = h.plugin.getTaskCenterTasks().find((t) => t.targetPath === audioPath);
+		assert.equal(failedTask?.status, "failed");
+		assert.equal(failedTask?.completedSegments, 1);
+		assert.equal(failedTask?.googleFailure?.failureKind, "response_truncated");
+		assert.equal(failedTask?.googleFailure?.httpStatus, 200);
+		assert.equal(failedTask?.googleFailure?.segmentIndex, 2);
+		assert.equal(failedTask?.googleFailure?.totalSegments, 4);
+		assert.ok(
+			failedTask?.googleQuality?.warnings.includes("word_timestamps_degraded"),
+			"失败态任务应保留已完成段 1 的受控质量提醒供技术详情展示"
+		);
+
+		// 核验隐藏草稿断点存在且与 0.6.6 原指纹一致
+		const expectedIdentity = createTranscriptionCheckpointIdentity(audio, h.plugin.settings.offlineTranscription);
+		const resumable = await svc.getResumableTranscriptionSegments(audio, expectedIdentity);
+		assert.equal(resumable.length, 1, "第 1 轮中断后应可恢复 1/4 断点");
+		assert.ok(Math.abs(resumable[0].endSeconds - 292.9) <= 0.2);
+
+		// 第 2 轮：通过真实 retryTranscriptionTask 重试恢复（模拟重启后新请求）：必须重新确认、首段不重传只发 2/3/4 段、段 1 告警不丢失、旧 AI/批注/自定义属性/回链均保留
+		h.confirmCalls.length = 0;
+		h.bridge.requests.length = 0;
+		for (const segNum of [2, 3, 4]) {
+			h.bridge.queueResponse({
+				status: 200,
+				headers: { "x-request-id": `req-round2-seg${segNum}` },
+				arrayBuffer: new ArrayBuffer(0),
+				json: {
+					candidates: [
+						{
+							finishReason: "STOP",
+							content: {
+								parts: [
+									{
+										text: `恢复后的第 ${segNum} 段完整正文。`,
+										audioTranscription: {
+											text: `恢复后的第 ${segNum} 段完整正文。`,
+											speakerLabel: "spk:0",
+											words: [{ word: `第${segNum}段`, startOffset: "1.0s", endOffset: "3.0s" }]
+										}
+									}
+								]
+							}
+						}
+					]
+				},
+				text: "{}"
+			});
+		}
+
+		await (h.plugin as unknown as {
+			retryTranscriptionTask(a: string, s?: string, l?: string): Promise<void>;
+		}).retryTranscriptionTask(audioPath, note.path, audioPath);
+
+		assert.deepEqual(h.confirmCalls, [audioPath], "手动重试必须先逐文件重新确认同意");
+		assert.equal(h.bridge.requests.length, 3, "从 1/4 断点恢复后必须只发送第 2、3、4 段，首段绝不重传");
+
+		const finalDoc = h.textFiles.get(oldFile.path) ?? "";
+		assert.match(finalDoc, /第一段正常开头/);
+		assert.match(finalDoc, /第一段局部词时间倒退但正文完整/);
+		assert.match(finalDoc, /恢复后的第 2 段完整正文/);
+		assert.match(finalDoc, /恢复后的第 3 段完整正文/);
+		assert.match(finalDoc, /恢复后的第 4 段完整正文/);
+		assert.match(finalDoc, /custom_tag: keep-me/, "自定义 frontmatter 必须保留");
+		assert.match(finalDoc, /需要保留的既有 AI 纪要/, "既有 AI 纪要区块必须保留");
+		assert.match(finalDoc, /必须保留的人工笔记/, "人工批注必须保留");
+		assert.ok(qualityWarnings(finalDoc).length >= 1, "断点重启续传后 frontmatter echo_notes_quality 不得丢失段 1 告警");
+
+		const finalTask = h.plugin.getTaskCenterTasks().find((t) => t.targetPath === audioPath);
+		assert.equal(finalTask?.status, "success");
+		assert.equal(finalTask?.error, undefined, "成功态带质量警告不得污染 task.error");
+		const finalQuality = (finalTask as unknown as { googleQuality?: { warnings?: string[]; affectedSegments?: number; totalSegments?: number } }).googleQuality;
+		assert.ok(finalQuality?.warnings?.includes("word_timestamps_degraded"), "续传完成后任务卡必须保留段 1 的受控质量警告");
+		assert.equal(finalQuality?.totalSegments, 4);
+		// 回链写回来源笔记
+		assert.match(h.textFiles.get(note.path) ?? "", /meeting-1213s\.transcript\.md/);
+	} finally {
+		if (originalWindow === undefined) {
+			Reflect.deleteProperty(globalThis, "window");
+		} else {
+			Object.defineProperty(globalThis, "window", { configurable: true, value: originalWindow });
+		}
+	}
+});
+
+test("0.6.6 验收修复 C：HTTP 200 不可接纳响应精确子码 + 模板/断点坏元数据不二次失败不生成假时间", async () => {
+	// 1. 真实工厂主流程下 5 类 HTTP 200 不可接纳响应分别归入精确受控子码并附确认 httpStatus=200，且绝不自动重试
+	const rejectCases: Array<{ name: string; response: RequestUrlResponse; expectedKind: string }> = [
+		{
+			name: "截断 MAX_TOKENS",
+			response: createHttpResponse(200, { candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: "半截正文" }] } }] }),
+			expectedKind: "response_truncated"
+		},
+		{
+			name: "安全阻断 promptFeedback",
+			response: createHttpResponse(200, { promptFeedback: { blockReason: "SAFETY" }, candidates: [] }),
+			expectedKind: "response_blocked"
+		},
+		{
+			name: "STOP 空正文",
+			response: createHttpResponse(200, { candidates: [{ finishReason: "STOP", content: { parts: [{ text: "   " }] } }] }),
+			expectedKind: "response_empty"
+		},
+		{
+			name: "多候选结构异常",
+			response: createHttpResponse(200, {
+				candidates: [
+					{ finishReason: "STOP", content: { parts: [{ text: "一" }] } },
+					{ finishReason: "STOP", content: { parts: [{ text: "二" }] } }
+				]
+			}),
+			expectedKind: "response_structure_invalid"
+		},
+		{
+			name: "HTTP 200 非 JSON",
+			response: {
+				status: 200,
+				headers: { "x-request-id": "req-bad-json" },
+				arrayBuffer: new ArrayBuffer(0),
+				get json(): unknown {
+					throw new SyntaxError("Unexpected token <");
+				},
+				text: "<html>bad gateway html</html>"
+			},
+			expectedKind: "response_json_invalid"
+		}
+	];
+
+	for (const item of rejectCases) {
+		const h = createPluginHarness({ provider: GOOGLE_TRANSCRIBE_PROVIDER_ID });
+		const audio = h.addAudio(`audio/reject-${item.expectedKind}.wav`);
+		h.bridge.queueResponse(item.response);
+		await (h.plugin as unknown as {
+			processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+		}).processAudioToTranscript(audio, undefined, {});
+		assert.equal(h.bridge.requests.length, 1, `${item.name}: 绝不自动重试`);
+		const task = h.plugin.getTaskCenterTasks().find((t) => t.targetPath === audio.path);
+		assert.equal(task?.status, "failed", item.name);
+		assert.equal(task?.googleFailure?.failureKind, item.expectedKind, item.name);
+		assert.equal(task?.googleFailure?.httpStatus, 200, `${item.name}: 真实 HTTP 200 必须附带确认状态码`);
+	}
+
+	// 2. 模板层遇到坏元数据（负数时间、单侧缺失时间、连续同说话人回缩时间）不得生成假时间（如 00:00-00:03 或 00:10-00:14）或抛错
+	const badMetaUtterances = [
+		{ speakerId: "spk:0", text: "负数时间不应生成零点。", startSeconds: -5, endSeconds: 3 },
+		{ speakerId: "spk:1", text: "单侧时间不应渲染残缺时间。", startSeconds: 10 },
+		{ speakerId: "spk:2", text: "同人第一句。", startSeconds: 20, endSeconds: 28 },
+		{ speakerId: "spk:2", text: "同人第二句时间回缩。", startSeconds: 22, endSeconds: 25 }
+	];
+	const renderedBad = renderTranscriptionUtterances(
+		badMetaUtterances,
+		"zh",
+		"speaker-with-time",
+		GOOGLE_TRANSCRIBE_PROVIDER_ID
+	);
+	assert.match(renderedBad, /负数时间不应生成零点/);
+	assert.match(renderedBad, /单侧时间不应渲染残缺时间/);
+	assert.match(renderedBad, /同人第一句/);
+	assert.match(renderedBad, /同人第二句时间回缩/);
+	assert.doesNotMatch(renderedBad, /00:00-00:03/, "负数时间绝不能被 clamp 渲染为假时间 00:00-00:03");
+	assert.doesNotMatch(renderedBad, /（00:10）/, "单侧缺失时间绝不能渲染残缺单点时间");
+	assert.doesNotMatch(renderedBad, /00:20-00:25/, "同人合并绝不能把结束时间 28s 回缩成假区间 25s");
+
+	// 3. 断点层遇到某条 utterance 携带坏时间元数据（负数或单侧缺失），不能把合法 1/4 断点整段丢弃
+	const hCp = createPluginHarness({ provider: GOOGLE_TRANSCRIBE_PROVIDER_ID });
+	const cpAudio = hCp.addAudio("audio/bad-meta-cp.wav", 10);
+	const cpIdentity = createTranscriptionCheckpointIdentity(cpAudio, hCp.plugin.settings.offlineTranscription);
+	const rawCpDoc = renderTranscriptionCheckpoint(
+		createTranscriptionCheckpoint(cpIdentity, [
+			{
+				index: 1,
+				total: 4,
+				startSeconds: 0,
+				endSeconds: 292.9,
+				text: "段一合法正文保留。",
+				utterances: [
+					{ speakerId: "spk:0", text: "正常句。", startSeconds: 1, endSeconds: 3 },
+					{ speakerId: "spk:1", text: "坏时间句但正文合法。", startSeconds: -2, endSeconds: 5 }
+				]
+			}
+		])
+	);
+	const parsedCp = parseTranscriptionCheckpoint(rawCpDoc);
+	assert.ok(parsedCp, "合法段内仅局部 utterance 时间异常不得导致整个 checkpoint 判空丢失");
+	const resumedCp = readResumableTranscriptionSegments(rawCpDoc, cpIdentity);
+	assert.equal(resumedCp.length, 1);
+	assert.equal(resumedCp[0].utterances?.length, 2);
+	assert.equal(resumedCp[0].utterances?.[1].text, "坏时间句但正文合法。");
+	assert.equal(resumedCp[0].utterances?.[1].startSeconds, undefined, "断点读取时应剥离非法负时间而非保留或丢段");
+	assert.equal(resumedCp[0].utterances?.[1].endSeconds, undefined);
+});
+
+test("0.6.6 验收修复 D：跨版本 0.6.6 旧格式 1/4 断点（无 googleQuality、第 2 段旧 invalid_response）经全新插件实例重载后从任务列表重试恢复（仅发 2/3/4 段、顺序与单次偏移、原稿手改/AI/回链保护、质量提示无红框）", async () => {
+	const duration = 1213.637;
+	const sampleRate = WAV_SEGMENT_SAMPLE_RATE;
+	const sampleCount = Math.round(duration * sampleRate);
+	const channelData = new Float32Array(sampleCount);
+	for (let i = 0; i < sampleCount; i += 1) channelData[i] = Math.sin(i * 0.08) * 0.12;
+	for (const anchor of [292.9, 601.2, 900.0]) {
+		const start = Math.max(0, Math.floor((anchor - 0.12) * sampleRate));
+		const end = Math.min(sampleCount, Math.ceil((anchor + 0.12) * sampleRate));
+		channelData.fill(0, start, end);
+	}
+
+	const originalWindow = (globalThis as { window?: unknown }).window;
+	Object.defineProperty(globalThis, "window", {
+		configurable: true,
+		value: {
+			setTimeout,
+			clearTimeout,
+			AudioContext: class {
+				async decodeAudioData() {
+					return {
+						sampleRate,
+						length: sampleCount,
+						duration: sampleCount / sampleRate,
+						numberOfChannels: 1,
+						getChannelData: () => channelData
+					};
+				}
+				async close() { return undefined; }
+			}
+		}
+	});
+
+	const SERVER_RAW_NOISE = "INTERNAL_SERVER_DEBUG_LEAK_TOKEN_987654";
+
+	const queueSegments2To4 = (bridgeRef: ReturnType<typeof getBridge>) => {
+		// 第 2 段：HTTP 200 有效 STOP 正文，包含一次局部词级时间异常 + 服务端噪声字符串（绝不可出现在任何质量提示中）
+		bridgeRef.queueResponse({
+			status: 200,
+			headers: { "x-request-id": "req-066-resume-seg2" },
+			arrayBuffer: new ArrayBuffer(0),
+			json: {
+				candidates: [
+					{
+						finishReason: "STOP",
+						content: {
+							parts: [
+								{
+									text: "第二段首句正常时间戳。",
+									audioTranscription: {
+										text: "第二段首句正常时间戳。",
+										speakerLabel: "spk:0",
+										words: [{ word: "第二段首句", startOffset: "10.0s", endOffset: "12.0s" }]
+									}
+								},
+								{
+									text: "第二段中句局部时间倒退但正文保全。",
+									audioTranscription: {
+										text: "第二段中句局部时间倒退但正文保全。",
+										speakerLabel: "spk:1",
+										words: [{ word: "倒退词", startOffset: "5.0s", endOffset: "6.0s" }]
+									}
+								},
+								{
+									text: "第二段尾句恢复正常时间。",
+									audioTranscription: {
+										text: "第二段尾句恢复正常时间。",
+										speakerLabel: "spk:0",
+										words: [{ word: "恢复正常", startOffset: "20.0s", endOffset: "24.0s" }]
+									}
+								}
+							]
+						}
+					}
+				],
+				serverDebugMessage: SERVER_RAW_NOISE
+			},
+			text: "{}"
+		});
+		for (const segNum of [3, 4]) {
+			bridgeRef.queueResponse({
+				status: 200,
+				headers: { "x-request-id": `req-066-resume-seg${segNum}` },
+				arrayBuffer: new ArrayBuffer(0),
+				json: {
+					candidates: [
+						{
+							finishReason: "STOP",
+							content: {
+								parts: [
+									{
+										text: `第 ${segNum} 段完整恢复正文。`,
+										audioTranscription: {
+											text: `第 ${segNum} 段完整恢复正文。`,
+											speakerLabel: "spk:0",
+											words: [{ word: `第${segNum}段`, startOffset: "2.0s", endOffset: "4.0s" }]
+										}
+									}
+								]
+							}
+						}
+					]
+				},
+				text: "{}"
+			});
+		}
+	};
+
+	try {
+		// ===== 子用例 D1：0.6.6 旧格式失败稿 + 1/4 断点（无 googleQuality）+ 全新插件实例重载 + 任务列表重试 =====
+		const h1 = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			language: "auto",
+			skipExistingTranscript: false
+		});
+		const m4aBytes = createSyntheticM4aHeader(duration);
+		const audioPath = "audio/legacy-066-1213s.m4a";
+		const audio = new TFile(audioPath, { size: m4aBytes.byteLength, mtime: 1_700_000_066_000, ctime: 1_700_000_066_000 });
+		h1.tree.set(audioPath, audio);
+		h1.binaryFiles.set(audioPath, m4aBytes);
+		const note = h1.addMarkdown("notes/legacy-066-1213s.md", `项目复盘录音\n![[${audioPath}]]\n`);
+		const identity066 = createTranscriptionCheckpointIdentity(audio, h1.plugin.settings.offlineTranscription);
+
+		// 严格按 0eb0f27 旧格式手工构造 1/4 checkpoint JSON（无 googleQuality 字段）
+		const legacy066CheckpointJson = JSON.stringify({
+			schemaVersion: 1,
+			segmentationVersion: 1,
+			sourceAudio: identity066.sourceAudio,
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			configurationFingerprint: identity066.configurationFingerprint,
+			updatedAt: "2026-12-29T02:30:00.000Z",
+			segments: [
+				{
+					index: 1,
+					total: 4,
+					startSeconds: 0,
+					endSeconds: 292.9,
+					text: "0.6.6 首段已成功转写正文。",
+					traceId: "req-066-seg1-ok",
+					utterances: [
+						{
+							speakerId: "spk:0",
+							text: "0.6.6 首段已成功转写正文。",
+							startSeconds: 1.0,
+							endSeconds: 4.5,
+							words: [{ text: "0.6.6首段", startSeconds: 1.0, endSeconds: 4.5 }]
+						}
+					]
+				}
+			]
+		}, null, 2);
+
+		const legacyFailedTranscriptPath = "audio/legacy-066-1213s.transcript.md";
+		const legacyFailedBody = [
+			"<!-- echo-notes-transcript:start -->",
+			`来源音频：![[${audioPath}]]`,
+			`来源笔记：[[${note.path}]]`,
+			"",
+			"> 转写中断，已保留已完成分段。",
+			"",
+			"失败原因：",
+			"",
+			"分段 2/4（04:53-10:01）转写失败：Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿；已保留已完成分段（1/4）。",
+			"",
+			"# 转写稿 legacy-066-1213s",
+			"",
+			"## 分段 01（00:00-04:53）",
+			"",
+			"**说话人 1（00:01-00:05）**",
+			"",
+			"0.6.6 首段已成功转写正文。",
+			"",
+			"%% echo-notes-checkpoint:start",
+			legacy066CheckpointJson,
+			"echo-notes-checkpoint:end %%",
+			"<!-- echo-notes-transcript:end -->"
+		].join("\n");
+		const legacyFailedDoc = await sealGeneratedBlock([
+			"---",
+			"type: audio-transcript",
+			`source_audio: "[[${audioPath}]]"`,
+			`source_audio_path: "${audioPath}"`,
+			`source_audio_size: ${audio.stat.size}`,
+			`source_audio_mtime: ${audio.stat.mtime}`,
+			`source_note: "[[${note.path}]]"`,
+			`provider: "${GOOGLE_TRANSCRIBE_PROVIDER_ID}"`,
+			`model: "${GOOGLE_TRANSCRIBE_DEFAULT_MODEL}"`,
+			"transcribed_at: 2026-12-29T02:30:20.000Z",
+			"status: failed",
+			'error: "分段 2/4（04:53-10:01）转写失败：Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿；已保留已完成分段（1/4）。"',
+			'trace_id: "req-066-seg2-old"',
+			"---",
+			"",
+			legacyFailedBody,
+			""
+		].join("\n"));
+		h1.addMarkdown(legacyFailedTranscriptPath, legacyFailedDoc);
+
+		// 构造 0.6.6 持久化 TaskCenterState（第 2 段旧 invalid_response、1/4、无 httpStatus、无 googleQuality），通过全新插件实例真实重载恢复
+		const taskId = createTaskId("transcription", audioPath);
+		h1.plugin.settings.taskCenterState = normalizeTaskCenterState({
+			schemaVersion: 2,
+			tasks: [
+				{
+					id: taskId,
+					kind: "transcription",
+					title: audio.name,
+					status: "failed",
+					stage: "转写失败",
+					provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+					model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+					targetPath: audioPath,
+					sourcePath: note.path,
+					outputPath: legacyFailedTranscriptPath,
+					bytes: audio.stat.size,
+					currentSegment: 2,
+					completedSegments: 1,
+					totalSegments: 4,
+					totalSeconds: duration,
+					error: "分段 2/4（04:53-10:01）转写失败：Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿；已保留已完成分段（1/4）。",
+					googleFailure: {
+						failureKind: "invalid_response",
+						model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+						audioDurationSeconds: duration,
+						segmentDurationSeconds: 308.3,
+						segmentStartSeconds: 292.9,
+						segmentEndSeconds: 601.2,
+						segmentRangeText: "04:53-10:01",
+						segmentIndex: 2,
+						totalSegments: 4,
+						completedSegments: 1,
+						retryAttempts: 0,
+						maxRetryAttempts: 2,
+						retryConsentGranted: false,
+						diagnosticSessionId: "session-066-old-1"
+					},
+					traceId: "req-066-seg2-old",
+					diagnosticSessionId: "session-066-old-1",
+					recovery: {
+						kind: "transcription",
+						audioPath,
+						sourcePath: note.path,
+						audioLinkPath: audioPath
+					},
+					createdAt: 1_700_000_100_000,
+					updatedAt: 1_700_000_140_000,
+					completedAt: 1_700_000_140_000
+				}
+			]
+		});
+		(h1.plugin as unknown as { restoreTaskCenter(): void }).restoreTaskCenter();
+
+		// 重载后从任务列表点击重试（retryTaskCenterTask）
+		queueSegments2To4(h1.bridge);
+		const retried = await h1.plugin.retryTaskCenterTask(taskId);
+		assert.equal(retried, true, "全新实例重载后应成功从任务列表触发重试");
+		assert.deepEqual(h1.confirmCalls, [audioPath], "跨版旧断点重试必须先重新确认同意");
+		assert.equal(h1.bridge.requests.length, 3, "0.6.6 1/4 旧断点恢复只能发送第 2、3、4 段，首段绝不重传");
+
+		const doc1 = h1.textFiles.get(legacyFailedTranscriptPath) ?? "";
+		assert.match(doc1, /status: done/);
+		// 四段正文完整且严格有序，全局时间只偏移一次（292.9 + 10.0 = 302.9 -> 05:03，292.9 + 20.0 = 312.9 -> 05:13），异常中句无假时间
+		const pos1 = doc1.indexOf("0.6.6 首段已成功转写正文。");
+		const pos2a = doc1.indexOf("第二段首句正常时间戳。");
+		const pos2b = doc1.indexOf("第二段中句局部时间倒退但正文保全。");
+		const pos2c = doc1.indexOf("第二段尾句恢复正常时间。");
+		const pos3 = doc1.indexOf("第 3 段完整恢复正文。");
+		const pos4 = doc1.indexOf("第 4 段完整恢复正文。");
+		assert.ok(pos1 > 0 && pos1 < pos2a && pos2a < pos2b && pos2b < pos2c && pos2c < pos3 && pos3 < pos4, "四段正文必须完整且严格保持原文顺序");
+		assert.match(doc1, /05:03-05:05/, "第 2 段首句全局时间仅偏移一次");
+		assert.match(doc1, /05:13-05:17/, "第 2 段尾句全局时间仅偏移一次");
+		assert.match(doc1, /\*\*说话人 2\*\*\n\n第二段中句局部时间倒退但正文保全。/, "第 2 段局部时间倒退句必须保留正文与说话人且不生成假时间");
+		assert.doesNotMatch(doc1, new RegExp(SERVER_RAW_NOISE));
+		assert.ok(qualityWarnings(doc1).length >= 1);
+		assert.match(h1.textFiles.get(note.path) ?? "", /legacy-066-1213s\.transcript\.md/, "来源笔记回链应成功写回");
+
+		const doneTask1 = h1.plugin.getTaskCenterTasks().find((t) => t.id === taskId);
+		assert.equal(doneTask1?.status, "success");
+		assert.equal(doneTask1?.error, undefined, "成功态带质量警告绝不污染 task.error");
+		const doneQuality1 = (doneTask1 as unknown as { googleQuality?: { warnings?: string[]; affectedSegments?: number; totalSegments?: number } }).googleQuality;
+		assert.ok(doneQuality1?.warnings?.includes("word_timestamps_degraded"));
+		assert.equal(doneQuality1?.affectedSegments, 1);
+		assert.equal(doneQuality1?.totalSegments, 4);
+
+		// 核验中英文任务卡均展示受控质量提示、无红框错误且零服务端字符串泄露
+		for (const lang of ["zh", "en"] as const) {
+			h1.plugin.settings.copyLanguage = lang;
+			const view = new EchoNotesTaskCenterView({} as never, h1.plugin);
+			(view as unknown as { contentEl: MockDomElement }).contentEl = new MockDomElement("div");
+			(view as unknown as { render(): void }).render();
+			const root = (view as unknown as { contentEl: MockDomElement }).contentEl;
+			assert.equal(root.findFirst((el) => el.className.split(/\s+/).includes("echo-notes-task-error")), undefined, `成功态不得渲染红框 (${lang})`);
+			assert.ok(root.findFirst((el) => el.className.split(/\s+/).includes("echo-notes-task-quality")), `成功态应渲染非错误质量提示区 (${lang})`);
+			const text = root.getAllText();
+			assert.doesNotMatch(text, new RegExp(SERVER_RAW_NOISE));
+			assert.doesNotMatch(text, /发生原因|Google 转写未完成|did not complete/i);
+		}
+
+		// ===== 子用例 D2：全新插件实例重载 + 既有手改原稿/AI 纪要/自定义属性严格保护，新 4/4 结果存为 candidate 不覆盖旧稿 =====
+		const h2 = createPluginHarness({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			language: "auto",
+			skipExistingTranscript: false
+		});
+		const audio2Path = "audio/legacy-066-protected.m4a";
+		const audio2 = new TFile(audio2Path, { size: m4aBytes.byteLength, mtime: 1_700_000_066_000, ctime: 1_700_000_066_000 });
+		h2.tree.set(audio2Path, audio2);
+		h2.binaryFiles.set(audio2Path, m4aBytes);
+		const note2 = h2.addMarkdown("notes/legacy-066-protected.md", `已手改原稿录音\n![[${audio2Path}]]\n`);
+		const svc2 = new TranscriptService(h2.app as never, h2.plugin.settings);
+		const analysis2 = new AnalysisService(h2.app as never);
+		const tpl = { id: "minutes", name: "会议纪要", version: "1" };
+		const safeFile2 = await svc2.writeSuccessTranscript(audio2, note2, {
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			text: "原始旧稿正文。"
+		});
+		await analysis2.readTranscriptText(safeFile2, tpl.id);
+		await analysis2.writeAnalysisToTranscript(safeFile2, tpl as never, {
+			provider: "openai-official",
+			model: "gpt-5.4-mini",
+			text: "受保护的既有 AI 纪要。"
+		}, "zh");
+		const handEditedDoc2 = (h2.textFiles.get(safeFile2.path) ?? "")
+			.replace("---\n", "---\ncustom_owner: anbang\n")
+			.replace("原始旧稿正文。", "用户手工改写后的受保护正文。") + "\n\n## 人工批注\n保留人工批注。\n";
+		h2.textFiles.set(safeFile2.path, handEditedDoc2);
+
+		// 通过隐藏草稿写入 0.6.6 旧格式 1/4 断点（无 googleQuality）
+		const identity2 = createTranscriptionCheckpointIdentity(audio2, h2.plugin.settings.offlineTranscription);
+		await svc2.beginAttempt(audio2);
+		await svc2.writeFailedTranscript(
+			audio2,
+			note2,
+			GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			"分段 2/4（04:53-10:01）转写失败：Google 返回的转写结果为空、被屏蔽、截断或结构异常，已拒绝写入并保留原稿；已保留已完成分段（1/4）。",
+			"req-066-d2-seg2",
+			[
+				{
+					index: 1,
+					total: 4,
+					startSeconds: 0,
+					endSeconds: 292.9,
+					text: "0.6.6 保护分支首段正文。",
+					utterances: [{ speakerId: "spk:0", text: "0.6.6 保护分支首段正文。", startSeconds: 1, endSeconds: 4 }]
+				}
+			],
+			undefined,
+			identity2
+		);
+		// 确认旧稿完全未被覆盖
+		assert.equal(h2.textFiles.get(safeFile2.path), handEditedDoc2);
+
+		// 重载任务中心并从任务列表触发重试
+		const taskId2 = createTaskId("transcription", audio2Path);
+		h2.plugin.settings.taskCenterState = normalizeTaskCenterState({
+			schemaVersion: 2,
+			tasks: [
+				{
+					id: taskId2,
+					kind: "transcription",
+					title: audio2.name,
+					status: "failed",
+					stage: "转写失败",
+					provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+					model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+					targetPath: audio2Path,
+					sourcePath: note2.path,
+					outputPath: safeFile2.path,
+					currentSegment: 2,
+					completedSegments: 1,
+					totalSegments: 4,
+					googleFailure: {
+						failureKind: "invalid_response",
+						model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+						segmentIndex: 2,
+						totalSegments: 4,
+						completedSegments: 1,
+						retryAttempts: 0,
+						maxRetryAttempts: 2,
+						retryConsentGranted: false
+					},
+					recovery: {
+						kind: "transcription",
+						audioPath: audio2Path,
+						sourcePath: note2.path,
+						audioLinkPath: audio2Path
+					},
+					createdAt: 1_700_000_200_000,
+					updatedAt: 1_700_000_240_000,
+					completedAt: 1_700_000_240_000
+				}
+			]
+		});
+		(h2.plugin as unknown as { restoreTaskCenter(): void }).restoreTaskCenter();
+		queueSegments2To4(h2.bridge);
+		await h2.plugin.retryTaskCenterTask(taskId2);
+
+		assert.deepEqual(h2.confirmCalls, [audio2Path]);
+		assert.equal(h2.bridge.requests.length, 3, "保护分支从 1/4 断点恢复也只能发第 2、3、4 段");
+		// 手改原稿、AI 纪要、自定义属性完全无损
+		assert.equal(h2.textFiles.get(safeFile2.path), handEditedDoc2);
+		const inspected2 = await svc2.inspect(audio2);
+		const candidate2 = inspected2.history.find((v) => v.kind === "candidate");
+		assert.ok(candidate2, "手改冲突时完整 4/4 新稿应存为可核对的 candidate");
+		assert.match(candidate2.content, /0\.6\.6 保护分支首段正文/);
+		assert.match(candidate2.content, /第二段中句局部时间倒退但正文保全/);
+		assert.match(candidate2.content, /第 4 段完整恢复正文/);
+		assert.ok(qualityWarnings(candidate2.content).length >= 1, "candidate 应携带受控质量告警");
+	} finally {
+		if (originalWindow === undefined) {
+			Reflect.deleteProperty(globalThis, "window");
+		} else {
+			Object.defineProperty(globalThis, "window", { configurable: true, value: originalWindow });
+		}
+	}
+});
+
+test("0.6.6 验收修复 E：非 Google 语义零回退、cloneSegment 彻底剥离非法 googleQuality、Google 断点剥离异常时间不丢告警与段起点边界校验", async () => {
+	// 1. 非 Google provider 断点语义零回退：保留 words 与单侧合法时间，遇到负时间仍按原语义返回 null
+	const hNonGoogle = createPluginHarness({ provider: "aliyun-bailian" });
+	const nonGoogleAudio = hNonGoogle.addAudio("audio/non-google-cp.wav", 10);
+	const nonGoogleIdentity = createTranscriptionCheckpointIdentity(nonGoogleAudio, hNonGoogle.plugin.settings.offlineTranscription);
+	const nonGoogleCp = createTranscriptionCheckpoint(nonGoogleIdentity, [
+		{
+			index: 1,
+			total: 2,
+			startSeconds: 0,
+			endSeconds: 60,
+			text: "百炼第一段。",
+			utterances: [
+				{
+					speakerId: "S1",
+					text: "百炼第一段。",
+					startSeconds: 1.5,
+					words: [{ text: "百炼", startSeconds: 1.5, endSeconds: 2.0 }]
+				}
+			]
+		}
+	]);
+	assert.equal(nonGoogleCp.segments[0].utterances?.[0].words?.length, 1, "非 Google cloneSegment 必须保留 words");
+	assert.equal(nonGoogleCp.segments[0].utterances?.[0].startSeconds, 1.5, "非 Google cloneSegment 必须保留单侧合法 startSeconds");
+	const nonGoogleParsed = parseTranscriptionCheckpoint(renderTranscriptionCheckpoint(nonGoogleCp));
+	assert.equal(nonGoogleParsed?.segments[0].utterances?.[0].startSeconds, 1.5, "非 Google parseUtterance 必须保留单侧合法 startSeconds");
+
+	const nonGoogleNegCpDoc = renderTranscriptionCheckpoint(
+		createTranscriptionCheckpoint(nonGoogleIdentity, [
+			{
+				index: 1,
+				total: 2,
+				startSeconds: 0,
+				endSeconds: 60,
+				text: "负时间。",
+				utterances: [{ speakerId: "S1", text: "负时间。", startSeconds: -1, endSeconds: 2 }]
+			}
+		])
+	);
+	assert.equal(parseTranscriptionCheckpoint(nonGoogleNegCpDoc), null, "非 Google 遇到负时间必须保持原有拒绝语义");
+
+	// 2. 非 Google 模板与校验语义零回退
+	const nonGoogleRendered = renderTranscriptionUtterances(
+		[
+			{ speakerId: "S1", text: "第一句。", startSeconds: 20, endSeconds: 28 },
+			{ speakerId: "S1", text: "第二句。", startSeconds: 22, endSeconds: 25 }
+		],
+		"zh",
+		"speaker-with-time",
+		"aliyun-bailian"
+	);
+	assert.match(nonGoogleRendered, /00:20-00:25/, "非 Google 同人分组与时间渲染必须保持原有行为");
+	assert.throws(
+		() => validateResult({
+			provider: "aliyun-bailian",
+			model: "qwen3-asr-flash-filetrans",
+			text: "微小倒序",
+			utterances: [
+				{ speakerId: "S1", text: "第一句", startSeconds: 5.0, endSeconds: 6.0 },
+				{ speakerId: "S2", text: "倒序句", startSeconds: 4.9995, endSeconds: 7.0 }
+			]
+		}, 10),
+		/时间戳/,
+		"非 Google 顶层时间顺序严禁被放宽"
+	);
+
+	// 3. Google 写入断点前剥离异常时间必须同步补充 word_timestamps_degraded 告警，绝不丢失告警
+	const hGoogleCp = createPluginHarness({ provider: GOOGLE_TRANSCRIBE_PROVIDER_ID });
+	const googleAudio = hGoogleCp.addAudio("audio/google-cp-warn.wav", 10);
+	const googleIdentity = createTranscriptionCheckpointIdentity(googleAudio, hGoogleCp.plugin.settings.offlineTranscription);
+	const googleCp = createTranscriptionCheckpoint(googleIdentity, [
+		{
+			index: 1,
+			total: 4,
+			startSeconds: 0,
+			endSeconds: 292.9,
+			text: "第一段正文。",
+			utterances: [
+				{ speakerId: "spk:0", text: "异常时间句。", startSeconds: -2, endSeconds: 3 }
+			]
+		}
+	]);
+	assert.equal(googleCp.segments[0].utterances?.[0].startSeconds, undefined, "Google 写入断点时应剥离负时间");
+	assert.equal(googleCp.segments[0].utterances?.[0].endSeconds, undefined);
+	assert.ok(
+		googleCp.segments[0].googleQuality?.warnings.includes("word_timestamps_degraded"),
+		"Google 写入断点剥离异常时间时必须同步记录 word_timestamps_degraded，绝不丢告警"
+	);
+	const reParsedGoogle = parseTranscriptionCheckpoint(renderTranscriptionCheckpoint(googleCp));
+	assert.ok(reParsedGoogle?.segments[0].googleQuality?.warnings.includes("word_timestamps_degraded"));
+	assert.equal(reParsedGoogle?.segments[0].googleQuality?.affectedSegments, 1);
+
+	// 3b. 同段原本已有 speaker_labels_missing (affectedSegments: 1) + 剥离坏时间后，单段 affectedSegments 仍为 1（绝不叠加成 2）
+	const googleCpMultiWarn = createTranscriptionCheckpoint(googleIdentity, [
+		{
+			index: 1,
+			total: 4,
+			startSeconds: 0,
+			endSeconds: 292.9,
+			text: "第一段正文。",
+			utterances: [
+				{ speakerId: "", text: "无说话人且负时间。", startSeconds: -3, endSeconds: 2 }
+			],
+			googleQuality: {
+				warnings: ["speaker_labels_missing"],
+				affectedSegments: 1,
+				totalSegments: 1,
+				unidentifiedSpeakerParts: 1
+			}
+		}
+	]);
+	assert.deepEqual(
+		googleCpMultiWarn.segments[0].googleQuality?.warnings.slice().sort(),
+		["speaker_labels_missing", "word_timestamps_degraded"]
+	);
+	assert.equal(googleCpMultiWarn.segments[0].googleQuality?.affectedSegments, 1, "同段多告警合并不得叠加 affectedSegments");
+	assert.equal(googleCpMultiWarn.segments[0].googleQuality?.totalSegments, 1);
+	const rawMultiWarnDoc = renderTranscriptionCheckpoint(googleCpMultiWarn).replace(
+		'"text": "无说话人且负时间。"',
+		'"text": "无说话人且负时间。", "startSeconds": -4, "endSeconds": 1'
+	);
+	const parsedMultiWarn = parseTranscriptionCheckpoint(rawMultiWarnDoc);
+	assert.equal(parsedMultiWarn?.segments[0].googleQuality?.affectedSegments, 1, "反序列化同段合并同样不得叠加 affectedSegments");
+
+	// 4. Google 段内单句起点绝不能早于自身所属段落起点（即使在 1s 容差内）
+	assert.throws(
+		() => validateResult({
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			text: "段一。段二。",
+			segments: [
+				{
+					index: 1,
+					total: 2,
+					startSeconds: 0,
+					endSeconds: 292.9,
+					text: "段一。",
+					utterances: [{ speakerId: "spk:0", text: "段一。", startSeconds: 1, endSeconds: 3 }]
+				},
+				{
+					index: 2,
+					total: 2,
+					startSeconds: 292.9,
+					endSeconds: 601.2,
+					text: "段二。",
+					utterances: [{ speakerId: "spk:0", text: "段二。", startSeconds: 292.2, endSeconds: 295.0 }]
+				}
+			]
+		}, 601.2),
+		/时间戳/,
+		"Google 段内单句起点早于本段起点 292.9s 必须拒绝"
+	);
+
+	// 5. audio-chunk-pipeline cloneSegment 与段构建必须彻底剔除非法 googleQuality，绝不透传脏字段
+	const observedProgressSegments: unknown[] = [];
+	const pipelineOut = await runAudioChunkPipeline({
+		initialSegments: [
+			{
+				index: 1,
+				total: 2,
+				startSeconds: 0,
+				endSeconds: 10,
+				text: "段一。",
+				googleQuality: { warnings: ["evil_uncontrolled_server_string"], injected: "leak" } as never
+			}
+		],
+		createChunks: async () => [
+			{ index: 1, total: 2, startSeconds: 0, endSeconds: 10, audioBuffer: new ArrayBuffer(8), mimeType: "audio/wav" },
+			{ index: 2, total: 2, startSeconds: 10, endSeconds: 20, audioBuffer: new ArrayBuffer(8), mimeType: "audio/wav" }
+		],
+		transcribeChunk: async () => ({
+			text: "段二。",
+			googleQuality: { warnings: ["raw_server_dump"] } as never,
+			raw: undefined
+		}),
+		onProgress: (p) => {
+			if ("segments" in p) {
+				observedProgressSegments.push(...p.segments);
+			}
+		}
+	});
+	assert.equal(pipelineOut.segments[0].googleQuality, undefined, "initialSegments 中非法 googleQuality 必须被彻底剔除");
+	assert.equal(pipelineOut.segments[1].googleQuality, undefined, "transcribeChunk 返回非法 googleQuality 必须被彻底剔除");
+	assert.equal(Object.prototype.hasOwnProperty.call(pipelineOut.segments[0], "googleQuality"), false);
+	assert.equal(Object.prototype.hasOwnProperty.call(pipelineOut.segments[1], "googleQuality"), false);
+	assert.doesNotMatch(JSON.stringify(observedProgressSegments), /evil_uncontrolled_server_string|raw_server_dump|leak/);
 });

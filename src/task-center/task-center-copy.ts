@@ -2,6 +2,13 @@ import type { DiagnosticSession } from "../diagnostics/diagnostic-types";
 import type { GettingStartedStatus } from "../getting-started/getting-started-state";
 import { GOOGLE_TRANSCRIBE_DISPLAY_NAME, GOOGLE_TRANSCRIBE_PROVIDER_ID, isGoogleTranscribeModelId } from "../providers/gemini-model-catalog";
 import {
+	formatGoogleTranscribeQualityWarnings,
+	inferLegacyGoogleQualitySummaryFromText,
+	sanitizeGoogleTranscribeQualitySummary,
+	type GoogleTranscribeFailureKind,
+	type GoogleTranscribeQualitySummary
+} from "../providers/gemini-transcribe-errors";
+import {
 	formatGoogleTranscribeControlledErrorMessage,
 	GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
 	inferGoogleFailureKindFromCode,
@@ -19,6 +26,13 @@ export type TaskCenterSection = "guide" | "tasks";
 export interface TaskFailureGuidance {
 	causedBy: string;
 	nextStep: string;
+}
+
+export interface GoogleTaskQualityGuidance {
+	title: string;
+	summary: string;
+	nextStep: string;
+	technicalDetails: string;
 }
 
 export interface TaskGuidanceOptions {
@@ -74,6 +88,23 @@ export function resolveGoogleTaskFailureDetails(
 		if (persisted.diagnosticSessionId && persisted.diagnosticSessionId !== task.diagnosticSessionId) {
 			return undefined;
 		}
+		if (
+			persisted.failureKind === "invalid_response" &&
+			persisted.httpStatus === undefined &&
+			boundDiagnosticSession
+		) {
+			const verifiedHttpStatus = resolveVerifiedLegacyInvalidResponseHttpStatus(
+				task,
+				persisted,
+				boundDiagnosticSession
+			);
+			if (verifiedHttpStatus !== undefined) {
+				return {
+					...persisted,
+					httpStatus: verifiedHttpStatus
+				};
+			}
+		}
 		return persisted;
 	}
 
@@ -89,6 +120,10 @@ export function resolveGoogleTaskFailureDetails(
 
 	let httpStatus: number | undefined;
 	let errorCode: TranscriptionErrorCode | undefined;
+	let explicitFailureKind: string | undefined;
+	let finishReason: unknown;
+	let blockReason: unknown;
+	let candidateCount: unknown;
 	let model = task.model && isGoogleTranscribeModelId(task.model) ? task.model : undefined;
 	let audioDurationSeconds = task.totalSeconds;
 	let segmentIndex = task.currentSegment;
@@ -147,6 +182,10 @@ export function resolveGoogleTaskFailureDetails(
 					? data.httpStatus
 					: undefined;
 			errorCode = typeof data.code === "string" ? (data.code as TranscriptionErrorCode) : undefined;
+			explicitFailureKind = typeof data.failureKind === "string" ? data.failureKind : undefined;
+			finishReason = data.finishReason;
+			blockReason = data.blockReason;
+			candidateCount = data.candidateCount;
 		} else if (event.name === "google-transcribe-request-finished") {
 			verifiedGoogleSession = true;
 			if (typeof data.status === "number" && Number.isInteger(data.status) && (data.status < 200 || data.status >= 300)) {
@@ -161,11 +200,14 @@ export function resolveGoogleTaskFailureDetails(
 
 	const completedSegments = resumedSegments + completedInSession;
 
-	const failureKind = inferGoogleFailureKindFromCode(errorCode ?? "api_error", httpStatus);
-	return sanitizeGoogleTranscribeErrorDetails({
-		failureKind,
+	const inferredKind = inferGoogleFailureKindFromCode(errorCode ?? "api_error", httpStatus);
+	const candidateDetails = {
+		failureKind: explicitFailureKind ?? inferredKind,
 		httpStatus,
 		model,
+		finishReason,
+		blockReason,
+		candidateCount,
 		audioDurationSeconds,
 		segmentDurationSeconds:
 			segmentStartSeconds !== undefined && segmentEndSeconds !== undefined && segmentEndSeconds > segmentStartSeconds
@@ -181,7 +223,99 @@ export function resolveGoogleTaskFailureDetails(
 		retryConsentGranted: false,
 		legacyNoRetryOption: true,
 		diagnosticSessionId: boundDiagnosticSession.id
-	});
+	};
+	return sanitizeGoogleTranscribeErrorDetails(candidateDetails)
+		?? sanitizeGoogleTranscribeErrorDetails({ ...candidateDetails, failureKind: inferredKind });
+}
+
+export function resolveGoogleTaskQualitySummary(
+	task: EchoNotesTask | undefined
+): GoogleTranscribeQualitySummary | undefined {
+	if (!task || task.provider !== GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+		return undefined;
+	}
+	const persisted = sanitizeGoogleTranscribeQualitySummary(task.googleQuality);
+	if (persisted) {
+		return persisted;
+	}
+	if (task.status === "success" && task.error) {
+		return inferLegacyGoogleQualitySummaryFromText(task.error);
+	}
+	return undefined;
+}
+
+export function formatGoogleTaskQualityGuidance(
+	task: EchoNotesTask,
+	copyLanguage: CopyLanguage = "zh"
+): GoogleTaskQualityGuidance | undefined {
+	const quality = resolveGoogleTaskQualitySummary(task);
+	if (!quality) {
+		return undefined;
+	}
+	const english = copyLanguage === "en";
+	const warningLines = formatGoogleTranscribeQualityWarnings(quality, copyLanguage);
+	const totalSeg = quality.totalSegments ?? task.totalSegments;
+	const safeModel = task.model && isGoogleTranscribeModelId(task.model) ? task.model : undefined;
+	const detailLines: string[] = [
+		english
+			? `Service: ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} (${GOOGLE_TRANSCRIBE_PROVIDER_ID})`
+			: `服务商：${GOOGLE_TRANSCRIBE_DISPLAY_NAME}（${GOOGLE_TRANSCRIBE_PROVIDER_ID}）`,
+		english
+			? `Model: ${safeModel ?? "unknown"}`
+			: `模型：${safeModel ?? "未记录"}`,
+		english
+			? `Quality warnings: ${quality.warnings.join(", ")}`
+			: `质量提醒枚举：${quality.warnings.join(", ")}`
+	];
+	if (quality.affectedSegments !== undefined) {
+		detailLines.push(
+			english
+				? `Affected segments: ${quality.affectedSegments}${totalSeg !== undefined ? `/${totalSeg}` : ""}`
+				: `受影响分段：${quality.affectedSegments}${totalSeg !== undefined ? `/${totalSeg}` : ""}`
+		);
+	} else if (totalSeg !== undefined) {
+		detailLines.push(english ? `Segments: ${totalSeg}` : `总分段：${totalSeg}`);
+	}
+	if (quality.degradedTimestampCount !== undefined) {
+		detailLines.push(
+			english
+				? `Ignored unreliable timestamps: ${quality.degradedTimestampCount}`
+				: `已忽略不可靠时间戳：${quality.degradedTimestampCount}`
+		);
+	}
+	if (quality.missingTimestampParts !== undefined) {
+		detailLines.push(
+			english
+				? `Parts without timestamps: ${quality.missingTimestampParts}`
+				: `缺少时间戳片段：${quality.missingTimestampParts}`
+		);
+	}
+	if (quality.unidentifiedSpeakerParts !== undefined) {
+		detailLines.push(
+			english
+				? `Parts without valid speaker label: ${quality.unidentifiedSpeakerParts}`
+				: `未识别发言人片段：${quality.unidentifiedSpeakerParts}`
+		);
+	}
+	if (task.traceId) {
+		detailLines.push(`Trace ID: ${task.traceId}`);
+	}
+	detailLines.push(
+		english
+			? `Controlled notice: ${warningLines.join(" ")}`
+			: `受控说明：${warningLines.join(" ")}`
+	);
+
+	return {
+		title: english
+			? "Quality notice: Full transcript text preserved"
+			: "质量提醒：已完整保留转写正文",
+		summary: warningLines.join(" "),
+		nextStep: english
+			? "Open the output file to review the transcript and verify local timing or speaker labels against the recording."
+			: "打开输出文件查看正文，并对照录音核对局部时间或发言人标记。",
+		technicalDetails: detailLines.join("\n")
+	};
 }
 
 export function getTaskNextStep(task: EchoNotesTask, options?: Pick<TaskGuidanceOptions, "boundDiagnosticSession" | "copyLanguage">): string {
@@ -192,12 +326,26 @@ export function getTaskNextStep(task: EchoNotesTask, options?: Pick<TaskGuidance
 		if (details?.failureKind === "http_503") {
 			return formatGoogle503TopNextStep(details, copyLanguage, hasRetryAction);
 		}
+		if (details && isGoogleResponseFailureKind(details.failureKind)) {
+			return formatGoogleResponseFailureTopNextStep(details, copyLanguage, hasRetryAction);
+		}
 		const guidance = getTaskFailureGuidance(task.kind, task.error ?? "", {
 			task,
 			boundDiagnosticSession: options?.boundDiagnosticSession,
 			copyLanguage
 		});
 		return guidance.nextStep;
+	}
+	if (task.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && task.status === "success") {
+		const quality = resolveGoogleTaskQualitySummary(task);
+		if (quality) {
+			return copyLanguage === "en"
+				? "Open the output file to review the transcript and verify local timing or speaker labels"
+				: "打开输出文件查看正文，并对照录音核对局部时间或发言人标记";
+		}
+		return copyLanguage === "en"
+			? "Open the output file to review the transcript"
+			: "打开输出文件查看结果";
 	}
 	if (task.status === "running") {
 		return task.totalSegments ? `等待完成（${task.currentSegment ?? 0}/${task.totalSegments}）` : "等待完成，可在这里查看实时进度";
@@ -238,14 +386,15 @@ export function formatGoogleTaskTechnicalDetails(
 ): string {
 	const english = copyLanguage === "en";
 	const details = resolveGoogleTaskFailureDetails(task, boundDiagnosticSession);
+	const safeTaskModel = task.model && isGoogleTranscribeModelId(task.model) ? task.model : undefined;
 	if (!details) {
 		const fallbackLines: string[] = [
 			english
 				? `Service: ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} (${GOOGLE_TRANSCRIBE_PROVIDER_ID})`
 				: `服务商：${GOOGLE_TRANSCRIBE_DISPLAY_NAME}（${GOOGLE_TRANSCRIBE_PROVIDER_ID}）`,
 			english
-				? `Model: ${task.model ?? "unknown"}`
-				: `模型：${task.model ?? "未记录"}`
+				? `Model: ${safeTaskModel ?? "unknown"}`
+				: `模型：${safeTaskModel ?? "未记录"}`
 		];
 		if (task.totalSegments) {
 			fallbackLines.push(
@@ -266,20 +415,35 @@ export function formatGoogleTaskTechnicalDetails(
 		return fallbackLines.join("\n");
 	}
 
+	const categoryDisplay = details.failureKind === "invalid_response"
+		? english
+			? "invalid_response (legacy record; sub-reason not recorded)"
+			: "invalid_response（历史记录，未记录具体子原因）"
+		: details.failureKind;
+
 	const lines: string[] = [
 		english
 			? `Service: ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} (${GOOGLE_TRANSCRIBE_PROVIDER_ID})`
 			: `服务商：${GOOGLE_TRANSCRIBE_DISPLAY_NAME}（${GOOGLE_TRANSCRIBE_PROVIDER_ID}）`,
 		english
-			? `Model: ${details.model ?? task.model ?? "unknown"}`
-			: `模型：${details.model ?? task.model ?? "未记录"}`,
+			? `Model: ${details.model ?? safeTaskModel ?? "unknown"}`
+			: `模型：${details.model ?? safeTaskModel ?? "未记录"}`,
 		english
-			? `Category: ${details.failureKind}`
-			: `错误分类：${details.failureKind}`
+			? `Category: ${categoryDisplay}`
+			: `错误分类：${categoryDisplay}`
 	];
 
 	if (details.httpStatus !== undefined) {
 		lines.push(english ? `HTTP status: HTTP ${details.httpStatus}` : `HTTP 状态码：HTTP ${details.httpStatus}`);
+	}
+	if (details.finishReason) {
+		lines.push(english ? `Finish reason: ${details.finishReason}` : `完成原因：${details.finishReason}`);
+	}
+	if (details.blockReason) {
+		lines.push(english ? `Block reason: ${details.blockReason}` : `阻断原因：${details.blockReason}`);
+	}
+	if (details.candidateCount !== undefined) {
+		lines.push(english ? `Candidate count: ${details.candidateCount}` : `候选数：${details.candidateCount}`);
 	}
 	if (details.audioDurationSeconds !== undefined) {
 		lines.push(english ? `Audio duration: ${details.audioDurationSeconds}s` : `录音时长：${details.audioDurationSeconds}s`);
@@ -352,15 +516,33 @@ export function formatGoogleTaskTechnicalDetails(
 				? "Diagnostic note: HTTP 503 only indicates temporary service unavailability; it cannot determine whether upstream load or gateway caused it, and does not imply payload size, region, quota, or API key issues."
 				: "诊断说明：HTTP 503 仅表示服务暂不可用，无法仅据此判断是上游繁忙还是网关等具体原因，也无依据归因于音频体积、地区、额度或 API Key。"
 		);
+	} else if (details.failureKind === "invalid_response") {
+		lines.push(
+			english
+				? "Diagnostic note: This legacy record only stored invalid_response without a sub-reason; it cannot determine whether the response was truncated, blocked, empty, structurally invalid, or malformed JSON."
+				: "诊断说明：该任务来自历史记录，仅保存了 invalid_response，未记录具体子原因，无法据此判断属于截断、阻断、无正文、结构异常或 JSON 解码失败中的哪一种。"
+		);
+	}
+
+	const quality = resolveGoogleTaskQualitySummary(task);
+	if (quality) {
+		lines.push(
+			english
+				? `Preserved segment quality warnings: ${quality.warnings.join(", ")}`
+				: `已保留分段质量提醒：${quality.warnings.join(", ")}`
+		);
 	}
 
 	if (task.traceId) {
 		lines.push(`Trace ID: ${task.traceId}`);
 	}
+	const summaryCode: TranscriptionErrorCode = isGoogleResponseFailureKind(details.failureKind)
+		? "invalid_response"
+		: "api_error";
 	lines.push(
 		english
-			? `Controlled summary: ${formatGoogleTranscribeControlledErrorMessage("api_error", details, "en")}`
-			: `受控摘要：${formatGoogleTranscribeControlledErrorMessage("api_error", details, "zh")}`
+			? `Controlled summary: ${formatGoogleTranscribeControlledErrorMessage(summaryCode, details, "en")}`
+			: `受控摘要：${formatGoogleTranscribeControlledErrorMessage(summaryCode, details, "zh")}`
 	);
 	return lines.join("\n");
 }
@@ -390,8 +572,24 @@ export function formatTaskDetailsForClipboard(
 	if (task.traceId) {
 		lines.push(`Trace ID：${task.traceId}`);
 	}
-	if (task.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && (task.error || task.googleFailure)) {
-		lines.push(`技术详情：\n${formatGoogleTaskTechnicalDetails(task, options?.boundDiagnosticSession, options?.copyLanguage ?? "zh")}`);
+	if (task.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+		const copyLanguage = options?.copyLanguage ?? "zh";
+		const qualityGuidance = formatGoogleTaskQualityGuidance(task, copyLanguage);
+		if (task.status === "success") {
+			if (qualityGuidance) {
+				lines.push(
+					copyLanguage === "en"
+						? `Quality notice:\n${qualityGuidance.technicalDetails}`
+						: `质量提醒：\n${qualityGuidance.technicalDetails}`
+				);
+			}
+		} else if (task.error || task.googleFailure) {
+			lines.push(
+				copyLanguage === "en"
+					? `Technical details:\n${formatGoogleTaskTechnicalDetails(task, options?.boundDiagnosticSession, copyLanguage)}`
+					: `技术详情：\n${formatGoogleTaskTechnicalDetails(task, options?.boundDiagnosticSession, copyLanguage)}`
+			);
+		}
 	} else if (task.error) {
 		lines.push(`错误：${task.error}`);
 	}
@@ -728,15 +926,137 @@ function buildGoogleStructuredFailureGuidance(
 					? "Convert the audio file to standard WAV/MP3/M4A first, then retry."
 					: "请先将录音转换为常见音频格式（WAV/MP3/M4A）后再试。"
 			};
-		case "invalid_response":
+		case "invalid_response": {
+			const statusTagEn = details.httpStatus !== undefined ? ` (HTTP ${details.httpStatus})` : "";
+			const statusTagZh = details.httpStatus !== undefined ? `（HTTP ${details.httpStatus}）` : "";
+			const resumeHintZh = details.completedSegments > 0
+				? "确认原模型后点击重试即可继续剩余分段；新版再次失败时会记录具体原因。"
+				: "确认原模型后点击重试；新版再次失败时会记录具体原因。";
+			const resumeHintEn = details.completedSegments > 0
+				? "Keep the original model selected and click Retry to continue the remaining segments; future failures will record the specific reason."
+				: "Keep the original model selected and click Retry; future failures will record the specific reason.";
 			return {
 				causedBy: english
-					? `Google returned an empty, blocked, truncated, or malformed response (${segmentLabel}); original note preserved. ${completionNote}`
-					: `Google 返回的转写结果为空、被屏蔽、截断或结构异常（当前${segmentLabel}），已拒绝写入并保留原稿。${completionNote}`,
-				nextStep: english
-					? "Check the audio recording and retry manually if appropriate."
-					: "请核对录音内容，确认无误后可稍后手动重试。"
+					? `Google returned a response that could not be saved${statusTagEn} (specific reason was not recorded in this legacy entry; ${segmentLabel}); original note preserved. ${completionNote}`
+					: `Google 返回了无法写入的响应${statusTagZh}（历史记录未保存具体原因，当前${segmentLabel}），已保留原稿。${completionNote}`,
+				nextStep: hasRetryAction
+					? english
+						? resumeHintEn
+						: resumeHintZh
+					: english
+						? "This task has no in-card retry action. Return to the source note to start transcription again."
+						: "本卡片缺少可恢复记录，请回到原笔记重新发起转写。"
 			};
+		}
+		case "response_truncated": {
+			const statusTagEn = details.httpStatus !== undefined ? ` (HTTP ${details.httpStatus})` : "";
+			const statusTagZh = details.httpStatus !== undefined ? `（HTTP ${details.httpStatus}）` : "";
+			const reasonZh = details.finishReason ? `，完成原因 ${details.finishReason}` : "";
+			const reasonEn = details.finishReason ? `; finishReason ${details.finishReason}` : "";
+			return {
+				causedBy: english
+					? `Google returned a truncated transcript response${statusTagEn} (${segmentLabel}${reasonEn}); original note preserved. ${completionNote}`
+					: `Google 返回的转写结果被截断${statusTagZh}（当前${segmentLabel}${reasonZh}），已拒绝写入并保留原稿。${completionNote}`,
+				nextStep: hasRetryAction
+					? english
+						? details.completedSegments > 0
+							? "Partial output was rejected to protect the note. Retry manually to resume from the remaining segments, or check the recording if truncation repeats."
+							: "Partial output was rejected to protect the note. Retry manually, or check the recording if truncation repeats."
+						: details.completedSegments > 0
+							? "为保护原稿已拒绝写入截断结果。请核对后手动重试以从剩余分段续传；若反复截断请检查该段录音内容。"
+							: "为保护原稿已拒绝写入截断结果。请核对后手动重试；若反复截断请检查录音内容或语速密度。"
+					: english
+						? "Partial output was rejected to protect the note. Return to the source note to start transcription again."
+						: "为保护原稿已拒绝写入截断结果，且本卡片缺少可恢复记录。请回到原笔记重新发起转写。"
+			};
+		}
+		case "response_blocked": {
+			const statusTagEn = details.httpStatus !== undefined ? ` (HTTP ${details.httpStatus})` : "";
+			const statusTagZh = details.httpStatus !== undefined ? `（HTTP ${details.httpStatus}）` : "";
+			const reasonValue = details.blockReason ?? details.finishReason;
+			const reasonZh = reasonValue ? `，原因 ${reasonValue}` : "";
+			const reasonEn = reasonValue ? `; reason ${reasonValue}` : "";
+			return {
+				causedBy: english
+					? `Google blocked the transcription response due to safety or policy restrictions${statusTagEn} (${segmentLabel}${reasonEn}); original note preserved. ${completionNote}`
+					: `Google 响应被安全或内容策略阻断${statusTagZh}（当前${segmentLabel}${reasonZh}），已拒绝写入并保留原稿。${completionNote}`,
+				nextStep: hasRetryAction
+					? english
+						? "Review whether the audio triggers platform policy restrictions before retrying manually, or switch to a local offline transcription service."
+						: "请核对录音内容是否触发平台安全或内容策略，确认适合外发后再手动重试，或改用本地离线转写服务。"
+					: english
+						? "Review whether the audio triggers platform policy restrictions, then return to the source note or switch to a local offline transcription service."
+						: "请核对录音内容是否触发平台安全或内容策略，随后回到原笔记重新发起或改用本地离线转写服务。"
+			};
+		}
+		case "response_incomplete": {
+			const statusTagEn = details.httpStatus !== undefined ? ` (HTTP ${details.httpStatus})` : "";
+			const statusTagZh = details.httpStatus !== undefined ? `（HTTP ${details.httpStatus}）` : "";
+			const reasonZh = details.finishReason ? `，完成原因 ${details.finishReason}` : "";
+			const reasonEn = details.finishReason ? `; finishReason ${details.finishReason}` : "";
+			return {
+				causedBy: english
+					? `Google transcription response did not finish normally (non-STOP status)${statusTagEn} (${segmentLabel}${reasonEn}); original note preserved. ${completionNote}`
+					: `Google 响应未正常结束（非 STOP 完成状态）${statusTagZh}（当前${segmentLabel}${reasonZh}），已拒绝写入并保留原稿。${completionNote}`,
+				nextStep: hasRetryAction
+					? english
+						? "The server did not return a normal STOP completion status. Retry manually later or expand Technical details if this repeats."
+						: "服务端未返回正常完成状态（STOP）。请稍后手动重试；若持续失败请展开技术详情核对。"
+					: english
+						? "The server did not return a normal STOP completion status. Return to the source note to start transcription again."
+						: "服务端未返回正常完成状态（STOP），且本卡片缺少可恢复记录。请回到原笔记重新发起转写。"
+			};
+		}
+		case "response_empty": {
+			const statusTagEn = details.httpStatus !== undefined ? ` (HTTP ${details.httpStatus})` : "";
+			const statusTagZh = details.httpStatus !== undefined ? `（HTTP ${details.httpStatus}）` : "";
+			return {
+				causedBy: english
+					? `Google returned an empty transcript response (no reliable text)${statusTagEn} (${segmentLabel}); original note preserved. ${completionNote}`
+					: `Google 返回了空转写结果（无可靠正文）${statusTagZh}（当前${segmentLabel}），已拒绝写入并保留原稿。${completionNote}`,
+				nextStep: hasRetryAction
+					? english
+						? "Check whether this recording segment is silent, too quiet, or contains no speech, then retry manually if appropriate."
+						: "请核对该段录音是否静音、音量过低或无人声，确认音频内容正常后再手动重试。"
+					: english
+						? "Check whether this recording segment is silent or contains no speech, then return to the source note to retry if appropriate."
+						: "请核对该段录音是否静音或无人声，确认正常后回到原笔记重新发起转写。"
+			};
+		}
+		case "response_structure_invalid": {
+			const statusTagEn = details.httpStatus !== undefined ? ` (HTTP ${details.httpStatus})` : "";
+			const statusTagZh = details.httpStatus !== undefined ? `（HTTP ${details.httpStatus}）` : "";
+			const candZh = details.candidateCount !== undefined ? `，候选数 ${details.candidateCount}` : "";
+			const candEn = details.candidateCount !== undefined ? `; candidates ${details.candidateCount}` : "";
+			return {
+				causedBy: english
+					? `Google returned a response with invalid structure or candidate data${statusTagEn} (${segmentLabel}${candEn}); original note preserved. ${completionNote}`
+					: `Google 返回的响应结构或候选内容异常${statusTagZh}（当前${segmentLabel}${candZh}），已拒绝写入并保留原稿。${completionNote}`,
+				nextStep: hasRetryAction
+					? english
+						? "The response payload did not match the expected single-candidate transcript structure. Retry manually later or inspect Technical details."
+						: "服务端返回的数据结构或候选数量不符合单候选协议要求。请稍后手动重试，或展开技术详情核对。"
+					: english
+						? "The response payload did not match the expected single-candidate structure. Return to the source note to start transcription again."
+						: "服务端返回的数据结构或候选数量不符合单候选协议要求，且本卡片缺少可恢复记录。请回到原笔记重新发起转写。"
+			};
+		}
+		case "response_json_invalid": {
+			const statusTagEn = details.httpStatus !== undefined ? ` (HTTP ${details.httpStatus})` : "";
+			const statusTagZh = details.httpStatus !== undefined ? `（HTTP ${details.httpStatus}）` : "";
+			return {
+				causedBy: english
+					? `Google returned a response that could not be decoded as valid JSON${statusTagEn} (${segmentLabel}); original note preserved. ${completionNote}`
+					: `Google 返回的响应无法按 JSON 解码${statusTagZh}（当前${segmentLabel}），已拒绝写入并保留原稿。${completionNote}`,
+				nextStep: hasRetryAction
+					? english
+						? "Check your network or proxy for interrupted/non-JSON responses, then retry manually."
+						: "请检查网络或代理是否导致响应被截断或返回非 JSON 内容，确认后手动重试。"
+					: english
+						? "Check your network or proxy for interrupted/non-JSON responses, then return to the source note to start transcription again."
+						: "请检查网络或代理是否返回了非 JSON 内容，确认后回到原笔记重新发起转写。"
+			};
+		}
 		case "missing_api_key":
 			return {
 				causedBy: english
@@ -785,6 +1105,240 @@ function buildGoogleStructuredFailureGuidance(
 			};
 		}
 	}
+}
+
+function resolveVerifiedLegacyInvalidResponseHttpStatus(
+	task: EchoNotesTask,
+	persisted: GoogleTranscribeErrorDetails,
+	session: DiagnosticSession
+): number | undefined {
+	if (
+		!task.diagnosticSessionId ||
+		session.id !== task.diagnosticSessionId ||
+		session.kind !== "transcription" ||
+		session.status !== "failed"
+	) {
+		return undefined;
+	}
+
+	const taskTraceId = typeof task.traceId === "string" ? task.traceId.trim() : "";
+	if (!taskTraceId) {
+		return undefined;
+	}
+
+	const expectedModel =
+		persisted.model ??
+		(task.model && isGoogleTranscribeModelId(task.model) ? task.model : undefined);
+	if (!expectedModel) {
+		return undefined;
+	}
+
+	let verifiedGoogleSession = false;
+	const sessionModels = new Set<string>();
+	let lastFinishedIndex = -1;
+	let lastFinishedEvent: DiagnosticSession["events"][number] | undefined;
+	let matchingTraceCount = 0;
+
+	for (let index = 0; index < session.events.length; index += 1) {
+		const event = session.events[index];
+		const data = event.data;
+		if (!data) {
+			continue;
+		}
+		if (event.name === "transcription-configuration" || event.name === "google-transcribe-configuration") {
+			if (typeof data.provider === "string") {
+				if (data.provider !== GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+					return undefined;
+				}
+				verifiedGoogleSession = true;
+			} else if (event.name === "google-transcribe-configuration") {
+				verifiedGoogleSession = true;
+			}
+			if (typeof data.model === "string" && data.model.trim()) {
+				sessionModels.add(data.model.trim());
+			}
+		} else if (event.name === "google-transcribe-segment-started" || event.name === "google-transcribe-request-started") {
+			verifiedGoogleSession = true;
+			if (typeof data.model === "string" && data.model.trim()) {
+				sessionModels.add(data.model.trim());
+			}
+		} else if (event.name === "google-transcribe-request-finished") {
+			verifiedGoogleSession = true;
+			if (typeof data.model === "string" && data.model.trim()) {
+				sessionModels.add(data.model.trim());
+			}
+			lastFinishedIndex = index;
+			lastFinishedEvent = event;
+			const eventTraceId = typeof data.traceId === "string" ? data.traceId.trim() : "";
+			if (eventTraceId === taskTraceId) {
+				matchingTraceCount += event.count ?? 1;
+			}
+		} else if (event.name === "google-transcribe-request-failed") {
+			verifiedGoogleSession = true;
+			if (typeof data.model === "string" && data.model.trim()) {
+				sessionModels.add(data.model.trim());
+			}
+		}
+	}
+
+	if (!verifiedGoogleSession || lastFinishedIndex < 0 || !lastFinishedEvent?.data) {
+		return undefined;
+	}
+
+	// Model must be confirmed in session and strictly match without mismatch.
+	if (sessionModels.size === 0 || !sessionModels.has(expectedModel) || sessionModels.size > 1) {
+		return undefined;
+	}
+
+	// Last finished event must uniquely and exactly match task.traceId without duplicates or ambiguity.
+	const lastFinishedTraceId =
+		typeof lastFinishedEvent.data.traceId === "string" ? lastFinishedEvent.data.traceId.trim() : "";
+	if (
+		!lastFinishedTraceId ||
+		lastFinishedTraceId !== taskTraceId ||
+		matchingTraceCount !== 1 ||
+		(lastFinishedEvent.count !== undefined && lastFinishedEvent.count !== 1)
+	) {
+		return undefined;
+	}
+
+	const status = lastFinishedEvent.data.status;
+	if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) {
+		return undefined;
+	}
+
+	// No newer request/segment may start after lastFinishedEvent, and no trailing failed event may carry a conflicting status.
+	for (let index = lastFinishedIndex + 1; index < session.events.length; index += 1) {
+		const trailing = session.events[index];
+		if (
+			trailing.name === "google-transcribe-request-started" ||
+			trailing.name === "google-transcribe-segment-started"
+		) {
+			return undefined;
+		}
+		if (trailing.name === "google-transcribe-request-failed" && trailing.data) {
+			const failedStatus = trailing.data.httpStatus;
+			if (typeof failedStatus === "number" && Number.isInteger(failedStatus) && failedStatus !== status) {
+				return undefined;
+			}
+		}
+	}
+
+	// Verify segment metadata does not conflict with persisted/task segment coordinates.
+	let latestSegmentEventData: Record<string, unknown> | undefined;
+	let latestRequestStartData: Record<string, unknown> | undefined;
+	for (let index = 0; index < lastFinishedIndex; index += 1) {
+		const event = session.events[index];
+		if (event.name === "google-transcribe-segment-started" && event.data) {
+			latestSegmentEventData = event.data;
+		} else if (event.name === "google-transcribe-request-started" && event.data) {
+			latestRequestStartData = event.data;
+		}
+	}
+
+	const expectedSegIndex = persisted.segmentIndex ?? task.currentSegment;
+	const expectedTotalSegs = persisted.totalSegments ?? task.totalSegments;
+	const sessionSegIndex =
+		typeof latestSegmentEventData?.segmentIndex === "number" && Number.isInteger(latestSegmentEventData.segmentIndex)
+			? latestSegmentEventData.segmentIndex
+			: typeof latestRequestStartData?.segmentIndex === "number" && Number.isInteger(latestRequestStartData.segmentIndex)
+				? latestRequestStartData.segmentIndex
+				: undefined;
+	const sessionTotalSegs =
+		typeof latestSegmentEventData?.totalSegments === "number" && Number.isInteger(latestSegmentEventData.totalSegments)
+			? latestSegmentEventData.totalSegments
+			: typeof latestRequestStartData?.totalSegments === "number" && Number.isInteger(latestRequestStartData.totalSegments)
+				? latestRequestStartData.totalSegments
+				: undefined;
+
+	if (expectedSegIndex !== undefined && sessionSegIndex !== undefined && expectedSegIndex !== sessionSegIndex) {
+		return undefined;
+	}
+	if (expectedTotalSegs !== undefined && sessionTotalSegs !== undefined && expectedTotalSegs !== sessionTotalSegs) {
+		return undefined;
+	}
+	if (!latestSegmentEventData && sessionSegIndex === undefined && expectedTotalSegs !== undefined && expectedTotalSegs > 1) {
+		return undefined;
+	}
+
+	if (latestSegmentEventData) {
+		const sessStart =
+			typeof latestSegmentEventData.startSeconds === "number" && Number.isFinite(latestSegmentEventData.startSeconds)
+				? latestSegmentEventData.startSeconds
+				: undefined;
+		const sessEnd =
+			typeof latestSegmentEventData.endSeconds === "number" && Number.isFinite(latestSegmentEventData.endSeconds)
+				? latestSegmentEventData.endSeconds
+				: undefined;
+		if (
+			persisted.segmentStartSeconds !== undefined &&
+			sessStart !== undefined &&
+			Math.abs(persisted.segmentStartSeconds - sessStart) > 0.01
+		) {
+			return undefined;
+		}
+		if (
+			persisted.segmentEndSeconds !== undefined &&
+			sessEnd !== undefined &&
+			Math.abs(persisted.segmentEndSeconds - sessEnd) > 0.01
+		) {
+			return undefined;
+		}
+		if (
+			persisted.segmentStartSeconds === undefined &&
+			persisted.segmentEndSeconds === undefined &&
+			persisted.segmentRangeText &&
+			sessStart !== undefined &&
+			sessEnd !== undefined &&
+			sessEnd >= sessStart
+		) {
+			const derivedRange = resolveGoogleSegmentRangeText({
+				...persisted,
+				segmentStartSeconds: sessStart,
+				segmentEndSeconds: sessEnd,
+				segmentRangeText: undefined
+			});
+			if (derivedRange && derivedRange !== persisted.segmentRangeText) {
+				return undefined;
+			}
+		}
+	}
+
+	return status;
+}
+
+function isGoogleResponseFailureKind(kind: GoogleTranscribeFailureKind): boolean {
+	return (
+		kind === "invalid_response" ||
+		kind === "response_truncated" ||
+		kind === "response_blocked" ||
+		kind === "response_incomplete" ||
+		kind === "response_empty" ||
+		kind === "response_structure_invalid" ||
+		kind === "response_json_invalid"
+	);
+}
+
+function formatGoogleResponseFailureTopNextStep(
+	details: GoogleTranscribeErrorDetails,
+	copyLanguage: CopyLanguage,
+	hasRetryAction: boolean
+): string {
+	const english = copyLanguage === "en";
+	const totalSeg = details.totalSegments ?? Math.max(1, details.completedSegments);
+	if (!hasRetryAction) {
+		return english
+			? "Review the cause below, then return to the source note to start transcription again"
+			: "核对下方原因后回到原笔记重新发起转写";
+	}
+	if (details.completedSegments > 0) {
+		return english
+			? `${details.completedSegments}/${totalSeg} segments preserved; review details and click Retry to continue`
+			: `已保留 ${details.completedSegments}/${totalSeg} 段，核对后点击重试继续剩余分段`;
+	}
+	return english
+		? "Review the cause below, then click Retry manually"
+		: "核对下方原因与录音后点击重试";
 }
 
 function formatGoogle503TopNextStep(

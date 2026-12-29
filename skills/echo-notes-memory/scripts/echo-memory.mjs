@@ -80,6 +80,48 @@ var MEETINGSENSE_MODEL = "sensevoice-meeting";
 var MEETINGSENSE_MAX_BODY_BYTES = 512 * 1024 * 1024;
 
 // src/providers/gemini-transcribe-errors.ts
+var GOOGLE_QUALITY_WARNING_ORDER = [
+  "word_timestamps_degraded",
+  "word_timestamps_missing",
+  "speaker_labels_missing",
+  "speaker_labels_invalid",
+  "metadata_absent_plain_text"
+];
+var VALID_GOOGLE_QUALITY_WARNING_CODES = new Set(
+  GOOGLE_QUALITY_WARNING_ORDER
+);
+var GOOGLE_QUALITY_WARNING_COPY = {
+  word_timestamps_degraded: {
+    zh: "\u90E8\u5206\u8BCD\u7EA7\u6216\u7247\u6BB5\u65F6\u95F4\u6233\u5B58\u5728\u5F02\u5E38\uFF08\u5982\u5012\u9000\u3001\u9519\u4F4D\u3001\u7F3A\u5355\u4FA7\u6216\u8D8A\u754C\uFF09\uFF0C\u5DF2\u5FFD\u7565\u4E0D\u53EF\u9760\u65F6\u95F4\u6233\u5E76\u5B8C\u6574\u4FDD\u7559\u8F6C\u5199\u6B63\u6587\u4E0E\u6709\u6548\u65F6\u95F4\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u3002",
+    en: "Some word or segment timestamps were unreliable (such as out-of-order, incomplete, or out-of-range offsets); unreliable timestamps were ignored while the full transcript text and valid timings were preserved. Please verify against the recording."
+  },
+  word_timestamps_missing: {
+    zh: "\u90E8\u5206\u6216\u5168\u90E8\u7247\u6BB5\u7F3A\u5C11\u8BCD\u7EA7\u65F6\u95F4\u6233\uFF0C\u5DF2\u4FDD\u7559\u5B8C\u6574\u6B63\u6587\u5E76\u8DF3\u8FC7\u7F3A\u5931\u65F6\u6BB5\u7684\u65F6\u95F4\u663E\u793A\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u65F6\u95F4\u3002",
+    en: "Some or all segments lacked word-level timestamps; the full transcript text was preserved with missing timings omitted. Please verify timing against the recording."
+  },
+  speaker_labels_missing: {
+    zh: "\u90E8\u5206\u8F6C\u5199\u7247\u6BB5\u7F3A\u5C11\u53D1\u8A00\u4EBA\u6807\u8BB0\uFF0C\u5DF2\u4FDD\u7559\u5168\u90E8\u6B63\u6587\u4E0E\u6709\u6548\u65F6\u95F4\u4E14\u672A\u675C\u64B0\u53D1\u8A00\u4EBA\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u3002",
+    en: "Some transcript segments lacked speaker labels; all text and valid timings were preserved without inventing speakers. Please verify against the recording."
+  },
+  speaker_labels_invalid: {
+    zh: "\u90E8\u5206\u53D1\u8A00\u4EBA\u6807\u8BB0\u4E0D\u5B8C\u6574\u6216\u8D85\u51FA\u5355\u6BB5\u6700\u591A 8 \u4F4D\u53D1\u8A00\u4EBA\u8303\u56F4\uFF0C\u5DF2\u4FDD\u7559\u5B8C\u6574\u8F6C\u5199\u6B63\u6587\u4E0E\u6709\u6548\u65F6\u95F4\u4E14\u672A\u675C\u64B0\u53D1\u8A00\u4EBA\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u3002",
+    en: "Some speaker labels were malformed or exceeded the 8-speaker per-segment limit; full transcript text and valid timings were preserved without inventing speakers. Please verify against the recording."
+  },
+  metadata_absent_plain_text: {
+    zh: "Google \u672A\u8FD4\u56DE\u53EF\u9760\u7684\u53D1\u8A00\u4EBA\u6216\u65F6\u95F4\u6807\u8BB0\uFF0C\u5DF2\u964D\u7EA7\u4FDD\u7559\u5B8C\u6574\u7EAF\u6587\u672C\u8F6C\u5199\u6B63\u6587\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u3002",
+    en: "Google returned no reliable speaker or timestamp metadata; the full plain-text transcript was preserved. Please verify against the recording."
+  }
+};
+var LEGACY_GOOGLE_QUALITY_TEXT_TO_CODE = [
+  ["Google \u672A\u8FD4\u56DE\u53D1\u8A00\u4EBA\u6216\u65F6\u95F4\u6807\u8BB0\uFF0C\u5DF2\u4FDD\u7559\u5B8C\u6574\u8F6C\u5199\u6B63\u6587\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u3002", "metadata_absent_plain_text"],
+  ["Google \u672A\u8FD4\u56DE\u53EF\u9760\u7684\u53D1\u8A00\u4EBA\u6216\u65F6\u95F4\u6807\u8BB0\uFF0C\u5DF2\u964D\u7EA7\u4FDD\u7559\u5B8C\u6574\u7EAF\u6587\u672C\u8F6C\u5199\u6B63\u6587\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u3002", "metadata_absent_plain_text"],
+  ["\u53D1\u8A00\u4EBA\u6807\u8BB0\u8D85\u51FA\u652F\u6301\u8303\u56F4\uFF08\u6700\u591A 8 \u4F4D\u533F\u540D\u53D1\u8A00\u4EBA\uFF09\uFF0C\u5DF2\u4FDD\u7559\u5B8C\u6574\u8F6C\u5199\u6B63\u6587\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u3002", "speaker_labels_invalid"],
+  ["\u90E8\u5206\u53D1\u8A00\u4EBA\u6807\u8BB0\u4E0D\u5B8C\u6574\u6216\u8D85\u51FA\u5355\u6BB5\u6700\u591A 8 \u4F4D\u53D1\u8A00\u4EBA\u8303\u56F4\uFF0C\u5DF2\u4FDD\u7559\u5B8C\u6574\u8F6C\u5199\u6B63\u6587\u4E0E\u6709\u6548\u65F6\u95F4\u4E14\u672A\u675C\u64B0\u53D1\u8A00\u4EBA\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u3002", "speaker_labels_invalid"],
+  ["\u90E8\u5206\u8F6C\u5199\u7247\u6BB5\u7F3A\u5C11\u53D1\u8A00\u4EBA\u6807\u8BB0\uFF0C\u5DF2\u4FDD\u7559\u5168\u90E8\u6B63\u6587\u4E0E\u6709\u6548\u65F6\u95F4\u4E14\u672A\u675C\u64B0\u53D1\u8A00\u4EBA\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u3002", "speaker_labels_missing"],
+  ["\u90E8\u5206\u6216\u5168\u90E8\u7247\u6BB5\u7F3A\u5C11\u8BCD\u7EA7\u65F6\u95F4\u6233\uFF0C\u5DF2\u4FDD\u7559\u6B63\u6587\u5E76\u8DF3\u8FC7\u7F3A\u5931\u65F6\u6BB5\u7684\u65F6\u95F4\u663E\u793A\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u65F6\u95F4\u3002", "word_timestamps_missing"],
+  ["\u90E8\u5206\u6216\u5168\u90E8\u7247\u6BB5\u7F3A\u5C11\u8BCD\u7EA7\u65F6\u95F4\u6233\uFF0C\u5DF2\u4FDD\u7559\u5B8C\u6574\u6B63\u6587\u5E76\u8DF3\u8FC7\u7F3A\u5931\u65F6\u6BB5\u7684\u65F6\u95F4\u663E\u793A\uFF0C\u8BF7\u5BF9\u7167\u5F55\u97F3\u6838\u5BF9\u65F6\u95F4\u3002", "word_timestamps_missing"],
+  [GOOGLE_QUALITY_WARNING_COPY.word_timestamps_degraded.zh, "word_timestamps_degraded"]
+];
 var GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS = {
   missing_api_key: "\u672A\u914D\u7F6E Google AI Studio API Key\uFF0C\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u4FDD\u5B58 API Key \u540E\u518D\u8BD5\u3002",
   authentication_failed: "Google \u8BA4\u8BC1\u6216\u6743\u9650\u6821\u9A8C\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5 API Key \u4E0E\u9879\u76EE\u6743\u9650\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
@@ -92,7 +134,7 @@ var GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS = {
   unsupported_audio: "\u65E0\u6CD5\u8BFB\u53D6\u5F55\u97F3\u6587\u4EF6\uFF0C\u8BF7\u68C0\u67E5\u6587\u4EF6\u662F\u5426\u5B58\u5728\u53CA\u8BBF\u95EE\u6743\u9650\u3002",
   invalid_model: "\u5F53\u524D\u9009\u4E2D\u7684 Google \u8F6C\u5199\u6A21\u578B\u4E0D\u53EF\u7528\u6216\u914D\u7F6E\u5F02\u5E38\uFF0C\u8BF7\u6838\u5BF9\u6A21\u578B\u8BBE\u7F6E\u4E0E\u5B98\u65B9\u670D\u52A1\u72B6\u6001\u540E\u91CD\u8BD5\u3002",
   audio_decode_error: "\u97F3\u9891\u65E0\u6CD5\u5728\u672C\u673A\u5B89\u5168\u89E3\u7801\u4E3A 16kHz \u5355\u58F0\u9053 WAV\uFF0C\u8BF7\u5148\u8F6C\u6362\u4E3A\u5E38\u89C1\u97F3\u9891\u683C\u5F0F\u540E\u518D\u8BD5\u3002",
-  invalid_response: "Google \u8FD4\u56DE\u7684\u8F6C\u5199\u7ED3\u679C\u4E3A\u7A7A\u3001\u88AB\u5C4F\u853D\u3001\u622A\u65AD\u6216\u7ED3\u6784\u5F02\u5E38\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F\u3002",
+  invalid_response: "Google \u54CD\u5E94\u6821\u9A8C\u672A\u901A\u8FC7\uFF08\u672A\u8BB0\u5F55\u5177\u4F53\u54CD\u5E94\u5B50\u539F\u56E0\uFF09\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F\u3002",
   network_error: "\u65E0\u6CD5\u8FDE\u63A5 Google \u8F6C\u5199\u670D\u52A1\u6216\u8BF7\u6C42\u8D85\u65F6\uFF1B\u5DF2\u53D1\u51FA\u7684\u8BF7\u6C42\u4E0D\u4FDD\u8BC1\u53EF\u64A4\u9500\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
   api_error: "Google \u8F6C\u5199\u670D\u52A1\u8FD4\u56DE\u5F02\u5E38\u6216\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
   cancelled: "\u5DF2\u505C\u6B62\u672C\u5730\u7B49\u5F85\u5E76\u53D6\u6D88 Google \u8F6C\u5199\u4EFB\u52A1\uFF1B\u5DF2\u53D1\u51FA\u7684\u8BF7\u6C42\u4E0D\u4FDD\u8BC1\u53EF\u64A4\u9500\u3002",
@@ -107,7 +149,8 @@ var LEGACY_064_CONTROLLED_MESSAGES = /* @__PURE__ */ new Set([
   "\u6A21\u578B gemini-transcribe-1 \u4E0D\u53EF\u7528\u6216\u914D\u7F6E\u5F02\u5E38\uFF0C\u8BF7\u6838\u5BF9\u5B98\u65B9\u670D\u52A1\u72B6\u6001\u540E\u91CD\u8BD5\u3002",
   "\u65E0\u6CD5\u8FDE\u63A5 Google \u8F6C\u5199\u670D\u52A1\u6216\u8BF7\u6C42\u8D85\u65F6\uFF0C\u5DF2\u4FDD\u7559\u5DF2\u5B8C\u6210\u5206\u6BB5\uFF1B\u5DF2\u53D1\u51FA\u7684\u8BF7\u6C42\u4E0D\u4FDD\u8BC1\u53EF\u64A4\u9500\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
   "Google \u8F6C\u5199\u670D\u52A1\u6682\u65F6\u4E0D\u53EF\u7528\u6216\u8FD4\u56DE\u5F02\u5E38\uFF0C\u5DF2\u4FDD\u7559\u5DF2\u5B8C\u6210\u5206\u6BB5\uFF0C\u8BF7\u7A0D\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
-  "Google \u8F6C\u5199\u914D\u7F6E\u3001\u8BED\u8A00\u3001\u786E\u8BA4\u72B6\u6001\u6216 API Key \u5DF2\u53D8\u5316\uFF0C\u5DF2\u4E2D\u6B62\u65E7\u8BF7\u6C42\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u540E\u53D1\u8D77\u3002"
+  "Google \u8F6C\u5199\u914D\u7F6E\u3001\u8BED\u8A00\u3001\u786E\u8BA4\u72B6\u6001\u6216 API Key \u5DF2\u53D8\u5316\uFF0C\u5DF2\u4E2D\u6B62\u65E7\u8BF7\u6C42\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u540E\u53D1\u8D77\u3002",
+  "Google \u8FD4\u56DE\u7684\u8F6C\u5199\u7ED3\u679C\u4E3A\u7A7A\u3001\u88AB\u5C4F\u853D\u3001\u622A\u65AD\u6216\u7ED3\u6784\u5F02\u5E38\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F\u3002"
 ]);
 var STATIC_CONTROLLED_MESSAGES = /* @__PURE__ */ new Set([
   ...Object.values(GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS),
@@ -208,8 +251,32 @@ var MAIN_CLAUSE_TEMPLATES = {
     en: ["Audio could not be safely decoded locally to 16kHz mono WAV"]
   },
   invalid_response: {
-    zh: ["Google \u8FD4\u56DE\u7684\u8F6C\u5199\u7ED3\u679C\u4E3A\u7A7A\u3001\u88AB\u5C4F\u853D\u3001\u622A\u65AD\u6216\u7ED3\u6784\u5F02\u5E38\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"],
-    en: ["Google returned an empty, blocked, truncated, or malformed transcript response; original note preserved"]
+    zh: ["Google \u54CD\u5E94\u6821\u9A8C\u672A\u901A\u8FC7\uFF08\u5386\u53F2\u8BB0\u5F55\u672A\u8BB0\u5F55\u5177\u4F53\u54CD\u5E94\u5B50\u539F\u56E0\uFF09", slot("optStatusZh"), "\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"],
+    en: ["Google response validation failed (legacy record; specific sub-reason not recorded)", slot("optStatusEn"), "; original note preserved"]
+  },
+  response_truncated: {
+    zh: ["Google \u8FD4\u56DE\u7684\u8F6C\u5199\u7ED3\u679C\u88AB\u622A\u65AD", slot("optStatusZh"), "\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"],
+    en: ["Google returned a truncated transcript response", slot("optStatusEn"), "; original note preserved"]
+  },
+  response_blocked: {
+    zh: ["Google \u54CD\u5E94\u88AB\u5B89\u5168\u6216\u5185\u5BB9\u7B56\u7565\u963B\u65AD", slot("optStatusZh"), "\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"],
+    en: ["Google blocked the transcription response due to safety or policy restrictions", slot("optStatusEn"), "; original note preserved"]
+  },
+  response_incomplete: {
+    zh: ["Google \u54CD\u5E94\u672A\u6B63\u5E38\u7ED3\u675F\uFF08\u975E STOP \u5B8C\u6210\u72B6\u6001\uFF09", slot("optStatusZh"), "\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"],
+    en: ["Google transcription response did not finish normally (non-STOP status)", slot("optStatusEn"), "; original note preserved"]
+  },
+  response_empty: {
+    zh: ["Google \u8FD4\u56DE\u4E86\u7A7A\u8F6C\u5199\u7ED3\u679C\uFF08\u65E0\u53EF\u9760\u6B63\u6587\uFF09", slot("optStatusZh"), "\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"],
+    en: ["Google returned an empty transcript response (no reliable text)", slot("optStatusEn"), "; original note preserved"]
+  },
+  response_structure_invalid: {
+    zh: ["Google \u8FD4\u56DE\u7684\u54CD\u5E94\u7ED3\u6784\u6216\u5019\u9009\u5185\u5BB9\u5F02\u5E38", slot("optStatusZh"), "\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"],
+    en: ["Google returned a response with invalid structure or candidate data", slot("optStatusEn"), "; original note preserved"]
+  },
+  response_json_invalid: {
+    zh: ["Google \u8FD4\u56DE\u7684\u54CD\u5E94\u65E0\u6CD5\u6309 JSON \u89E3\u7801", slot("optStatusZh"), "\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"],
+    en: ["Google returned a response that could not be decoded as valid JSON", slot("optStatusEn"), "; original note preserved"]
   },
   missing_api_key: {
     zh: ["\u672A\u914D\u7F6E Google AI Studio API Key\uFF0C\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u4FDD\u5B58 API Key \u540E\u518D\u8BD5"],
@@ -428,15 +495,29 @@ var RETRY_WAIT_CLAUSE_TEMPLATES = {
     en: ["please retry manually later"]
   }
 };
+var LEGACY_STRUCTURED_MAIN_CLAUSES = {
+  zh: [
+    ["Google \u8FD4\u56DE\u7684\u8F6C\u5199\u7ED3\u679C\u4E3A\u7A7A\u3001\u88AB\u5C4F\u853D\u3001\u622A\u65AD\u6216\u7ED3\u6784\u5F02\u5E38\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"]
+  ],
+  en: [
+    ["Google returned an empty, blocked, truncated, or malformed transcript response; original note preserved"]
+  ]
+};
 var PRECOMPILED_MATCHERS = {
   zh: {
-    main: compilePrefixMatchers(Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.zh), "\uFF1B"),
+    main: compilePrefixMatchers(
+      [...Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.zh), ...LEGACY_STRUCTURED_MAIN_CLAUSES.zh],
+      "\uFF1B"
+    ),
     progress: compilePrefixMatchers(Object.values(PROGRESS_CLAUSE_TEMPLATES).map((entry) => entry.zh), "\uFF1B"),
     retryWait: compilePrefixMatchers(Object.values(RETRY_WAIT_CLAUSE_TEMPLATES).map((entry) => entry.zh), "\uFF1B"),
     ending: "\u3002"
   },
   en: {
-    main: compilePrefixMatchers(Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.en), "; "),
+    main: compilePrefixMatchers(
+      [...Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.en), ...LEGACY_STRUCTURED_MAIN_CLAUSES.en],
+      "; "
+    ),
     progress: compilePrefixMatchers(Object.values(PROGRESS_CLAUSE_TEMPLATES).map((entry) => entry.en), "; "),
     retryWait: compilePrefixMatchers(Object.values(RETRY_WAIT_CLAUSE_TEMPLATES).map((entry) => entry.en), "; "),
     ending: "."

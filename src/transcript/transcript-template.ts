@@ -238,26 +238,21 @@ export function renderTranscriptionUtterances(
 			}
 			let localizedTimeRange = "";
 			const showTime = meetingSense || style === "speaker-with-time" || (googleTranscribe && !turn.speakerId);
-			if (
-				showTime &&
-				turn.startSeconds !== undefined &&
-				turn.endSeconds !== undefined &&
-				turn.endSeconds >= turn.startSeconds
-			) {
-				const { startSeconds, endSeconds } = turn;
+			const canRenderTime = googleTranscribe
+				? hasValidUtteranceTimeRange(turn)
+				: (
+					turn.startSeconds !== undefined &&
+					turn.endSeconds !== undefined &&
+					turn.endSeconds >= turn.startSeconds
+				);
+			if (showTime && canRenderTime) {
+				const startSeconds = turn.startSeconds!;
+				const endSeconds = turn.endSeconds!;
 				const formattedTimeRange = meetingSense
 					? `${preciseTimestamp(startSeconds)}-${preciseTimestamp(endSeconds)}`
 					: formatSegmentTimeRange({ startSeconds, endSeconds });
 				localizedTimeRange =
 					copyLanguage === "en" ? ` (${formattedTimeRange})` : `（${formattedTimeRange}）`;
-			} else if (
-				googleTranscribe &&
-				showTime &&
-				turn.startSeconds !== undefined &&
-				turn.endSeconds === undefined
-			) {
-				const formattedStart = formatSegmentTimestamp(turn.startSeconds);
-				localizedTimeRange = copyLanguage === "en" ? ` (${formattedStart})` : `（${formattedStart}）`;
 			}
 			return `**${speakerLabel}${localizedTimeRange}**\n\n${meetingSense ? meetingSpeech(turn.text) : turn.text}`;
 		})
@@ -385,6 +380,21 @@ function renderTranscriptionBody(
 	return result.provider === "meetingsense" ? meetingSpeech(result.text.trim()) : result.text.trim();
 }
 
+function hasValidUtteranceTimeRange(
+	turn: Pick<TranscriptionUtterance, "startSeconds" | "endSeconds">
+): turn is { startSeconds: number; endSeconds: number } {
+	return (
+		typeof turn.startSeconds === "number" &&
+		Number.isFinite(turn.startSeconds) &&
+		turn.startSeconds >= 0 &&
+		typeof turn.endSeconds === "number" &&
+		Number.isFinite(turn.endSeconds) &&
+		turn.endSeconds >= turn.startSeconds
+	);
+}
+
+const GOOGLE_ANONYMOUS_SPEAKER_PATTERN = /^spk:[0-7]$/;
+
 function groupConsecutiveSpeakerUtterances(
 	utterances: TranscriptionUtterance[],
 	options: { preserveUnidentifiedSpeaker?: boolean } = {}
@@ -392,29 +402,59 @@ function groupConsecutiveSpeakerUtterances(
 	const turns: TranscriptionUtterance[] = [];
 	for (const utterance of utterances) {
 		const text = utterance.text.trim();
-		const speakerId = utterance.speakerId.trim();
-		if (!text || (!speakerId && !options.preserveUnidentifiedSpeaker)) {
+		const rawSpeakerId = utterance.speakerId.trim();
+		if (!options.preserveUnidentifiedSpeaker) {
+			if (!text || !rawSpeakerId) {
+				continue;
+			}
+			const previous = turns.at(-1);
+			const canGroupLocal = !previous?.localSpeaker && !utterance.localSpeaker
+				|| previous?.localSpeaker?.kind === "identified" && utterance.localSpeaker?.kind === "identified"
+					&& previous.localSpeaker.speakers[0] === utterance.localSpeaker.speakers[0]
+					&& (utterance.startSeconds ?? 0) - (previous.endSeconds ?? 0) <= 1.5;
+			if (previous?.speakerId === rawSpeakerId && canGroupLocal) {
+				previous.text = joinUtteranceText(previous.text, text);
+				previous.startSeconds ??= utterance.startSeconds;
+				if (utterance.endSeconds !== undefined) {
+					previous.endSeconds = utterance.endSeconds;
+				}
+				continue;
+			}
+			turns.push({ ...utterance, speakerId: rawSpeakerId, text });
 			continue;
 		}
 
+		const speakerId = rawSpeakerId && !GOOGLE_ANONYMOUS_SPEAKER_PATTERN.test(rawSpeakerId) ? "" : rawSpeakerId;
+		if (!text) {
+			continue;
+		}
+		const currentValidTime = hasValidUtteranceTimeRange(utterance);
+		const sanitizedTurn: TranscriptionUtterance = {
+			...utterance,
+			speakerId,
+			text,
+			startSeconds: currentValidTime ? utterance.startSeconds : undefined,
+			endSeconds: currentValidTime ? utterance.endSeconds : undefined
+		};
+
 		const previous = turns.at(-1);
-		const canGroupLocal = !previous?.localSpeaker && !utterance.localSpeaker
-			|| previous?.localSpeaker?.kind === "identified" && utterance.localSpeaker?.kind === "identified"
-				&& previous.localSpeaker.speakers[0] === utterance.localSpeaker.speakers[0]
-				&& (utterance.startSeconds ?? 0) - (previous.endSeconds ?? 0) <= 1.5;
-		const previousHasTime = previous?.startSeconds !== undefined || previous?.endSeconds !== undefined;
-		const currentHasTime = utterance.startSeconds !== undefined || utterance.endSeconds !== undefined;
-		const compatibleTiming = !options.preserveUnidentifiedSpeaker || previousHasTime === currentHasTime;
-		if (speakerId && previous?.speakerId === speakerId && canGroupLocal && compatibleTiming) {
+		const previousValidTime = previous ? hasValidUtteranceTimeRange(previous) : false;
+		const compatibleTiming =
+			previousValidTime === currentValidTime &&
+			(!previousValidTime || sanitizedTurn.startSeconds! >= previous!.startSeconds!);
+		if (speakerId && previous?.speakerId === speakerId && compatibleTiming) {
 			previous.text = joinUtteranceText(previous.text, text);
-			previous.startSeconds ??= utterance.startSeconds;
-			if (utterance.endSeconds !== undefined) {
-				previous.endSeconds = utterance.endSeconds;
+			if (currentValidTime) {
+				previous.startSeconds ??= sanitizedTurn.startSeconds;
+				previous.endSeconds =
+					previous.endSeconds !== undefined && Number.isFinite(previous.endSeconds)
+						? Math.max(previous.endSeconds, sanitizedTurn.endSeconds!)
+						: sanitizedTurn.endSeconds;
 			}
 			continue;
 		}
 
-		turns.push({ ...utterance, speakerId, text });
+		turns.push(sanitizedTurn);
 	}
 	return turns;
 }

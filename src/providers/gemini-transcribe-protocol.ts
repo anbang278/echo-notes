@@ -34,12 +34,20 @@ import {
 } from "./gemini-model-catalog";
 import {
 	formatGoogleTranscribeControlledErrorMessage,
+	formatGoogleTranscribeQualityWarnings,
 	getGoogleTranscribeControlledErrorMessage,
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
 	GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
+	mergeGoogleTranscribeQualitySummaries,
+	normalizeGoogleTranscribeBlockReason,
+	normalizeGoogleTranscribeFinishReason,
+	sanitizeGoogleTranscribeQualitySummary,
 	TranscriptionError,
+	type GoogleTranscribeControlledFinishReason,
 	type GoogleTranscribeErrorDetails,
 	type GoogleTranscribeFailureKind,
+	type GoogleTranscribeQualitySummary,
+	type GoogleTranscribeQualityWarningCode,
 	type TranscriptionErrorCode,
 	type TranscriptionSegment,
 	type TranscriptionUtterance,
@@ -92,6 +100,45 @@ const SEGMENT_CONTINUITY_TOLERANCE_SECONDS = 0.001;
 const SPEAKER_LABEL_PATTERN = /^spk:([0-7])$/;
 const DURATION_SECONDS_PATTERN = /^\d+(?:\.\d+)?s$/;
 const SAFE_TRACE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+const BLOCKED_FINISH_REASONS = new Set<GoogleTranscribeControlledFinishReason>([
+	"SAFETY",
+	"RECITATION",
+	"LANGUAGE",
+	"BLOCKLIST",
+	"PROHIBITED_CONTENT",
+	"SPII",
+	"IMAGE_SAFETY",
+	"IMAGE_PROHIBITED_CONTENT",
+	"IMAGE_RECITATION"
+]);
+
+const BENIGN_EMPTY_AUDIO_TRANSCRIPTION_KEYS = new Set<string>([
+	"text",
+	"speakerLabel",
+	"words",
+	"languageCode",
+	"confidence",
+	"channelTag",
+	"startOffset",
+	"endOffset"
+]);
+
+const BENIGN_EMPTY_PART_KEYS = new Set<string>([
+	"text",
+	"audioTranscription",
+	"thought",
+	"thoughtSignature"
+]);
+
+const BENIGN_WORD_METADATA_KEYS = new Set<string>([
+	"word",
+	"startOffset",
+	"endOffset",
+	"confidence",
+	"speakerLabel",
+	"speakerTag"
+]);
 
 /**
  * Google AI Studio 可确认直传的音频格式映射。
@@ -148,6 +195,7 @@ export interface GeminiParsedSegmentResult {
 	text: string;
 	utterances?: TranscriptionUtterance[];
 	qualityWarnings: string[];
+	googleQuality?: GoogleTranscribeQualitySummary;
 	traceId?: string;
 }
 
@@ -219,6 +267,13 @@ export function createGoogleErrorDetails(
 		...(overrides.retryAfterSeconds !== undefined ? { retryAfterSeconds: overrides.retryAfterSeconds } : {}),
 		...(overrides.retryWaitExceeded === true ? { retryWaitExceeded: true } : {}),
 		...(overrides.suggestedWaitSeconds !== undefined ? { suggestedWaitSeconds: overrides.suggestedWaitSeconds } : {}),
+		...(overrides.finishReason !== undefined ? { finishReason: overrides.finishReason } : {}),
+		...(overrides.blockReason !== undefined ? { blockReason: overrides.blockReason } : {}),
+		...(typeof overrides.candidateCount === "number" &&
+		Number.isInteger(overrides.candidateCount) &&
+		overrides.candidateCount >= 0
+			? { candidateCount: overrides.candidateCount }
+			: {}),
 		...(overrides.diagnosticSessionId !== undefined ? { diagnosticSessionId: overrides.diagnosticSessionId } : {})
 	};
 }
@@ -914,7 +969,11 @@ export function rebaseGeminiChunksAfterResumePrefix(
 	return combined;
 }
 
-/** 校验并裁剪断点前缀：仅保留从 0 开始连续、每段 <= 900s 且段内时间合法的前缀（兼容混合标签 speakerId: ""）。 */
+/**
+ * 校验并清理断点前缀：仅保留从 0 开始连续、每段 <= 900s 的合法前缀；
+ * 对段内异常可选元数据（坏时间/单侧缺失/越界/句起点回退/坏 words/非法说话人）安全剥离并补齐受控质量告警，
+ * 确保断点恢复绝不因局部坏元数据二次失败或重发已完成段，并完整保留已有受控 googleQuality。
+ */
 export function sanitizeGeminiResumeSegments(
 	segments: readonly TranscriptionSegment[] | undefined
 ): TranscriptionSegment[] {
@@ -933,19 +992,48 @@ export function sanitizeGeminiResumeSegments(
 			durationSeconds <= 0 ||
 			durationSeconds > GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS ||
 			Math.abs(segment.startSeconds - expectedStart) > SEGMENT_CONTINUITY_TOLERANCE_SECONDS ||
-			typeof segment.text !== "string"
+			typeof segment.text !== "string" ||
+			!segment.text.trim()
 		) {
 			break;
 		}
-		if (segment.utterances && !areSegmentUtterancesValid(segment.utterances, segment.startSeconds, segment.endSeconds)) {
-			break;
+
+		const existingQuality = sanitizeGoogleTranscribeQualitySummary(segment.googleQuality);
+		let cleanedUtterances: TranscriptionUtterance[] | undefined;
+		let repairedQuality: GoogleTranscribeQualitySummary | undefined;
+
+		if (segment.utterances !== undefined) {
+			const sanitized = sanitizeResumeSegmentUtterances(
+				segment.utterances,
+				segment.text,
+				segment.startSeconds,
+				segment.endSeconds
+			);
+			cleanedUtterances = sanitized.utterances;
+			repairedQuality = sanitized.quality;
 		}
+
+		const mergedQuality = mergeGoogleTranscribeQualitySummaries(
+			[existingQuality, repairedQuality],
+			1
+		);
+		const normalizedSegmentQuality = mergedQuality
+			? sanitizeGoogleTranscribeQualitySummary({
+				...mergedQuality,
+				affectedSegments: 1,
+				totalSegments: 1
+			})
+			: undefined;
+
 		validPrefix.push({
-			...segment,
-			utterances: segment.utterances?.map((utterance) => ({
-				...utterance,
-				words: utterance.words?.map((word) => ({ ...word }))
-			}))
+			index: segment.index,
+			total: segment.total,
+			startSeconds: segment.startSeconds,
+			endSeconds: segment.endSeconds,
+			text: segment.text,
+			...(segment.traceId !== undefined ? { traceId: segment.traceId } : {}),
+			...(cleanedUtterances ? { utterances: cleanedUtterances } : {}),
+			...(normalizedSegmentQuality ? { googleQuality: normalizedSegmentQuality } : {})
 		});
 		expectedStart = segment.endSeconds;
 	}
@@ -972,22 +1060,38 @@ export function parseGeminiGenerateContentResponse(
 	data: unknown,
 	options: ParseGeminiResponseOptions = {}
 ): GeminiParsedSegmentResult {
-	const buildInvalidResponseError = (traceId?: string): TranscriptionError =>
+	const confirmedHttpStatus =
+		typeof options.errorDetails?.httpStatus === "number" &&
+		Number.isInteger(options.errorDetails.httpStatus) &&
+		options.errorDetails.httpStatus >= 100 &&
+		options.errorDetails.httpStatus <= 599
+			? options.errorDetails.httpStatus
+			: undefined;
+
+	const buildInvalidResponseError = (
+		failureKind: GoogleTranscribeFailureKind,
+		traceId?: string,
+		extraDetails: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> = {}
+	): TranscriptionError =>
 		createControlledGoogleError(
 			"invalid_response",
 			traceId,
-			undefined,
+			confirmedHttpStatus,
 			false,
-			createGoogleErrorDetails("invalid_response", options.errorDetails)
+			createGoogleErrorDetails(failureKind, {
+				...options.errorDetails,
+				...(confirmedHttpStatus !== undefined ? { httpStatus: confirmedHttpStatus } : {}),
+				...extraDetails
+			})
 		);
 
 	const offsetSeconds = options.segmentOffsetSeconds ?? 0;
 	if (!Number.isFinite(offsetSeconds) || offsetSeconds < 0) {
-		throw buildInvalidResponseError(options.traceId);
+		throw buildInvalidResponseError("response_structure_invalid", options.traceId);
 	}
 
 	if (!isRecord(data) || data.error != null) {
-		throw buildInvalidResponseError(options.traceId);
+		throw buildInvalidResponseError("response_structure_invalid", options.traceId);
 	}
 
 	const responseTraceId = sanitizeTraceId(
@@ -996,23 +1100,53 @@ export function parseGeminiGenerateContentResponse(
 	);
 
 	if (isRecord(data.promptFeedback)) {
-		const blockReason = data.promptFeedback.blockReason;
-		if (typeof blockReason === "string" && blockReason.trim() && blockReason !== "BLOCK_REASON_UNSPECIFIED") {
-			throw buildInvalidResponseError(responseTraceId);
+		const blockReason = normalizeGoogleTranscribeBlockReason(data.promptFeedback.blockReason);
+		if (blockReason) {
+			throw buildInvalidResponseError("response_blocked", responseTraceId, { blockReason });
+		}
+		if (hasBlockedSafetyRating(data.promptFeedback.safetyRatings)) {
+			throw buildInvalidResponseError("response_blocked", responseTraceId, { blockReason: "SAFETY" });
 		}
 	}
 
-	if (!Array.isArray(data.candidates) || data.candidates.length !== 1) {
-		throw buildInvalidResponseError(responseTraceId);
+	if (!Array.isArray(data.candidates)) {
+		throw buildInvalidResponseError("response_structure_invalid", responseTraceId);
+	}
+	if (data.candidates.length !== 1) {
+		throw buildInvalidResponseError("response_structure_invalid", responseTraceId, {
+			candidateCount: data.candidates.length
+		});
 	}
 
 	const candidate: unknown = data.candidates[0];
-	if (!isRecord(candidate) || candidate.finishReason !== "STOP") {
-		throw buildInvalidResponseError(responseTraceId);
+	if (!isRecord(candidate)) {
+		throw buildInvalidResponseError("response_structure_invalid", responseTraceId, { candidateCount: 1 });
+	}
+	if (hasBlockedSafetyRating(candidate.safetyRatings)) {
+		throw buildInvalidResponseError("response_blocked", responseTraceId, {
+			finishReason: "SAFETY",
+			candidateCount: 1
+		});
+	}
+	if (candidate.finishReason !== "STOP") {
+		const finishReason = normalizeControlledFinishReason(candidate.finishReason);
+		const failureKind: GoogleTranscribeFailureKind =
+			finishReason === "MAX_TOKENS"
+				? "response_truncated"
+				: BLOCKED_FINISH_REASONS.has(finishReason)
+					? "response_blocked"
+					: "response_incomplete";
+		throw buildInvalidResponseError(failureKind, responseTraceId, {
+			finishReason,
+			candidateCount: 1
+		});
 	}
 
-	if (!isRecord(candidate.content) || !Array.isArray(candidate.content.parts) || candidate.content.parts.length === 0) {
-		throw buildInvalidResponseError(responseTraceId);
+	if (!isRecord(candidate.content) || !Array.isArray(candidate.content.parts)) {
+		throw buildInvalidResponseError("response_structure_invalid", responseTraceId, { candidateCount: 1 });
+	}
+	if (candidate.content.parts.length === 0) {
+		throw buildInvalidResponseError("response_empty", responseTraceId, { candidateCount: 1 });
 	}
 
 	const hardLocalLimit = GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS + durationTolerance(GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS);
@@ -1021,39 +1155,49 @@ export function parseGeminiGenerateContentResponse(
 		expectedDuration !== undefined && Number.isFinite(expectedDuration) && expectedDuration > 0
 			? Math.min(hardLocalLimit, expectedDuration + durationTolerance(expectedDuration))
 			: hardLocalLimit;
+	const roundedOffset = roundSeconds(offsetSeconds);
+	const minGlobalStart = roundedOffset < offsetSeconds ? roundSeconds(roundedOffset + 0.001) : roundedOffset;
+	const toGlobalSeconds = (localSeconds: number): number => {
+		const rounded = roundSeconds(localSeconds + offsetSeconds);
+		return rounded < offsetSeconds ? minGlobalStart : rounded;
+	};
 
 	interface ExtractedPart {
 		text: string;
 		speakerId: string;
 		speakerInvalid: boolean;
+		startLocal?: number;
+		endLocal?: number;
 		startSeconds?: number;
 		endSeconds?: number;
 		words?: TranscriptionWord[];
 		missingTimestamp: boolean;
+		degradedTimestamp: boolean;
 	}
 
 	const extractedParts: ExtractedPart[] = [];
-	let lastWordStart = 0;
-	let lastPartStart = 0;
 
 	for (const part of candidate.content.parts) {
 		if (!isRecord(part)) {
-			throw buildInvalidResponseError(responseTraceId);
+			throw buildInvalidResponseError("response_structure_invalid", responseTraceId, { candidateCount: 1 });
+		}
+		if (part.thought === true) {
+			throw buildInvalidResponseError("response_structure_invalid", responseTraceId, { candidateCount: 1 });
 		}
 
 		const audioTranscription = part.audioTranscription;
 		if (audioTranscription !== undefined && !isRecord(audioTranscription)) {
-			throw buildInvalidResponseError(responseTraceId);
+			throw buildInvalidResponseError("response_structure_invalid", responseTraceId, { candidateCount: 1 });
 		}
 
 		if (audioTranscription?.text !== undefined && typeof audioTranscription.text !== "string") {
-			throw buildInvalidResponseError(responseTraceId);
+			throw buildInvalidResponseError("response_structure_invalid", responseTraceId, { candidateCount: 1 });
 		}
 		if (part.text !== undefined && typeof part.text !== "string") {
-			throw buildInvalidResponseError(responseTraceId);
+			throw buildInvalidResponseError("response_structure_invalid", responseTraceId, { candidateCount: 1 });
 		}
 
-		// 逐 part 仅取 audioTranscription.text 或回落同 part.text 一次，严禁双取重复。
+		// 逐 part 仅取 audioTranscription.text 或回落同 part.text 一次，严禁双取重复或以 words 拼接猜测正文。
 		const rawAtText = typeof audioTranscription?.text === "string" ? audioTranscription.text : undefined;
 		const rawPartText = typeof part.text === "string" ? part.text : undefined;
 		const chosenText =
@@ -1062,84 +1206,126 @@ export function parseGeminiGenerateContentResponse(
 				: rawPartText ?? rawAtText ?? "";
 
 		if (chosenText.includes("\0")) {
-			throw buildInvalidResponseError(responseTraceId);
-		}
-
-		// 校验该 part 内的 words 与时间戳（即使文本为空，非法时间戳也必须拒绝）。
-		let parsedWords: TranscriptionWord[] | undefined;
-		let partStartLocal: number | undefined;
-		let partEndLocal: number | undefined;
-		let missingTimestamp = true;
-
-		if (audioTranscription && audioTranscription.words !== undefined) {
-			if (!Array.isArray(audioTranscription.words)) {
-				throw buildInvalidResponseError(responseTraceId);
-			}
-
-			const wordsList: TranscriptionWord[] = [];
-			for (const wordEntry of audioTranscription.words) {
-				if (!isRecord(wordEntry)) {
-					throw buildInvalidResponseError(responseTraceId);
-				}
-				if (wordEntry.word !== undefined && typeof wordEntry.word !== "string") {
-					throw buildInvalidResponseError(responseTraceId);
-				}
-
-				const hasStart = wordEntry.startOffset !== undefined;
-				const hasEnd = wordEntry.endOffset !== undefined;
-				if (hasStart !== hasEnd) {
-					throw buildInvalidResponseError(responseTraceId);
-				}
-
-				let wordStartGlobal: number | undefined;
-				let wordEndGlobal: number | undefined;
-				if (hasStart && hasEnd) {
-					const startLocal = parseGoogleDurationOffsetSeconds(wordEntry.startOffset);
-					const endLocal = parseGoogleDurationOffsetSeconds(wordEntry.endOffset);
-					if (
-						startLocal === null ||
-						endLocal === null ||
-						endLocal < startLocal ||
-						startLocal < lastWordStart ||
-						startLocal > localLimit ||
-						endLocal > localLimit
-					) {
-						throw buildInvalidResponseError(responseTraceId);
-					}
-					lastWordStart = startLocal;
-					partStartLocal = partStartLocal === undefined ? startLocal : Math.min(partStartLocal, startLocal);
-					partEndLocal = partEndLocal === undefined ? endLocal : Math.max(partEndLocal, endLocal);
-
-					// 仅在此处将段内局部秒值向全局时间偏移一次。
-					wordStartGlobal = roundSeconds(startLocal + offsetSeconds);
-					wordEndGlobal = roundSeconds(endLocal + offsetSeconds);
-				}
-
-				if (typeof wordEntry.word === "string" && wordEntry.word.length > 0) {
-					wordsList.push({
-						text: wordEntry.word,
-						...(wordStartGlobal !== undefined && wordEndGlobal !== undefined
-							? { startSeconds: wordStartGlobal, endSeconds: wordEndGlobal }
-							: {})
-					});
-				}
-			}
-
-			if (partStartLocal !== undefined && partEndLocal !== undefined) {
-				if (partStartLocal < lastPartStart || partEndLocal < partStartLocal || partEndLocal > localLimit) {
-					throw buildInvalidResponseError(responseTraceId);
-				}
-				lastPartStart = partStartLocal;
-				missingTimestamp = false;
-			}
-			if (wordsList.length > 0) {
-				parsedWords = wordsList;
-			}
+			throw buildInvalidResponseError("response_structure_invalid", responseTraceId, { candidateCount: 1 });
 		}
 
 		const trimmedText = chosenText.trim();
 		if (!trimmedText) {
+			// 若该 part 缺失可靠正文但包含 words 文字或其他不可解析载荷，必须整段拒绝；纯空 part 直接跳过且绝不污染下一句。
+			if (hasUnparseablePartTextContent(part, audioTranscription)) {
+				throw buildInvalidResponseError("response_structure_invalid", responseTraceId, { candidateCount: 1 });
+			}
 			continue;
+		}
+
+		// 逐 part 校验可选词级时间元数据：词级单调约束仅作用于本 part 内部，不跨 part 错杀多人插话重叠；
+		// 本 part 内任意词级时间异常均只剥离该 part 不可信时间与 words，保全正文与合规说话人。
+		let parsedWords: TranscriptionWord[] | undefined;
+		let partStartLocal: number | undefined;
+		let partEndLocal: number | undefined;
+		let missingTimestamp = false;
+		let degradedTimestamp = false;
+
+		if (!audioTranscription || audioTranscription.words === undefined) {
+			missingTimestamp = true;
+		} else if (!Array.isArray(audioTranscription.words)) {
+			degradedTimestamp = true;
+		} else if (audioTranscription.words.length === 0) {
+			missingTimestamp = true;
+		} else {
+			const wordsList: TranscriptionWord[] = [];
+			let partLastWordStart = 0;
+			let hasAnyTimestampInPart = false;
+			let hasMissingTimestampInPart = false;
+			let partWordInvalid = false;
+
+			for (const wordEntry of audioTranscription.words) {
+				if (!isRecord(wordEntry)) {
+					partWordInvalid = true;
+					break;
+				}
+				if (wordEntry.word !== undefined && typeof wordEntry.word !== "string") {
+					partWordInvalid = true;
+					break;
+				}
+
+				const hasStart = wordEntry.startOffset !== undefined;
+				const hasEnd = wordEntry.endOffset !== undefined;
+				if (!hasStart && !hasEnd) {
+					hasMissingTimestampInPart = true;
+					continue;
+				}
+				if (hasStart !== hasEnd) {
+					partWordInvalid = true;
+					break;
+				}
+
+				const startLocal = parseGoogleDurationOffsetSeconds(wordEntry.startOffset);
+				const endLocal = parseGoogleDurationOffsetSeconds(wordEntry.endOffset);
+				if (
+					startLocal === null ||
+					endLocal === null ||
+					endLocal < startLocal ||
+					startLocal < partLastWordStart ||
+					startLocal > localLimit ||
+					endLocal > localLimit
+				) {
+					partWordInvalid = true;
+					break;
+				}
+
+				// 仅在此处将段内局部秒值向全局时间偏移一次；亚毫秒段起点下舍入时上齐至 minGlobalStart，避免误杀合法 0s 时间戳。
+				const wordStartGlobal = toGlobalSeconds(startLocal);
+				const wordEndGlobal = toGlobalSeconds(endLocal);
+				if (
+					wordStartGlobal < offsetSeconds ||
+					wordEndGlobal < wordStartGlobal ||
+					wordEndGlobal > offsetSeconds + localLimit
+				) {
+					partWordInvalid = true;
+					break;
+				}
+
+				hasAnyTimestampInPart = true;
+				partLastWordStart = startLocal;
+				partStartLocal = partStartLocal === undefined ? startLocal : Math.min(partStartLocal, startLocal);
+				partEndLocal = partEndLocal === undefined ? endLocal : Math.max(partEndLocal, endLocal);
+
+				if (typeof wordEntry.word === "string" && wordEntry.word.length > 0) {
+					wordsList.push({
+						text: wordEntry.word,
+						startSeconds: wordStartGlobal,
+						endSeconds: wordEndGlobal
+					});
+				}
+			}
+
+			if (partWordInvalid || (hasMissingTimestampInPart && hasAnyTimestampInPart)) {
+				degradedTimestamp = true;
+				partStartLocal = undefined;
+				partEndLocal = undefined;
+				parsedWords = undefined;
+			} else if (!hasAnyTimestampInPart || partStartLocal === undefined || partEndLocal === undefined) {
+				missingTimestamp = true;
+				partStartLocal = undefined;
+				partEndLocal = undefined;
+				parsedWords = undefined;
+			} else {
+				const partStartGlobal = toGlobalSeconds(partStartLocal);
+				const partEndGlobal = toGlobalSeconds(partEndLocal);
+				if (
+					partStartGlobal < offsetSeconds ||
+					partEndGlobal < partStartGlobal ||
+					partEndGlobal > offsetSeconds + localLimit
+				) {
+					degradedTimestamp = true;
+					partStartLocal = undefined;
+					partEndLocal = undefined;
+					parsedWords = undefined;
+				} else {
+					parsedWords = wordsList.length > 0 ? wordsList : undefined;
+				}
+			}
 		}
 
 		// 校验发言人标签：仅接受匿名 spk:0 ~ spk:7（最多 8 位发言人），不杜撰、不接受人名或超范围编号。
@@ -1162,15 +1348,34 @@ export function parseGeminiGenerateContentResponse(
 			text: trimmedText,
 			speakerId,
 			speakerInvalid,
-			startSeconds: partStartLocal !== undefined ? roundSeconds(partStartLocal + offsetSeconds) : undefined,
-			endSeconds: partEndLocal !== undefined ? roundSeconds(partEndLocal + offsetSeconds) : undefined,
+			startLocal: partStartLocal,
+			endLocal: partEndLocal,
+			startSeconds: partStartLocal !== undefined ? toGlobalSeconds(partStartLocal) : undefined,
+			endSeconds: partEndLocal !== undefined ? toGlobalSeconds(partEndLocal) : undefined,
 			words: parsedWords,
-			missingTimestamp
+			missingTimestamp,
+			degradedTimestamp
 		});
 	}
 
 	if (extractedParts.length === 0) {
-		throw buildInvalidResponseError(responseTraceId);
+		throw buildInvalidResponseError("response_empty", responseTraceId, { candidateCount: 1 });
+	}
+
+	// 跨 part 句起点有序校验（LNDS）：允许句起点有序的跨说话人插话重叠，精准剥离真正句起点回退或孤立跳高错位句的时间元数据，绝不改变原文顺序。
+	const keptStartIndices = selectLongestNonDecreasingStartIndices(
+		extractedParts.map((part) => part.startLocal)
+	);
+	for (let index = 0; index < extractedParts.length; index += 1) {
+		const part = extractedParts[index];
+		if (part.startLocal !== undefined && !keptStartIndices.has(index)) {
+			part.startLocal = undefined;
+			part.endLocal = undefined;
+			part.startSeconds = undefined;
+			part.endSeconds = undefined;
+			part.words = undefined;
+			part.degradedTimestamp = true;
+		}
 	}
 
 	const fullText = extractedParts.reduce(
@@ -1178,52 +1383,79 @@ export function parseGeminiGenerateContentResponse(
 		""
 	);
 	if (!fullText.trim()) {
-		throw buildInvalidResponseError(responseTraceId);
+		throw buildInvalidResponseError("response_empty", responseTraceId, { candidateCount: 1 });
 	}
 
-	const qualityWarnings: string[] = [];
 	const partsWithSpeaker = extractedParts.filter((part) => part.speakerId !== "");
 	const uniqueSpeakers = new Set(partsWithSpeaker.map((part) => part.speakerId));
 	const hasAnySpeaker = uniqueSpeakers.size > 0 && uniqueSpeakers.size <= GOOGLE_TRANSCRIBE_MAX_SPEAKERS;
 	const hasAnyTimestamp = extractedParts.some(
 		(part) => part.startSeconds !== undefined && part.endSeconds !== undefined
 	);
-	const hasMissingSpeaker = extractedParts.some((part) => part.speakerId === "");
-	const hasInvalidSpeaker = extractedParts.some((part) => part.speakerInvalid);
-	const hasMissingTimestamp = extractedParts.some((part) => part.missingTimestamp);
+	const degradedTimestampCount = extractedParts.filter((part) => part.degradedTimestamp).length;
+	const missingTimestampParts = extractedParts.filter((part) => !part.degradedTimestamp && part.missingTimestamp).length;
+	const invalidSpeakerParts = extractedParts.filter((part) => part.speakerInvalid).length;
+	const unidentifiedSpeakerParts = extractedParts.filter((part) => part.speakerId === "").length;
+	const hasMissingSpeakerOnly = extractedParts.some((part) => part.speakerId === "" && !part.speakerInvalid);
 
-	// 完全没有任何发言人标记与时间戳时，降级为纯文本并提示，不杜撰任何标记。
+	const warningCodes: GoogleTranscribeQualityWarningCode[] = [];
+
+	// 完全没有任何发言人标记与有效时间戳时，降级为纯文本并提示，不杜撰任何标记。
 	if (!hasAnySpeaker && !hasAnyTimestamp) {
-		qualityWarnings.push(
-			hasInvalidSpeaker
-				? "发言人标记超出支持范围（最多 8 位匿名发言人），已保留完整转写正文，请对照录音核对。"
-				: "Google 未返回发言人或时间标记，已保留完整转写正文，请对照录音核对。"
-		);
+		if (degradedTimestampCount > 0) {
+			warningCodes.push("word_timestamps_degraded");
+		}
+		if (invalidSpeakerParts > 0) {
+			warningCodes.push("speaker_labels_invalid");
+		}
+		if (degradedTimestampCount === 0 && invalidSpeakerParts === 0) {
+			warningCodes.push("metadata_absent_plain_text");
+		} else if (missingTimestampParts > 0) {
+			warningCodes.push("word_timestamps_missing");
+		}
+		const googleQuality = sanitizeGoogleTranscribeQualitySummary({
+			warnings: warningCodes,
+			affectedSegments: 1,
+			totalSegments: 1,
+			...(degradedTimestampCount > 0 ? { degradedTimestampCount } : {}),
+			...(missingTimestampParts > 0 ? { missingTimestampParts } : {}),
+			...(unidentifiedSpeakerParts > 0 ? { unidentifiedSpeakerParts } : {})
+		});
 		return {
 			text: fullText,
 			utterances: undefined,
-			qualityWarnings,
+			qualityWarnings: formatGoogleTranscribeQualityWarnings(googleQuality, "zh"),
+			...(googleQuality ? { googleQuality } : {}),
 			traceId: responseTraceId
 		};
 	}
 
-	// 混合标签 / 半结构化：100% 保留所有非空片段及其各自有效时间；
+	// 混合标签 / 半结构化：100% 保留所有非空片段及其各自可靠时间；
 	// 缺标签或超范围片段置 speakerId: ""，由模板渲染为“说话人未识别”，绝不漏句、绝不丢失有效时间、绝不杜撰发言人编号。
-	if (hasInvalidSpeaker) {
-		qualityWarnings.push(
-			"部分发言人标记不完整或超出单段最多 8 位发言人范围，已保留完整转写正文与有效时间且未杜撰发言人，请对照录音核对。"
-		);
-	} else if (hasMissingSpeaker) {
-		qualityWarnings.push(
-			"部分转写片段缺少发言人标记，已保留全部正文与有效时间且未杜撰发言人，请对照录音核对。"
-		);
+	if (invalidSpeakerParts > 0) {
+		warningCodes.push("speaker_labels_invalid");
+	}
+	if (hasMissingSpeakerOnly) {
+		warningCodes.push("speaker_labels_missing");
+	}
+	if (degradedTimestampCount > 0) {
+		warningCodes.push("word_timestamps_degraded");
+	}
+	if (missingTimestampParts > 0) {
+		warningCodes.push("word_timestamps_missing");
 	}
 
-	if (hasMissingTimestamp) {
-		qualityWarnings.push(
-			"部分或全部片段缺少词级时间戳，已保留正文并跳过缺失时段的时间显示，请对照录音核对时间。"
-		);
-	}
+	const googleQuality =
+		warningCodes.length > 0
+			? sanitizeGoogleTranscribeQualitySummary({
+				warnings: warningCodes,
+				affectedSegments: 1,
+				totalSegments: 1,
+				...(degradedTimestampCount > 0 ? { degradedTimestampCount } : {}),
+				...(missingTimestampParts > 0 ? { missingTimestampParts } : {}),
+				...(unidentifiedSpeakerParts > 0 ? { unidentifiedSpeakerParts } : {})
+			})
+			: undefined;
 
 	const utterances: TranscriptionUtterance[] = extractedParts.map((part) => ({
 		speakerId: uniqueSpeakers.size <= GOOGLE_TRANSCRIBE_MAX_SPEAKERS ? part.speakerId : "",
@@ -1237,7 +1469,8 @@ export function parseGeminiGenerateContentResponse(
 	return {
 		text: fullText,
 		utterances,
-		qualityWarnings,
+		qualityWarnings: formatGoogleTranscribeQualityWarnings(googleQuality, "zh"),
+		...(googleQuality ? { googleQuality } : {}),
 		traceId: responseTraceId
 	};
 }
@@ -1547,36 +1780,394 @@ function writeAscii(view: DataView, offset: number, value: string): void {
 	}
 }
 
-function areSegmentUtterancesValid(
-	utterances: readonly TranscriptionUtterance[],
-	segmentStartSeconds: number,
-	segmentEndSeconds: number
+function normalizeControlledFinishReason(value: unknown): GoogleTranscribeControlledFinishReason {
+	return normalizeGoogleTranscribeFinishReason(value) ?? "MISSING";
+}
+
+function hasBlockedSafetyRating(value: unknown): boolean {
+	if (!Array.isArray(value)) {
+		return false;
+	}
+	return value.some((entry) => isRecord(entry) && entry.blocked === true);
+}
+
+function doesUtterancesCoverSegmentText(
+	utterances: readonly { text: string }[],
+	segmentText: string
 ): boolean {
-	const tolerance = durationTolerance(segmentEndSeconds - segmentStartSeconds);
-	let lastStart = segmentStartSeconds - SEGMENT_CONTINUITY_TOLERANCE_SECONDS;
-	for (const utterance of utterances) {
-		if (!utterance.text.trim()) {
+	const joined = utterances.reduce(
+		(accumulated, item) => joinSpeechFragments(accumulated, item.text.trim()),
+		""
+	);
+	const trimmedSegment = segmentText.trim();
+	if (joined.trim() === trimmedSegment) {
+		return true;
+	}
+	const stripWhitespace = (value: string): string => value.replace(/\s+/g, "");
+	return stripWhitespace(joined) === stripWhitespace(trimmedSegment);
+}
+
+function containsNonWhitespaceText(value: unknown, depth = 0): boolean {
+	if (depth > 4 || value === null || value === undefined) {
+		return false;
+	}
+	if (typeof value === "string") {
+		return value.trim().length > 0;
+	}
+	if (Array.isArray(value)) {
+		return value.some((entry) => containsNonWhitespaceText(entry, depth + 1));
+	}
+	if (isRecord(value)) {
+		return Object.values(value).some((entry) => containsNonWhitespaceText(entry, depth + 1));
+	}
+	return false;
+}
+
+/**
+ * 识别缺失标准正文（audioTranscription.text / part.text 为空）却携带文字或其他不可解析载荷的 part，
+ * 防止静默丢句，也绝不以 words 拼接猜测缺失正文。
+ */
+function hasUnparseablePartTextContent(
+	part: Record<string, unknown>,
+	audioTranscription: Record<string, unknown> | undefined
+): boolean {
+	if (audioTranscription) {
+		const rawWords = audioTranscription.words;
+		if (rawWords !== undefined) {
+			if (!Array.isArray(rawWords)) {
+				if (containsNonWhitespaceText(rawWords)) {
+					return true;
+				}
+			} else {
+				for (const entry of rawWords) {
+					if (typeof entry === "string" && entry.trim().length > 0) {
+						return true;
+					}
+					if (isRecord(entry)) {
+						if (typeof entry.word === "string" && entry.word.trim().length > 0) {
+							return true;
+						}
+						if (typeof entry.text === "string" && entry.text.trim().length > 0) {
+							return true;
+						}
+						for (const [key, val] of Object.entries(entry)) {
+							if (!BENIGN_WORD_METADATA_KEYS.has(key) && containsNonWhitespaceText(val)) {
+								return true;
+							}
+						}
+					}
+				}
+			}
+		}
+
+		for (const [key, val] of Object.entries(audioTranscription)) {
+			if (!BENIGN_EMPTY_AUDIO_TRANSCRIPTION_KEYS.has(key) && containsNonWhitespaceText(val)) {
+				return true;
+			}
+		}
+	}
+
+	for (const [key, val] of Object.entries(part)) {
+		if (!BENIGN_EMPTY_PART_KEYS.has(key) && containsNonWhitespaceText(val)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/**
+ * 在保留原文顺序的前提下，选出最长非递减句起点子序列（LNDS）。
+ * 平局优先保留先出现的起点，允许句起点有序的跨说话人插话重叠，精准识别并剥离句起点回退或孤立跳高异常。
+ */
+function selectLongestNonDecreasingStartIndices(
+	starts: readonly (number | undefined)[]
+): Set<number> {
+	const timedIndices: number[] = [];
+	for (let index = 0; index < starts.length; index += 1) {
+		if (starts[index] !== undefined) {
+			timedIndices.push(index);
+		}
+	}
+	if (timedIndices.length <= 1) {
+		return new Set<number>(timedIndices);
+	}
+
+	let alreadyOrdered = true;
+	for (let index = 1; index < timedIndices.length; index += 1) {
+		if (starts[timedIndices[index]]! < starts[timedIndices[index - 1]]!) {
+			alreadyOrdered = false;
+			break;
+		}
+	}
+	if (alreadyOrdered) {
+		return new Set<number>(timedIndices);
+	}
+
+	const count = timedIndices.length;
+	const dp = new Array<number>(count).fill(1);
+	const prev = new Array<number>(count).fill(-1);
+
+	let bestLength = 1;
+	let bestEnd = 0;
+
+	for (let current = 0; current < count; current += 1) {
+		const currentStart = starts[timedIndices[current]]!;
+		for (let earlier = 0; earlier < current; earlier += 1) {
+			const earlierStart = starts[timedIndices[earlier]]!;
+			if (currentStart >= earlierStart && dp[earlier] + 1 > dp[current]) {
+				dp[current] = dp[earlier] + 1;
+				prev[current] = earlier;
+			}
+		}
+		if (dp[current] > bestLength) {
+			bestLength = dp[current];
+			bestEnd = current;
+		}
+	}
+
+	const kept = new Set<number>();
+	for (let cursor = bestEnd; cursor !== -1; cursor = prev[cursor]) {
+		kept.add(timedIndices[cursor]);
+	}
+	return kept;
+}
+
+function areResumeUtteranceWordsValid(
+	words: unknown,
+	utteranceStart: number,
+	utteranceEnd: number,
+	minBound: number,
+	maxBound: number
+): words is readonly TranscriptionWord[] {
+	if (!Array.isArray(words)) {
+		return false;
+	}
+	let lastWordStart = minBound;
+	for (const word of words as readonly unknown[]) {
+		if (!isRecord(word) || typeof word.text !== "string") {
 			return false;
 		}
-		if (utterance.speakerId.trim() && !SPEAKER_LABEL_PATTERN.test(utterance.speakerId.trim())) {
+		const hasStart = word.startSeconds !== undefined;
+		const hasEnd = word.endSeconds !== undefined;
+		if (hasStart !== hasEnd) {
 			return false;
 		}
-		if (utterance.startSeconds !== undefined || utterance.endSeconds !== undefined) {
+		if (hasStart && hasEnd) {
 			if (
-				utterance.startSeconds === undefined ||
-				utterance.endSeconds === undefined ||
-				!Number.isFinite(utterance.startSeconds) ||
-				!Number.isFinite(utterance.endSeconds) ||
-				utterance.startSeconds < lastStart ||
-				utterance.endSeconds < utterance.startSeconds ||
-				utterance.endSeconds > segmentEndSeconds + tolerance
+				typeof word.startSeconds !== "number" ||
+				typeof word.endSeconds !== "number" ||
+				!Number.isFinite(word.startSeconds) ||
+				!Number.isFinite(word.endSeconds) ||
+				word.startSeconds < minBound ||
+				word.startSeconds < lastWordStart ||
+				word.endSeconds < word.startSeconds ||
+				word.endSeconds > maxBound ||
+				word.startSeconds < utteranceStart ||
+				word.endSeconds > utteranceEnd
 			) {
 				return false;
 			}
-			lastStart = utterance.startSeconds;
+			lastWordStart = word.startSeconds;
 		}
 	}
 	return true;
+}
+
+function sanitizeResumeSegmentUtterances(
+	rawUtterances: readonly TranscriptionUtterance[],
+	segmentText: string,
+	segmentStartSeconds: number,
+	segmentEndSeconds: number
+): { utterances?: TranscriptionUtterance[]; quality?: GoogleTranscribeQualitySummary } {
+	if (!Array.isArray(rawUtterances) || rawUtterances.length === 0) {
+		return { utterances: undefined, quality: undefined };
+	}
+
+	const tolerance = durationTolerance(segmentEndSeconds - segmentStartSeconds);
+	const minBound = Math.max(0, segmentStartSeconds - SEGMENT_CONTINUITY_TOLERANCE_SECONDS);
+	const maxBound = segmentEndSeconds + tolerance;
+
+	interface CleanedResumeUtterance {
+		speakerId: string;
+		text: string;
+		startSeconds?: number;
+		endSeconds?: number;
+		words?: TranscriptionWord[];
+	}
+
+	const cleaned: CleanedResumeUtterance[] = [];
+	let degradedTimestampCount = 0;
+	let invalidSpeakerCount = 0;
+	let unidentifiedSpeakerParts = 0;
+
+	for (const utterance of rawUtterances) {
+		if (!isRecord(utterance) || typeof utterance.text !== "string" || !utterance.text.trim()) {
+			// 若任一 utterance 缺失正文，整组回退为纯文本（由 segment.text 完整保全正文），绝不丢失正文或崩溃。
+			return {
+				utterances: undefined,
+				quality: sanitizeGoogleTranscribeQualitySummary({
+					warnings: ["metadata_absent_plain_text"],
+					affectedSegments: 1,
+					totalSegments: 1
+				})
+			};
+		}
+
+		let speakerId = "";
+		if (typeof utterance.speakerId === "string") {
+			const trimmedSpeaker = utterance.speakerId.trim();
+			if (trimmedSpeaker) {
+				if (SPEAKER_LABEL_PATTERN.test(trimmedSpeaker)) {
+					speakerId = trimmedSpeaker;
+				} else {
+					invalidSpeakerCount += 1;
+				}
+			}
+		} else {
+			invalidSpeakerCount += 1;
+		}
+		if (!speakerId) {
+			unidentifiedSpeakerParts += 1;
+		}
+
+		const hasStart = utterance.startSeconds !== undefined;
+		const hasEnd = utterance.endSeconds !== undefined;
+		const hasWords = utterance.words !== undefined;
+		let startSeconds: number | undefined;
+		let endSeconds: number | undefined;
+		let words: TranscriptionWord[] | undefined;
+		let timingDegraded = false;
+
+		if (hasStart || hasEnd) {
+			if (
+				typeof utterance.startSeconds === "number" &&
+				typeof utterance.endSeconds === "number" &&
+				Number.isFinite(utterance.startSeconds) &&
+				Number.isFinite(utterance.endSeconds) &&
+				utterance.startSeconds >= minBound &&
+				utterance.endSeconds >= utterance.startSeconds &&
+				utterance.endSeconds <= maxBound
+			) {
+				if (hasWords) {
+					const candidateWords: unknown = utterance.words;
+					if (
+						areResumeUtteranceWordsValid(
+							candidateWords,
+							utterance.startSeconds,
+							utterance.endSeconds,
+							minBound,
+							maxBound
+						)
+					) {
+						startSeconds = utterance.startSeconds;
+						endSeconds = utterance.endSeconds;
+						words = candidateWords.map((word): TranscriptionWord => ({
+							text: word.text,
+							...(word.startSeconds !== undefined && word.endSeconds !== undefined
+								? { startSeconds: word.startSeconds, endSeconds: word.endSeconds }
+								: {})
+						}));
+					} else {
+						timingDegraded = true;
+					}
+				} else {
+					startSeconds = utterance.startSeconds;
+					endSeconds = utterance.endSeconds;
+				}
+			} else {
+				timingDegraded = true;
+			}
+		} else if (hasWords) {
+			// 无句级时间但存在异常 words 时直接剥离并告警，防止脏 words 透传
+			if (!Array.isArray(utterance.words) || utterance.words.length > 0) {
+				timingDegraded = true;
+			}
+		}
+
+		if (timingDegraded) {
+			degradedTimestampCount += 1;
+		}
+
+		cleaned.push({
+			speakerId,
+			text: utterance.text,
+			...(startSeconds !== undefined && endSeconds !== undefined ? { startSeconds, endSeconds } : {}),
+			...(words ? { words } : {})
+		});
+	}
+
+	if (!doesUtterancesCoverSegmentText(cleaned, segmentText)) {
+		// 断点 utterances 缺失或篡改了 segment.text 中的句子：回退为纯文本（由 segment.text 完整保留正文），避免模板仅渲染残缺 utterances 导致漏字。
+		const fallbackWarnings: GoogleTranscribeQualityWarningCode[] = ["metadata_absent_plain_text"];
+		if (degradedTimestampCount > 0) {
+			fallbackWarnings.push("word_timestamps_degraded");
+		}
+		if (invalidSpeakerCount > 0) {
+			fallbackWarnings.push("speaker_labels_invalid");
+		}
+		return {
+			utterances: undefined,
+			quality: sanitizeGoogleTranscribeQualitySummary({
+				warnings: fallbackWarnings,
+				affectedSegments: 1,
+				totalSegments: 1,
+				...(degradedTimestampCount > 0 ? { degradedTimestampCount } : {}),
+				...(unidentifiedSpeakerParts > 0 ? { unidentifiedSpeakerParts } : {})
+			})
+		};
+	}
+
+	const keptStarts = selectLongestNonDecreasingStartIndices(
+		cleaned.map((item) => item.startSeconds)
+	);
+	for (let index = 0; index < cleaned.length; index += 1) {
+		const item = cleaned[index];
+		if (item.startSeconds !== undefined && !keptStarts.has(index)) {
+			item.startSeconds = undefined;
+			item.endSeconds = undefined;
+			item.words = undefined;
+			degradedTimestampCount += 1;
+		}
+	}
+
+	const hasAnySpeaker = cleaned.some((item) => item.speakerId !== "");
+	const hasAnyTimestamp = cleaned.some((item) => item.startSeconds !== undefined && item.endSeconds !== undefined);
+
+	const warningCodes: GoogleTranscribeQualityWarningCode[] = [];
+	if (degradedTimestampCount > 0) {
+		warningCodes.push("word_timestamps_degraded");
+	}
+	if (invalidSpeakerCount > 0) {
+		warningCodes.push("speaker_labels_invalid");
+	}
+
+	const quality =
+		warningCodes.length > 0
+			? sanitizeGoogleTranscribeQualitySummary({
+				warnings: warningCodes,
+				affectedSegments: 1,
+				totalSegments: 1,
+				...(degradedTimestampCount > 0 ? { degradedTimestampCount } : {}),
+				...(unidentifiedSpeakerParts > 0 ? { unidentifiedSpeakerParts } : {})
+			})
+			: undefined;
+
+	if (!hasAnySpeaker && !hasAnyTimestamp) {
+		return { utterances: undefined, quality };
+	}
+
+	return {
+		utterances: cleaned.map((item) => ({
+			speakerId: item.speakerId,
+			text: item.text,
+			...(item.startSeconds !== undefined && item.endSeconds !== undefined
+				? { startSeconds: item.startSeconds, endSeconds: item.endSeconds }
+				: {}),
+			...(item.words ? { words: item.words } : {})
+		})),
+		quality
+	};
 }
 
 function joinSpeechFragments(left: string, right: string): string {

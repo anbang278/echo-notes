@@ -12,6 +12,7 @@ import {
 } from "./task-center-store";
 import {
 	filterTaskCenterTasks,
+	formatGoogleTaskQualityGuidance,
 	formatGoogleTaskTechnicalDetails,
 	formatTranscriptBacklink,
 	formatTaskDetailsForClipboard,
@@ -20,6 +21,7 @@ import {
 	getTaskNextStep,
 	getTaskPathDisplayName,
 	resolveGoogleTaskFailureDetails,
+	resolveGoogleTaskQualitySummary,
 	type TaskCenterSection
 } from "./task-center-copy";
 
@@ -271,15 +273,24 @@ export class EchoNotesTaskCenterView extends ItemView {
 	private renderTask(containerEl: HTMLElement, task: EchoNotesTask): void {
 		const copyLanguage = this.plugin.settings.copyLanguage ?? "zh";
 		const englishGoogle = task.provider === "google-transcribe" && copyLanguage === "en";
-		const boundSession =
+		const needsBoundDiagnosticSession =
 			task.provider === "google-transcribe" &&
 			task.status === "failed" &&
-			!task.googleFailure &&
-			Boolean(task.diagnosticSessionId)
-				? this.plugin.getDiagnosticSessionById(task.diagnosticSessionId)
-				: undefined;
-		const resolvedGoogleFailure = task.provider === "google-transcribe"
+			Boolean(task.diagnosticSessionId) &&
+			(
+				!task.googleFailure ||
+				(task.googleFailure.failureKind === "invalid_response" &&
+					task.googleFailure.httpStatus === undefined &&
+					Boolean(task.traceId?.trim()))
+			);
+		const boundSession = needsBoundDiagnosticSession
+			? this.plugin.getDiagnosticSessionById(task.diagnosticSessionId)
+			: undefined;
+		const resolvedGoogleFailure = task.provider === "google-transcribe" && task.status !== "success"
 			? resolveGoogleTaskFailureDetails(task, boundSession)
+			: undefined;
+		const resolvedGoogleQuality = task.provider === "google-transcribe"
+			? resolveGoogleTaskQualitySummary(task)
 			: undefined;
 
 		const taskEl = containerEl.createDiv({ cls: `echo-notes-task-card is-${task.status}` });
@@ -295,9 +306,13 @@ export class EchoNotesTaskCenterView extends ItemView {
 		const stageText =
 			englishGoogle && task.stage === "转写失败"
 				? "Transcription failed"
-				: englishGoogle && task.stage === "已取消 Google 转写"
-					? "Google transcription cancelled"
-					: task.stage;
+				: englishGoogle && task.stage === "转写完成"
+					? "Transcription complete"
+					: englishGoogle && task.stage === "已取消 Google 转写"
+						? "Google transcription cancelled"
+						: englishGoogle && task.stage === "配置或来源已变化，已中止 Google 转写"
+							? "Settings or source changed; Google transcription aborted"
+							: task.stage;
 		mainEl.createDiv({ cls: "echo-notes-task-title", text: task.title });
 		mainEl.createDiv({ cls: "echo-notes-task-stage", text: stageText });
 		const nextStepPrefix = englishGoogle ? "Next step: " : "下一步：";
@@ -343,7 +358,11 @@ export class EchoNotesTaskCenterView extends ItemView {
 			this.renderMeta(metaEl, "百炼任务", `${task.remoteTask.status} · ${task.remoteTask.taskId}`, true);
 		}
 
-		if (task.error || resolvedGoogleFailure) {
+		const shouldRenderErrorBox = task.provider === "google-transcribe"
+			? task.status !== "success" && Boolean(task.error || resolvedGoogleFailure)
+			: Boolean(task.error);
+
+		if (shouldRenderErrorBox) {
 			const guidance = getTaskFailureGuidance(task.kind, task.error ?? "", {
 				task,
 				boundDiagnosticSession: boundSession,
@@ -365,6 +384,24 @@ export class EchoNotesTaskCenterView extends ItemView {
 					? formatGoogleTaskTechnicalDetails(task, boundSession, copyLanguage)
 					: (task.error ?? "")
 			});
+		}
+
+		if (task.provider === "google-transcribe" && task.status === "success" && resolvedGoogleQuality) {
+			const qualityGuidance = formatGoogleTaskQualityGuidance(task, copyLanguage);
+			if (qualityGuidance) {
+				const qualityEl = mainEl.createDiv({ cls: "echo-notes-task-quality" });
+				qualityEl.createDiv({
+					cls: "echo-notes-task-quality-title",
+					text: qualityGuidance.title
+				});
+				qualityEl.createDiv({
+					cls: "echo-notes-task-quality-summary",
+					text: qualityGuidance.summary
+				});
+				const details = qualityEl.createEl("details", { cls: "echo-notes-task-quality-details" });
+				details.createEl("summary", { text: englishGoogle ? "Technical details" : "技术详情" });
+				details.createEl("pre", { text: qualityGuidance.technicalDetails });
+			}
 		}
 
 		const actionsEl = taskEl.createDiv({ cls: "echo-notes-task-card-actions" });

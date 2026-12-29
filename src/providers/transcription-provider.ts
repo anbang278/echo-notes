@@ -3,28 +3,48 @@ import type { DiagnosticSink } from "../diagnostics/diagnostic-types";
 import { getSanitizedErrorMessage, sanitizeSensitiveText } from "../security/redaction";
 import {
 	formatGoogleTranscribeControlledErrorMessage,
+	formatGoogleTranscribeQualityWarning,
+	formatGoogleTranscribeQualityWarnings,
 	getGoogleTranscribeControlledErrorMessage,
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
 	GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
 	inferGoogleFailureKindFromCode,
 	isControlledGoogleTranscribeErrorMessage,
+	mergeGoogleTranscribeQualitySummaries,
+	normalizeGoogleTranscribeBlockReason,
+	normalizeGoogleTranscribeFinishReason,
 	resolveGoogleSegmentRangeText,
 	sanitizeGoogleTranscribeErrorDetails,
+	sanitizeGoogleTranscribeQualitySummary,
+	type GoogleTranscribeControlledBlockReason,
+	type GoogleTranscribeControlledFinishReason,
 	type GoogleTranscribeErrorDetails,
-	type GoogleTranscribeFailureKind
+	type GoogleTranscribeFailureKind,
+	type GoogleTranscribeQualitySummary,
+	type GoogleTranscribeQualityWarningCode
 } from "./gemini-transcribe-errors";
 
 export {
 	formatGoogleTranscribeControlledErrorMessage,
+	formatGoogleTranscribeQualityWarning,
+	formatGoogleTranscribeQualityWarnings,
 	getGoogleTranscribeControlledErrorMessage,
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
 	GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
 	inferGoogleFailureKindFromCode,
 	isControlledGoogleTranscribeErrorMessage,
+	mergeGoogleTranscribeQualitySummaries,
+	normalizeGoogleTranscribeBlockReason,
+	normalizeGoogleTranscribeFinishReason,
 	resolveGoogleSegmentRangeText,
 	sanitizeGoogleTranscribeErrorDetails,
+	sanitizeGoogleTranscribeQualitySummary,
+	type GoogleTranscribeControlledBlockReason,
+	type GoogleTranscribeControlledFinishReason,
 	type GoogleTranscribeErrorDetails,
-	type GoogleTranscribeFailureKind
+	type GoogleTranscribeFailureKind,
+	type GoogleTranscribeQualitySummary,
+	type GoogleTranscribeQualityWarningCode
 };
 
 export interface TranscriptionSegmentRange {
@@ -38,6 +58,8 @@ export interface TranscriptionSegment extends TranscriptionSegmentRange {
 	text: string;
 	traceId?: string;
 	utterances?: TranscriptionUtterance[];
+	/** Strictly sanitized controlled quality warning summary persisted with Google checkpoints. */
+	googleQuality?: GoogleTranscribeQualitySummary;
 }
 
 export type LocalSpeakerNumber = 1 | 2 | 3 | 4;
@@ -254,6 +276,8 @@ export interface TranscriptionInput {
 
 export interface TranscriptionResult {
 	qualityWarnings?: string[];
+	/** Strictly sanitized controlled quality warning summary for Google transcription. */
+	googleQuality?: GoogleTranscribeQualitySummary;
 	localTask?: LocalTranscriptionTaskResume;
 	text: string;
 	provider: string;

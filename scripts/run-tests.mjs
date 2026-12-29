@@ -40,6 +40,7 @@ for (const [name, fixture] of [
 	["gemini-provider-tests", "openai-official-obsidian"],
 	["gemini-long-audio-verification", "openai-official-obsidian"],
 	["gemini-settings-tests", "transcript-obsidian"],
+	["gemini-feedback-tests", "gemini-guard-obsidian"],
 	["gemini-guard-tests", "gemini-guard-obsidian"],
 	["opencode-go-analysis-tests", "openai-official-obsidian"],
 	["opencode-go-integration-tests", "gemini-guard-obsidian"]

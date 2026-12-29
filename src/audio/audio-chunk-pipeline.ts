@@ -1,8 +1,10 @@
-import type {
-	TranscriptionProgress,
-	TranscriptionSegment,
-	TranscriptionSegmentRange,
-	TranscriptionUtterance
+import {
+	sanitizeGoogleTranscribeQualitySummary,
+	type GoogleTranscribeQualitySummary,
+	type TranscriptionProgress,
+	type TranscriptionSegment,
+	type TranscriptionSegmentRange,
+	type TranscriptionUtterance
 } from "../providers/transcription-provider";
 
 export interface AudioChunk extends TranscriptionSegmentRange {
@@ -14,6 +16,7 @@ export interface AudioChunkTranscriptionResult<RawResponse = unknown> {
 	text: string;
 	traceId?: string;
 	utterances?: TranscriptionUtterance[];
+	googleQuality?: GoogleTranscribeQualitySummary;
 	raw: RawResponse;
 }
 
@@ -80,6 +83,7 @@ export async function runAudioChunkPipeline<Chunk extends AudioChunk, RawRespons
 					releaseAudioChunkBuffer(chunk);
 				}
 			}
+			const googleQuality = sanitizeGoogleTranscribeQualitySummary(result.googleQuality);
 			const segment: TranscriptionSegment = {
 				index: chunk.index,
 				total: chunk.total,
@@ -87,7 +91,8 @@ export async function runAudioChunkPipeline<Chunk extends AudioChunk, RawRespons
 				endSeconds: chunk.endSeconds,
 				text: result.text,
 				traceId: result.traceId,
-				utterances: result.utterances
+				utterances: result.utterances,
+				...(googleQuality ? { googleQuality } : {})
 			};
 			completedSegments.push(segment);
 			rawSegments.push(result.raw);
@@ -305,7 +310,7 @@ function cloneAndNormalizeCompletedSegments(
 	total: number
 ): TranscriptionSegment[] {
 	return segments.map((segment, index) => ({
-		...segment,
+		...cloneSegment(segment),
 		index: index + 1,
 		total
 	}));
@@ -437,9 +442,12 @@ function cloneSegments(segments: readonly TranscriptionSegment[]): Transcription
 }
 
 function cloneSegment(segment: TranscriptionSegment): TranscriptionSegment {
+	const { googleQuality: rawGoogleQuality, ...rest } = segment;
+	const googleQuality = sanitizeGoogleTranscribeQualitySummary(rawGoogleQuality);
 	return {
-		...segment,
-		utterances: segment.utterances?.map((utterance) => ({ ...utterance }))
+		...rest,
+		utterances: segment.utterances?.map((utterance) => ({ ...utterance })),
+		...(googleQuality ? { googleQuality } : {})
 	};
 }
 
