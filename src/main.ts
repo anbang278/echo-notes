@@ -248,6 +248,7 @@ import {
 	groupAnalysisTemplatesByCategory,
 	isRemovedAnalysisProviderId,
 	normalizeEchoNotesSettings,
+	requiresOpenCodeGoModelReselection,
 	type AnalysisTemplateConfig,
 	type EchoNotesHotkeySetting,
 	type EchoNotesSettings,
@@ -5483,12 +5484,48 @@ export default class EchoNotesPlugin extends Plugin {
 					await transcriptService.saveProofreadingSession(transcriptFile, session);
 				}
 				if (auxiliaryResult && options.templateIds?.length !== 0 && this.getAnalysisApiKey().trim()) {
-					try {
-						const textProvider = createAnalysisProvider(this.settings, this.getAnalysisApiKey());
-						session = { ...session, issues: await requestIndependentProofreading({ provider: textProvider, primary: result.text, auxiliary: auxiliaryResult.text, copyLanguage: this.settings.copyLanguage }) };
-						await transcriptService.saveProofreadingSession(transcriptFile, session);
-					} catch (error) {
-						this.diagnostics.record(diagnostic.id, "lifecycle", "dual-model-proofreading-skipped", { error: getErrorMessage(error) });
+					const proofreadingSettings = { ...this.settings };
+					const proofreadingApiKey = this.getAnalysisApiKey();
+					if (proofreadingSettings.analysisProvider === "opencode-go") {
+						if (!requiresOpenCodeGoModelReselection(proofreadingSettings)) {
+							const proofreadingDiagnostics = diagnoseAnalysisProviderSettings(
+								proofreadingSettings,
+								proofreadingApiKey
+							);
+							if (proofreadingDiagnostics.canAttemptAnalysis) {
+								try {
+									const textProvider = createAnalysisProvider(proofreadingSettings, proofreadingApiKey);
+									const primaryDraft = proofreadingSettings.redactTranscriptBeforeAnalysis
+										? redactAnalysisInputText(result.text)
+										: result.text;
+									const auxiliaryDraft = proofreadingSettings.redactTranscriptBeforeAnalysis
+										? redactAnalysisInputText(auxiliaryResult.text)
+										: auxiliaryResult.text;
+									session = {
+										...session,
+										issues: await requestIndependentProofreading({
+											provider: textProvider,
+											primary: primaryDraft,
+											auxiliary: auxiliaryDraft,
+											copyLanguage: proofreadingSettings.copyLanguage
+										})
+									};
+									await transcriptService.saveProofreadingSession(transcriptFile, session);
+								} catch (error) {
+									this.diagnostics.record(diagnostic.id, "lifecycle", "dual-model-proofreading-skipped", {
+										error: readableFailure(getSanitizedErrorMessage(error), true)
+									});
+								}
+							}
+						}
+					} else {
+						try {
+							const textProvider = createAnalysisProvider(proofreadingSettings, proofreadingApiKey);
+							session = { ...session, issues: await requestIndependentProofreading({ provider: textProvider, primary: result.text, auxiliary: auxiliaryResult.text, copyLanguage: proofreadingSettings.copyLanguage }) };
+							await transcriptService.saveProofreadingSession(transcriptFile, session);
+						} catch (error) {
+							this.diagnostics.record(diagnostic.id, "lifecycle", "dual-model-proofreading-skipped", { error: getErrorMessage(error) });
+						}
 					}
 				}
 			} else {
@@ -6004,6 +6041,12 @@ export default class EchoNotesPlugin extends Plugin {
 		if (missing.length) await this.runAnalysisBatch(file, missing, chain);
 	}
 
+	private getOpenCodeGoInvalidModelNotice(): string {
+		return this.settings.copyLanguage === "en"
+			? "The selected OpenCode Go analysis model is unavailable or invalid. Please re-select a valid model in Echo Notes settings."
+			: "OpenCode Go 当前分析模型已下线或无效，请先在 Echo Notes 设置中重新选择有效模型。";
+	}
+
 	private async runAnalysisBatch(
 		transcriptFile: TFile,
 		templates: AnalysisTemplateConfig[],
@@ -6011,6 +6054,11 @@ export default class EchoNotesPlugin extends Plugin {
 		retryOfSessionId?: string,
 		extractMemory = true
 	): Promise<void> {
+		if (this.unloading) return;
+		if (templates.length > 0 && this.settings.analysisEnabled && requiresOpenCodeGoModelReselection(this.settings)) {
+			new Notice(this.getOpenCodeGoInvalidModelNotice());
+			return;
+		}
 		const round = new Set(templates.map((template) => template.id));
 		this.analysisSummaryRounds.set(transcriptFile, round);
 		const isCurrent = () => !this.unloading && this.analysisSummaryRounds.get(transcriptFile) === round;
@@ -6081,6 +6129,10 @@ export default class EchoNotesPlugin extends Plugin {
 		diagnosticRetryOfSessionId?: string
 	): Promise<boolean> {
 		if (!template || !this.settings.analysisEnabled) {
+			return Promise.resolve(false);
+		}
+		if (requiresOpenCodeGoModelReselection(this.settings)) {
+			new Notice(this.getOpenCodeGoInvalidModelNotice());
 			return Promise.resolve(false);
 		}
 
@@ -6158,6 +6210,11 @@ export default class EchoNotesPlugin extends Plugin {
 		}
 
 		const analysisSettings = { ...this.settings };
+		if (requiresOpenCodeGoModelReselection(analysisSettings)) {
+			new Notice(this.getOpenCodeGoInvalidModelNotice());
+			this.processingAnalyses.delete(processingKey);
+			return false;
+		}
 		const templateTitle = template.name;
 		const analysisService = this.analysisService;
 		let transcriptText = "";
@@ -6344,15 +6401,17 @@ export default class EchoNotesPlugin extends Plugin {
 			return true;
 		} catch (error) {
 			const message = readableFailure(getErrorMessage(error), true);
-			await this.updateTranscriptAnalysisMetadata(transcriptFile, transcriptText, (content) =>
-				markTranscriptAnalysisFailed(content, {
-					templateId: template.id,
-					provider: analysisSettings.analysisProvider,
-					model: analysisSettings.analysisModel,
-					timestamp: new Date().toISOString(),
-					error: message
-				})
-			);
+			if (!requiresOpenCodeGoModelReselection(analysisSettings)) {
+				await this.updateTranscriptAnalysisMetadata(transcriptFile, transcriptText, (content) =>
+					markTranscriptAnalysisFailed(content, {
+						templateId: template.id,
+						provider: analysisSettings.analysisProvider,
+						model: analysisSettings.analysisModel,
+						timestamp: new Date().toISOString(),
+						error: message
+					})
+				);
+			}
 			this.taskCenter.updateTask(analysisTaskId, {
 				status: "failed",
 				stage: "AI 分析失败",

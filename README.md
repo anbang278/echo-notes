@@ -176,7 +176,60 @@ When SiliconFlow is still configured with the default `FunAudioLLM/SenseVoiceSma
 
 When you manually start a transcription with either older Bailian model, Echo Notes offers the 3.1 upgrade before any audio upload. You can switch for this and future runs, keep the old model for this run, or turn off the reminder and continue. The reminder can be restored in settings. Beijing reference rates are CNY 0.8 per million input tokens and CNY 2.7 per million output tokens for 3.1. The older models cost CNY 0.00022 per billable second, about CNY 0.79 per billable hour. See the [official pricing](https://help.aliyun.com/zh/model-studio/model-pricing).
 
-AI analysis supports SiliconFlow, **OpenCode Go**, Alibaba Bailian, DeepSeek, OpenAI official, Volcengine AgentPlan, Ollama, LM Studio, and a custom OpenAI-compatible endpoint, in that order. The global default remains Alibaba Bailian `deepseek-v4-pro`; OpenCode Go defaults to `deepseek-v4-flash` when selected, and SiliconFlow defaults to `Qwen/Qwen3.5-4B`. OpenCode Go is available only for AI analysis, keeps its official `https://opencode.ai/zen/go/v1` Base URL read-only, and offers the current documented model snapshot: Grok 4.5, GLM-5.2/5.1, GPT 5.6 Luna, Kimi K3/K2.7 Code/K2.6, MiMo-V2.5/Pro, MiniMax M3/M2.7, Qwen3.8 Max/Qwen3.7 Max/Plus/Qwen3.6 Plus, DeepSeek V4 Pro/Flash, and Hy3. Echo Notes automatically routes these models through their documented Chat Completions, Responses, or Messages endpoint. Availability, subscription limits, and data-retention policies may change; check the [OpenCode Go documentation](https://opencode.ai/docs/zh-cn/go) before sending content. Selecting AgentPlan locks the Base URL to the plan-specific `https://ark.cn-beijing.volces.com/api/plan/v3` endpoint and provides a model picker for the currently documented text models, including Doubao Seed 2.0 Mini/Lite/Pro, Doubao Seed Evolving, DeepSeek V4, MiniMax M2.7/M3, GLM-5.2, and Kimi K2.6/K2.7 Code/K3. Kimi K3 requires Medium or higher, and preview models may be rate-limited during peak traffic. AgentPlan analysis remains isolated from AgentPlan ASR configuration and secrets by purpose.
+AI analysis supports SiliconFlow, **OpenCode Go**, Alibaba Bailian, DeepSeek, OpenAI official, Volcengine AgentPlan, Ollama, LM Studio, and a custom OpenAI-compatible endpoint, in that order. The global default remains Alibaba Bailian `deepseek-v4-pro`. SiliconFlow defaults to `Qwen/Qwen3.5-4B`.
+
+**OpenCode Go** works only for AI text analysis of completed transcripts and never uploads audio or runs ASR. When you first select OpenCode Go or leave its model blank, it defaults to `deepseek-v4.1-flash` (DeepSeek V4.1 Flash 1214, regular edition). Existing valid model selections stay as saved. If a previously saved model ID is no longer in the catalog, Echo Notes keeps it out of outbound requests and blocks self-checks, manual or automatic analysis, and proofreading locally until you pick a valid model in settings.
+
+Echo Notes locks the OpenCode Go base URL to `https://opencode.ai/inference/go` and migrates legacy `https://opencode.ai/zen/go/v1` automatically ([official endpoints](https://opencode.ai/docs/console/go/#endpoints)). Each selected model maps to a fixed endpoint path under that root—`/openai/v1/chat/completions` (including `gemini-4-argon` via official cross-protocol conversion), `/openai/v1/responses`, or `/anthropic/v1/messages`—using your separate analysis API key and a random per-task `x-opencode-session` header reused across chunks, synthesis, and summary recovery ([Base URLs and sessions](https://opencode.ai/docs/console/harnesses/#base-urls)). Models marked `training: true` (`iceman-contributor-free`, `beam-contributor`), decision models, and embedding models are excluded from the picker ([model catalog schema](https://opencode.ai/docs/console/api/models/)).
+
+<details>
+<summary>OpenCode Go 32-model snapshot (checked 2026-12-29, non-training chat models with base Go monthly quota)</summary>
+
+| Model name | Request ID | Endpoint path | Notes |
+| --- | --- | --- | --- |
+| DeepSeek V4.1 Flash 1214 | `deepseek-v4.1-flash` | `/openai/v1/chat/completions` | Default on first select, check Global region, peak-hour multiplier |
+| DeepSeek V4 Pro | `deepseek-v4-pro` | `/openai/v1/chat/completions` | Check Global region, peak-hour multiplier |
+| GLM-5.3 | `glm-5.3` | `/openai/v1/chat/completions` | — |
+| Grok 4.7 | `grok-4.7` | `/openai/v1/responses` | Region-limited |
+| GLM-5.3-Flash | `glm-5.3-flash` | `/openai/v1/chat/completions` | — |
+| GPT-5.6 Luna | `gpt-5.6-luna` | `/openai/v1/responses` | — |
+| GPT-6 Luna | `gpt-6-luna` | `/openai/v1/responses` | Region-limited |
+| Claude Haiku 5.5 | `claude-haiku-5-5` | `/anthropic/v1/messages` | — |
+| Kimi K3 | `kimi-k3` | `/openai/v1/chat/completions` | — |
+| MiMo-V2.6-Flash | `mimo-v2.6-flash` | `/openai/v1/chat/completions` | Text analysis only |
+| MiMo-V2.6-Pro | `mimo-v2.6-pro` | `/openai/v1/chat/completions` | Text analysis only |
+| MiniMax-M3 | `minimax-m3` | `/anthropic/v1/messages` | — |
+| MiniMax M3.1 Flash | `minimax-m3.1-flash` | `/openai/v1/chat/completions` | — |
+| Qwen3.8 Max | `qwen3.8-max` | `/anthropic/v1/messages` | — |
+| Qwen3.8 Flash | `qwen3.8-flash` | `/anthropic/v1/messages` | — |
+| Qwen3.7 Plus | `qwen3.7-plus` | `/anthropic/v1/messages` | — |
+| Kimi K3.1 Pro | `kimi-k3.1-pro` | `/openai/v1/chat/completions` | — |
+| Gemini 4 Argon | `gemini-4-argon` | `/openai/v1/chat/completions` | Cross-protocol conversion, text analysis only |
+| Hy4 | `hy4` | `/openai/v1/chat/completions` | — |
+| Qwen4 Max | `qwen4-max` | `/anthropic/v1/messages` | — |
+| LongCat-2.5 | `longcat-2.5` | `/openai/v1/chat/completions` | Check Global region |
+| Step 5 | `step-5` | `/openai/v1/chat/completions` | — |
+| Hy4.1 flash | `hy4-flash` | `/openai/v1/chat/completions` | — |
+| GLM-5.4 | `glm-5.4` | `/openai/v1/chat/completions` | — |
+| MiniMax M4 | `minimax-m4` | `/openai/v1/chat/completions` | — |
+| Muse Ember 1.1 | `muse-ember-1.1` | `/openai/v1/responses` | Region-limited |
+| DeepSeek V4.1 Flash 1214 Fast | `deepseek-v4.1-flash-fast` | `/openai/v1/chat/completions` | Fast variant, check Global region, peak-hour multiplier |
+| GLM-5.3 Fast | `glm-5.3-fast` | `/openai/v1/chat/completions` | Fast variant |
+| Kimi K3.1 Pro Fast | `kimi-k3.1-pro-fast` | `/openai/v1/chat/completions` | Fast variant |
+| Kimi K3.2 Flash | `kimi-k3.2-flash` | `/openai/v1/chat/completions` | — |
+| SubQ Savant 1.4 | `subq-savant-1.4` | `/openai/v1/responses` | Region-limited |
+| SubQ Savant 1.5 | `subq-savant-1.5` | `/openai/v1/responses` | Region-limited |
+
+</details>
+
+Before sending transcripts to OpenCode Go, keep four short caveats in mind.
+
+- OpenCode Go is primarily built for coding agents and does not list Echo Notes as a verified client ([client scope](https://opencode.ai/docs/console/go/#where-can-i-use-it)). Echo Notes always identifies itself honestly and never spoofs client traffic.
+- Data retention and Zero Data Retention (ZDR) policies differ by model, even though training-flagged contributor models are excluded here ([Go privacy policy](https://opencode.ai/docs/console/go/#privacy)). Review the policy before sending sensitive notes.
+- DeepSeek models (which also carry weekday peak-hour multipliers) and LongCat-2.5 may require a workspace in the `Global` region, while Grok 4.7, GPT-6 Luna, Muse Ember 1.1, SubQ Savant 1.4, and SubQ Savant 1.5 have regional limits. Echo Notes does not verify your account eligibility and cannot guarantee that every listed model works in your workspace.
+- If `Use balance` is enabled in your OpenCode console, exceeding the shared Go monthly quota can draw down extra account balance ([usage limits and balance](https://opencode.ai/docs/console/go/#usage-limits)). Echo Notes never switches models automatically, never redirects to pay-as-you-go endpoints, and never changes console billing toggles.
+
+Selecting AgentPlan locks the Base URL to the plan-specific `https://ark.cn-beijing.volces.com/api/plan/v3` endpoint and provides a model picker for the currently documented text models, including Doubao Seed 2.0 Mini/Lite/Pro, Doubao Seed Evolving, DeepSeek V4, MiniMax M2.7/M3, GLM-5.2, and Kimi K2.6/K2.7 Code/K3. Kimi K3 requires Medium or higher, and preview models may be rate-limited during peak traffic. AgentPlan analysis remains isolated from AgentPlan ASR configuration and secrets by purpose.
 
 Selecting **OpenAI official** uses `https://api.openai.com/v1/responses` and defaults to `gpt-6.1-sol`. Its model dropdown shows input/output prices in USD per million tokens. The Standard short-context prices checked on 2026-11-09 are $2/$10 for `gpt-6.1-sol`, $1/$5 for `gpt-6.1-terra`, $0.10/$0.50 for `gpt-6-luna`, and $10/$50 for `gpt-6-astra`. Cached input, cache writes, and long-context rates follow the official schedule. Chunked analysis makes multiple billable requests. Check the [OpenAI pricing page](https://developers.openai.com/api/docs/pricing).
 
@@ -195,7 +248,7 @@ Echo Notes makes network requests only when transcription, AI analysis, or Echo 
 - Volcengine AgentPlan real-time ASR endpoint: `wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async`
 - Volcengine AgentPlan analysis endpoint: `https://ark.cn-beijing.volces.com/api/plan/v3`
 - OpenAI official analysis endpoint is `https://api.openai.com/v1/responses`
-- OpenCode Go analysis endpoint: `https://opencode.ai/zen/go/v1` (the selected model determines the documented API path)
+- OpenCode Go analysis base URL is `https://opencode.ai/inference/go`. Requests route to `/openai/v1/chat/completions`, `/openai/v1/responses`, or `/anthropic/v1/messages` by selected model with Bearer authentication and a per-task random `x-opencode-session` header, sending transcript text only and never audio ([endpoints](https://opencode.ai/docs/console/go/#endpoints), [Base URLs and sessions](https://opencode.ai/docs/console/harnesses/#base-urls)).
 - Ollama transcription default endpoint: `http://localhost:11434/v1`
 - LM Studio transcription default endpoint: `http://localhost:1234/v1`
 - AI analysis default endpoint: `https://dashscope.aliyuncs.com/compatible-mode/v1`

@@ -6,6 +6,8 @@ import {
 	DEFAULT_ANALYSIS_TEMPLATES,
 	DEFAULT_SETTINGS,
 	MEMORY_PROVIDER_LABELS,
+	OPENCODE_GO_ANALYSIS_BASE_URL,
+	OPENCODE_GO_DEFAULT_ANALYSIS_MODEL,
 	REMOVED_ANALYSIS_PROVIDER_IDS,
 	isAnalysisProviderId,
 	isMemoryProviderId,
@@ -78,11 +80,13 @@ test("summary-only recovery reuses all three provider transports", async () => {
 	for (const id of ["custom-openai-compatible", "opencode-go", "openai-official"] as const) {
 		resetRequests();
 		const config = id === "openai-official" ? settings() : {
-			...DEFAULT_SETTINGS, analysisProvider: id, analysisBaseUrl: "https://fixture.invalid/v1",
-			analysisModel: id === "opencode-go" ? "glm-5.2" : "fixture-model"
+			...DEFAULT_SETTINGS,
+			analysisProvider: id,
+			analysisBaseUrl: id === "opencode-go" ? OPENCODE_GO_ANALYSIS_BASE_URL : "https://fixture.invalid/v1",
+			analysisModel: id === "opencode-go" ? OPENCODE_GO_DEFAULT_ANALYSIS_MODEL : "fixture-model"
 		};
 		const provider = createAnalysisProvider(config, apiKey);
-		const makeData = (text: string) => id === "openai-official" ? completed(text) : { choices: [{ message: { content: text } }] };
+		const makeData = (text: string) => id === "openai-official" ? completed(text) : { choices: [{ finish_reason: "stop", message: { content: text } }] };
 		queueResponse(response(makeData("## 纪要\n\n完整合成纪要。")));
 		const main = await provider.analyze(input);
 		assert.equal(main.recordingSummaryIssue, "missing");
@@ -101,8 +105,10 @@ test("supplemental failures never forward an echoed analysis into diagnostics", 
 	for (const id of ["custom-openai-compatible", "opencode-go", "openai-official"] as const) {
 		resetRequests();
 		const config = id === "openai-official" ? settings() : {
-			...DEFAULT_SETTINGS, analysisProvider: id, analysisBaseUrl: "https://fixture.invalid/v1",
-			analysisModel: id === "opencode-go" ? "glm-5.2" : "fixture-model"
+			...DEFAULT_SETTINGS,
+			analysisProvider: id,
+			analysisBaseUrl: id === "opencode-go" ? OPENCODE_GO_ANALYSIS_BASE_URL : "https://fixture.invalid/v1",
+			analysisModel: id === "opencode-go" ? OPENCODE_GO_DEFAULT_ANALYSIS_MODEL : "fixture-model"
 		};
 		const provider = createAnalysisProvider(config, apiKey);
 		queueResponse(response({ error: { message: privateText } }, 500));

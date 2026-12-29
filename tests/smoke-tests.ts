@@ -3712,66 +3712,101 @@ assert.ok(AGENTPLAN_ANALYSIS_MODELS.some((option) => option.id === "doubao-seed-
 assert.ok(AGENTPLAN_ANALYSIS_MODELS.some((option) => option.id === "kimi-k3" && option.minimumPlan === "Medium"));
 assert.equal(new Set(AGENTPLAN_ANALYSIS_MODELS.map((option) => option.id)).size, AGENTPLAN_ANALYSIS_MODELS.length);
 assert.equal(ANALYSIS_PROVIDER_LABELS["opencode-go"], "【推荐】OpenCode Go");
+assert.equal(OPENCODE_GO_ANALYSIS_BASE_URL, "https://opencode.ai/inference/go");
+assert.equal(OPENCODE_GO_DEFAULT_ANALYSIS_MODEL, "deepseek-v4.1-flash");
 assert.equal(ANALYSIS_PROVIDER_DEFAULTS["opencode-go"].analysisBaseUrl, OPENCODE_GO_ANALYSIS_BASE_URL);
 assert.equal(ANALYSIS_PROVIDER_DEFAULTS["opencode-go"].analysisModel, OPENCODE_GO_DEFAULT_ANALYSIS_MODEL);
 assert.deepEqual(OPENCODE_GO_ANALYSIS_MODELS.map((option) => option.id), [
-	"grok-4.5",
-	"glm-5.2",
-	"glm-5.1",
-	"gpt-5.6-luna",
-	"kimi-k3",
-	"kimi-k2.7-code",
-	"kimi-k2.6",
-	"mimo-v2.5",
-	"mimo-v2.5-pro",
-	"minimax-m3",
-	"minimax-m2.7",
-	"qwen3.8-max",
-	"qwen3.7-max",
-	"qwen3.7-plus",
-	"qwen3.6-plus",
+	"deepseek-v4.1-flash",
 	"deepseek-v4-pro",
-	"deepseek-v4-flash",
-	"hy3"
+	"glm-5.3",
+	"grok-4.7",
+	"glm-5.3-flash",
+	"gpt-5.6-luna",
+	"gpt-6-luna",
+	"claude-haiku-5-5",
+	"kimi-k3",
+	"mimo-v2.6-flash",
+	"mimo-v2.6-pro",
+	"minimax-m3",
+	"minimax-m3.1-flash",
+	"qwen3.8-max",
+	"qwen3.8-flash",
+	"qwen3.7-plus",
+	"kimi-k3.1-pro",
+	"gemini-4-argon",
+	"hy4",
+	"qwen4-max",
+	"longcat-2.5",
+	"step-5",
+	"hy4-flash",
+	"glm-5.4",
+	"minimax-m4",
+	"muse-ember-1.1",
+	"deepseek-v4.1-flash-fast",
+	"glm-5.3-fast",
+	"kimi-k3.1-pro-fast",
+	"kimi-k3.2-flash",
+	"subq-savant-1.4",
+	"subq-savant-1.5"
 ]);
-assert.equal(new Set(OPENCODE_GO_ANALYSIS_MODELS.map((option) => option.id)).size, 18);
+assert.equal(new Set(OPENCODE_GO_ANALYSIS_MODELS.map((option) => option.id)).size, 32);
 assert.equal(getOpenCodeGoAnalysisModelOption("gpt-5.6-luna")?.protocol, "responses");
 assert.equal(getOpenCodeGoAnalysisModelOption("minimax-m3")?.protocol, "messages");
-assert.equal(getOpenCodeGoAnalysisModelOption("deepseek-v4-flash")?.protocol, "chat-completions");
+assert.equal(getOpenCodeGoAnalysisModelOption("deepseek-v4.1-flash")?.protocol, "chat-completions");
+assert.equal(getOpenCodeGoAnalysisModelOption("gemini-4-argon")?.protocol, "chat-completions");
+assert.equal(getOpenCodeGoAnalysisModelOption("iceman-contributor-free"), undefined);
+assert.equal(getOpenCodeGoAnalysisModelOption("beam-contributor"), undefined);
 const openCodeGoMessages = { system: "系统提示", user: "用户提示" };
-const openCodeGoChatRequest = buildOpenCodeGoAnalysisRequest("deepseek-v4-flash", "oc-go-key", openCodeGoMessages);
-assert.equal(openCodeGoChatRequest.path, "chat-completions");
+const openCodeGoChatRequest = buildOpenCodeGoAnalysisRequest("deepseek-v4.1-flash", "oc-go-key", openCodeGoMessages, "ses_smoke1234567890abcdef");
+assert.equal(openCodeGoChatRequest.protocol, "chat-completions");
+assert.equal(openCodeGoChatRequest.path, "/openai/v1/chat/completions");
+assert.equal(openCodeGoChatRequest.url, "https://opencode.ai/inference/go/openai/v1/chat/completions");
 assert.equal(openCodeGoChatRequest.headers.Authorization, "Bearer oc-go-key");
+assert.equal(openCodeGoChatRequest.headers["User-Agent"], "echo-notes");
+assert.equal(openCodeGoChatRequest.headers["x-opencode-session"], "ses_smoke1234567890abcdef");
 assert.equal("temperature" in openCodeGoChatRequest.body, false);
 assert.deepEqual(openCodeGoChatRequest.body.messages, [
 	{ role: "system", content: "系统提示" },
 	{ role: "user", content: "用户提示" }
 ]);
-const openCodeGoResponsesRequest = buildOpenCodeGoAnalysisRequest("gpt-5.6-luna", "oc-go-key", openCodeGoMessages);
-assert.equal(openCodeGoResponsesRequest.path, "responses");
+const openCodeGoResponsesRequest = buildOpenCodeGoAnalysisRequest("gpt-5.6-luna", "oc-go-key", openCodeGoMessages, "ses_smoke1234567890abcdef");
+assert.equal(openCodeGoResponsesRequest.protocol, "responses");
+assert.equal(openCodeGoResponsesRequest.path, "/openai/v1/responses");
+assert.equal(openCodeGoResponsesRequest.url, "https://opencode.ai/inference/go/openai/v1/responses");
 assert.equal(openCodeGoResponsesRequest.headers.Authorization, "Bearer oc-go-key");
+assert.equal(openCodeGoResponsesRequest.headers["User-Agent"], "echo-notes");
+assert.equal(openCodeGoResponsesRequest.headers["x-opencode-session"], "ses_smoke1234567890abcdef");
 assert.equal(openCodeGoResponsesRequest.body.instructions, "系统提示");
 assert.equal(openCodeGoResponsesRequest.body.input, "用户提示");
-const openCodeGoMessagesRequest = buildOpenCodeGoAnalysisRequest("minimax-m3", "oc-go-key", openCodeGoMessages);
-assert.equal(openCodeGoMessagesRequest.path, "messages");
-assert.equal(openCodeGoMessagesRequest.headers["x-api-key"], "oc-go-key");
+const openCodeGoMessagesRequest = buildOpenCodeGoAnalysisRequest("minimax-m3", "oc-go-key", openCodeGoMessages, "ses_smoke1234567890abcdef");
+assert.equal(openCodeGoMessagesRequest.protocol, "messages");
+assert.equal(openCodeGoMessagesRequest.path, "/anthropic/v1/messages");
+assert.equal(openCodeGoMessagesRequest.url, "https://opencode.ai/inference/go/anthropic/v1/messages");
+assert.equal(openCodeGoMessagesRequest.headers.Authorization, "Bearer oc-go-key");
+assert.equal(openCodeGoMessagesRequest.headers["User-Agent"], "echo-notes");
+assert.equal(openCodeGoMessagesRequest.headers["x-opencode-session"], "ses_smoke1234567890abcdef");
+assert.equal("x-api-key" in openCodeGoMessagesRequest.headers, false);
 assert.equal(openCodeGoMessagesRequest.headers["anthropic-version"], "2023-06-01");
 assert.equal(openCodeGoMessagesRequest.body.max_tokens, 8192);
 assert.deepEqual(openCodeGoMessagesRequest.body.messages, [{ role: "user", content: "用户提示" }]);
 assert.equal(
-	parseOpenCodeGoAnalysisResponse("deepseek-v4-flash", {
-		choices: [{ message: { content: "Chat 结果" } }]
+	parseOpenCodeGoAnalysisResponse("deepseek-v4.1-flash", {
+		choices: [{ finish_reason: "stop", message: { content: "Chat 结果" } }]
 	}),
 	"Chat 结果"
 );
 assert.equal(
 	parseOpenCodeGoAnalysisResponse("gpt-5.6-luna", {
-		output: [{ content: [{ type: "output_text", text: "Responses 结果" }] }]
+		status: "completed",
+		output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Responses 结果" }] }]
 	}),
 	"Responses 结果"
 );
 assert.equal(
 	parseOpenCodeGoAnalysisResponse("minimax-m3", {
+		type: "message",
+		stop_reason: "end_turn",
 		content: [
 			{ type: "thinking", thinking: "忽略" },
 			{ type: "text", text: "Messages 结果" }
@@ -3779,10 +3814,15 @@ assert.equal(
 	}),
 	"Messages 结果"
 );
-assert.equal(parseOpenCodeGoAnalysisResponse("minimax-m3", { content: [] }), undefined);
+assert.equal(parseOpenCodeGoAnalysisResponse("minimax-m3", { type: "message", stop_reason: "end_turn", content: [] }), undefined);
 assert.throws(
 	() => buildOpenCodeGoAnalysisRequest("minimax-m2.5", "oc-go-key", openCodeGoMessages),
-	/OpenCode Go 不支持模型/
+	(error: unknown) => {
+		assert.ok(error instanceof Error);
+		assert.match(error.message, /不在支持清单中/);
+		assert.equal(error.message.includes("minimax-m2.5"), false);
+		return true;
+	}
 );
 assert.equal(DEFAULT_SETTINGS.transcriptionMode, "offline");
 assert.equal(DEFAULT_SETTINGS.offlineTranscription.provider, "aliyun-bailian");
@@ -5308,8 +5348,28 @@ assert.equal(normalizedOpenCodeGoAnalysisSettings.analysisProvider, "opencode-go
 assert.equal(normalizedOpenCodeGoAnalysisSettings.analysisBaseUrl, OPENCODE_GO_ANALYSIS_BASE_URL);
 assert.equal(normalizedOpenCodeGoAnalysisSettings.analysisModel, "gpt-5.6-luna");
 assert.equal(
-	normalizeEchoNotesSettings({ analysisProvider: "opencode-go", analysisModel: "minimax-m2.5" }).analysisModel,
+	normalizeEchoNotesSettings({
+		analysisProvider: "opencode-go",
+		analysisBaseUrl: "https://opencode.ai/zen/go/v1",
+		analysisModel: ""
+	}).analysisModel,
 	OPENCODE_GO_DEFAULT_ANALYSIS_MODEL
+);
+assert.equal(
+	normalizeEchoNotesSettings({
+		analysisProvider: "opencode-go",
+		analysisBaseUrl: "https://opencode.ai/zen/go/v1",
+		analysisModel: "minimax-m2.5"
+	}).analysisBaseUrl,
+	OPENCODE_GO_ANALYSIS_BASE_URL
+);
+assert.equal(
+	normalizeEchoNotesSettings({ analysisProvider: "opencode-go", analysisModel: "minimax-m2.5" }).analysisModel,
+	"minimax-m2.5"
+);
+assert.equal(
+	normalizeEchoNotesSettings({ analysisProvider: "opencode-go", analysisModel: "deepseek-v4-flash" }).analysisModel,
+	"deepseek-v4-flash"
 );
 assert.equal(normalizedAgentPlanAnalysisSettings.offlineTranscription.provider, "aliyun-bailian");
 assert.equal(normalizedSettings.redactTranscriptBeforeAnalysis, false);

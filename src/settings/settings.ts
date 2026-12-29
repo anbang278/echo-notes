@@ -177,7 +177,8 @@ export type EchoNotesHotkeySetting = Hotkey | null;
 export const DEFAULT_ANALYSIS_TEMPLATE_VERSION = "1";
 export const AGENTPLAN_ASYNC_BASE_URL = "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async";
 export const AGENTPLAN_ANALYSIS_BASE_URL = "https://ark.cn-beijing.volces.com/api/plan/v3";
-export const OPENCODE_GO_ANALYSIS_BASE_URL = "https://opencode.ai/zen/go/v1";
+export const OPENCODE_GO_ANALYSIS_BASE_URL = "https://opencode.ai/inference/go";
+export const OPENCODE_GO_LEGACY_ANALYSIS_BASE_URL = "https://opencode.ai/zen/go/v1";
 export const LOCAL_OPENAI_BASE_URL = "http://127.0.0.1:18080/v1";
 export const LOCAL_OPENAI_TRANSCRIPTION_MODEL = "mlx-community/Qwen3-ASR-0.6B-8bit";
 export const LOCAL_OPENAI_DIARIZATION_MODEL = "local/qwen3-asr-0.6b-sortformer-4spk";
@@ -269,34 +270,288 @@ export const AGENTPLAN_ANALYSIS_MODELS: AgentPlanAnalysisModelOption[] = [
 
 export type OpenCodeGoAnalysisProtocol = "chat-completions" | "responses" | "messages";
 
+export type OpenCodeGoRecommendedApi = OpenCodeGoAnalysisProtocol | "interactions";
+
+export type OpenCodeGoModelSelectionState = "valid" | "empty" | "invalid";
+
 export interface OpenCodeGoAnalysisModelOption {
 	id: string;
 	label: string;
 	protocol: OpenCodeGoAnalysisProtocol;
+	recommendedApi: OpenCodeGoRecommendedApi;
+	limitedRegions?: boolean;
+	requiresGlobalRegion?: boolean;
+	hasPeakMultiplier?: boolean;
+	zdr?: boolean;
 }
 
 export const OPENCODE_GO_ANALYSIS_MODELS: readonly OpenCodeGoAnalysisModelOption[] = [
-	{ id: "grok-4.5", label: "Grok 4.5", protocol: "chat-completions" },
-	{ id: "glm-5.2", label: "GLM-5.2", protocol: "chat-completions" },
-	{ id: "glm-5.1", label: "GLM-5.1", protocol: "chat-completions" },
-	{ id: "gpt-5.6-luna", label: "GPT 5.6 Luna", protocol: "responses" },
-	{ id: "kimi-k3", label: "Kimi K3", protocol: "chat-completions" },
-	{ id: "kimi-k2.7-code", label: "Kimi K2.7 Code", protocol: "chat-completions" },
-	{ id: "kimi-k2.6", label: "Kimi K2.6", protocol: "chat-completions" },
-	{ id: "mimo-v2.5", label: "MiMo-V2.5", protocol: "chat-completions" },
-	{ id: "mimo-v2.5-pro", label: "MiMo-V2.5-Pro", protocol: "chat-completions" },
-	{ id: "minimax-m3", label: "MiniMax M3", protocol: "messages" },
-	{ id: "minimax-m2.7", label: "MiniMax M2.7", protocol: "messages" },
-	{ id: "qwen3.8-max", label: "Qwen3.8 Max", protocol: "messages" },
-	{ id: "qwen3.7-max", label: "Qwen3.7 Max", protocol: "messages" },
-	{ id: "qwen3.7-plus", label: "Qwen3.7 Plus", protocol: "messages" },
-	{ id: "qwen3.6-plus", label: "Qwen3.6 Plus", protocol: "messages" },
-	{ id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", protocol: "chat-completions" },
-	{ id: "deepseek-v4-flash", label: "DeepSeek V4 Flash", protocol: "chat-completions" },
-	{ id: "hy3", label: "Hy3", protocol: "chat-completions" }
+	{
+		id: "deepseek-v4.1-flash",
+		label: "DeepSeek V4.1 Flash 1214",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		requiresGlobalRegion: true,
+		hasPeakMultiplier: true,
+		zdr: true
+	},
+	{
+		id: "deepseek-v4-pro",
+		label: "DeepSeek V4 Pro",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		requiresGlobalRegion: true,
+		hasPeakMultiplier: true,
+		zdr: true
+	},
+	{
+		id: "glm-5.3",
+		label: "GLM-5.3",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "grok-4.7",
+		label: "Grok 4.7",
+		protocol: "responses",
+		recommendedApi: "responses",
+		limitedRegions: true,
+		zdr: false
+	},
+	{
+		id: "glm-5.3-flash",
+		label: "GLM-5.3-Flash",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "gpt-5.6-luna",
+		label: "GPT-5.6 Luna",
+		protocol: "responses",
+		recommendedApi: "responses",
+		limitedRegions: false,
+		zdr: false
+	},
+	{
+		id: "gpt-6-luna",
+		label: "GPT-6 Luna",
+		protocol: "responses",
+		recommendedApi: "responses",
+		limitedRegions: true,
+		zdr: false
+	},
+	{
+		id: "claude-haiku-5-5",
+		label: "Claude Haiku 5.5",
+		protocol: "messages",
+		recommendedApi: "messages",
+		limitedRegions: false,
+		zdr: false
+	},
+	{
+		id: "kimi-k3",
+		label: "Kimi K3",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "mimo-v2.6-flash",
+		label: "MiMo-V2.6-Flash",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "mimo-v2.6-pro",
+		label: "MiMo-V2.6-Pro",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "minimax-m3",
+		label: "MiniMax-M3",
+		protocol: "messages",
+		recommendedApi: "messages",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "minimax-m3.1-flash",
+		label: "MiniMax M3.1 Flash",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "qwen3.8-max",
+		label: "Qwen3.8 Max",
+		protocol: "messages",
+		recommendedApi: "messages",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "qwen3.8-flash",
+		label: "Qwen3.8 Flash",
+		protocol: "messages",
+		recommendedApi: "messages",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "qwen3.7-plus",
+		label: "Qwen3.7 Plus",
+		protocol: "messages",
+		recommendedApi: "messages",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "kimi-k3.1-pro",
+		label: "Kimi K3.1 Pro",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "gemini-4-argon",
+		label: "Gemini 4 Argon",
+		protocol: "chat-completions",
+		recommendedApi: "interactions",
+		limitedRegions: false,
+		zdr: false
+	},
+	{
+		id: "hy4",
+		label: "Hy4",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "qwen4-max",
+		label: "Qwen4 Max",
+		protocol: "messages",
+		recommendedApi: "messages",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "longcat-2.5",
+		label: "LongCat-2.5",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		requiresGlobalRegion: true,
+		zdr: true
+	},
+	{
+		id: "step-5",
+		label: "Step 5",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "hy4-flash",
+		label: "Hy4.1 flash",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "glm-5.4",
+		label: "GLM-5.4",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "minimax-m4",
+		label: "MiniMax M4",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "muse-ember-1.1",
+		label: "Muse Ember 1.1",
+		protocol: "responses",
+		recommendedApi: "responses",
+		limitedRegions: true,
+		zdr: false
+	},
+	{
+		id: "deepseek-v4.1-flash-fast",
+		label: "DeepSeek V4.1 Flash 1214 Fast",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		requiresGlobalRegion: true,
+		hasPeakMultiplier: true,
+		zdr: true
+	},
+	{
+		id: "glm-5.3-fast",
+		label: "GLM-5.3 Fast",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "kimi-k3.1-pro-fast",
+		label: "Kimi K3.1 Pro Fast",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "kimi-k3.2-flash",
+		label: "Kimi K3.2 Flash",
+		protocol: "chat-completions",
+		recommendedApi: "chat-completions",
+		limitedRegions: false,
+		zdr: true
+	},
+	{
+		id: "subq-savant-1.4",
+		label: "SubQ Savant 1.4",
+		protocol: "responses",
+		recommendedApi: "responses",
+		limitedRegions: true,
+		zdr: false
+	},
+	{
+		id: "subq-savant-1.5",
+		label: "SubQ Savant 1.5",
+		protocol: "responses",
+		recommendedApi: "responses",
+		limitedRegions: true,
+		zdr: false
+	}
 ];
 
-export const OPENCODE_GO_DEFAULT_ANALYSIS_MODEL = "deepseek-v4-flash";
+export const OPENCODE_GO_DEFAULT_ANALYSIS_MODEL = "deepseek-v4.1-flash";
 
 export type BuiltInAnalysisTemplateId =
 	| "work-minutes"
@@ -1390,8 +1645,42 @@ export function isMemoryProviderId(value: string): value is MemoryProviderId {
 	return Boolean(Object.prototype.hasOwnProperty.call(MEMORY_PROVIDER_LABELS, value));
 }
 
+function normalizeOpenCodeGoBaseUrl(value: string): string {
+	return value.trim().replace(/\/+$/, "");
+}
+
+export function getOpenCodeGoAnalysisModelOption(model: string): OpenCodeGoAnalysisModelOption | undefined {
+	const normalized = model.trim();
+	if (!normalized) {
+		return undefined;
+	}
+	return OPENCODE_GO_ANALYSIS_MODELS.find((option) => option.id === normalized);
+}
+
 export function isOpenCodeGoAnalysisModelId(value: string): boolean {
-	return OPENCODE_GO_ANALYSIS_MODELS.some((option) => option.id === value);
+	return Boolean(getOpenCodeGoAnalysisModelOption(value));
+}
+
+export function getOpenCodeGoModelSelectionState(model: string): OpenCodeGoModelSelectionState {
+	const normalized = model.trim();
+	if (!normalized) {
+		return "empty";
+	}
+	return isOpenCodeGoAnalysisModelId(normalized) ? "valid" : "invalid";
+}
+
+export function isOpenCodeGoAnalysisBaseUrl(value: string): boolean {
+	return normalizeOpenCodeGoBaseUrl(value) === OPENCODE_GO_ANALYSIS_BASE_URL;
+}
+
+export function isLegacyOpenCodeGoAnalysisBaseUrl(value: string): boolean {
+	return normalizeOpenCodeGoBaseUrl(value) === OPENCODE_GO_LEGACY_ANALYSIS_BASE_URL;
+}
+
+export function requiresOpenCodeGoModelReselection(
+	settings: Pick<EchoNotesSettings, "analysisProvider" | "analysisModel">
+): boolean {
+	return settings.analysisProvider === "opencode-go" && !isOpenCodeGoAnalysisModelId(settings.analysisModel);
 }
 
 export function isRemovedAnalysisProviderId(value: string): value is RemovedAnalysisProviderId {
@@ -1545,12 +1834,9 @@ export function normalizeEchoNotesSettings(rawData: unknown): EchoNotesSettings 
 		(hasValidAnalysisProvider || hasRemovedAnalysisProvider) && typeof raw.analysisModel === "string"
 			? raw.analysisModel.trim()
 			: "";
-	settings.analysisModel =
-		settings.analysisProvider === "opencode-go"
-			? isOpenCodeGoAnalysisModelId(rawAnalysisModel)
-				? rawAnalysisModel
-				: analysisDefaults.analysisModel
-			: rawAnalysisModel || analysisDefaults.analysisModel;
+	// OpenCode Go：仅在未设置或为空时采用默认模型；非空失效/未知模型原样保留，
+	// 严禁归一化或重载时静默回退，由设置 UI 提示重新选择并在本地阻断请求。
+	settings.analysisModel = rawAnalysisModel || analysisDefaults.analysisModel;
 	if (settings.analysisProvider === "openai-official") {
 		settings.analysisBaseUrl = OPENAI_OFFICIAL_BASE_URL;
 		settings.analysisModel = getOpenAIOfficialModelOption(rawAnalysisModel)?.id ?? OPENAI_OFFICIAL_DEFAULT_MODEL;

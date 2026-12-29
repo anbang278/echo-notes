@@ -1,0 +1,1096 @@
+{
+  "source": "https://opencode.ai/inference/go/v1/models",
+  "fetchedAt": "2026-12-29T09:20:29+08:00",
+  "models": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash 1214",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 100
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": true
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "name": "DeepSeek V4 Pro",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": true
+    },
+    {
+      "id": "glm-5.3",
+      "name": "GLM-5.3",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 200
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "grok-4.7",
+      "name": "Grok 4.7",
+      "type": "chat",
+      "recommended_api": "responses",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "glm-5.3-flash",
+      "name": "GLM-5.3-Flash",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "gpt-5.6-luna",
+      "name": "GPT-5.6 Luna",
+      "type": "chat",
+      "recommended_api": "responses",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "gpt-6-luna",
+      "name": "GPT-6 Luna",
+      "type": "chat",
+      "recommended_api": "responses",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "name": "Claude Haiku 5.5",
+      "type": "chat",
+      "recommended_api": "messages",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "kimi-k3",
+      "name": "Kimi K3",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "mimo-v2.6-flash",
+      "name": "MiMo-V2.6-Flash",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text",
+          "audio/mpeg",
+          "audio/wav",
+          "audio/flac",
+          "audio/mp4",
+          "audio/ogg"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "mimo-v2.6-pro",
+      "name": "MiMo-V2.6-Pro",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text",
+          "audio/mpeg",
+          "audio/wav",
+          "audio/flac",
+          "audio/mp4",
+          "audio/ogg"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "minimax-m3",
+      "name": "MiniMax-M3",
+      "type": "chat",
+      "recommended_api": "messages",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "minimax-m3.1-flash",
+      "name": "MiniMax M3.1 Flash",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 20
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "qwen3.8-max",
+      "name": "Qwen3.8 Max",
+      "type": "chat",
+      "recommended_api": "messages",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "qwen3.8-flash",
+      "name": "Qwen3.8 Flash",
+      "type": "chat",
+      "recommended_api": "messages",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 30
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "qwen3.7-plus",
+      "name": "Qwen3.7 Plus",
+      "type": "chat",
+      "recommended_api": "messages",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "iceman-contributor-free",
+      "name": "Iceman Contributor Free",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": null,
+        "training": true,
+        "zdr": false,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "gemini-4-argon",
+      "name": "Gemini 4 Argon",
+      "type": "chat",
+      "recommended_api": "interactions",
+      "modalities": {
+        "input": [
+          "text",
+          "audio/wav",
+          "audio/mp3",
+          "audio/aiff",
+          "audio/aac",
+          "audio/ogg",
+          "audio/flac",
+          "audio/mpeg",
+          "audio/m4a",
+          "audio/l16",
+          "audio/opus",
+          "audio/alaw",
+          "audio/mulaw",
+          "audio/webm"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "hy4",
+      "name": "Hy4",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "qwen4-max",
+      "name": "Qwen4 Max",
+      "type": "chat",
+      "recommended_api": "messages",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "longcat-2.5",
+      "name": "LongCat-2.5",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "step-5",
+      "name": "Step 5",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "jev-1.14",
+      "name": "Jev 1.14",
+      "type": "decision",
+      "recommended_api": "systemone",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "decision"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 10
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "gemini-decision-1",
+      "name": "Gemini Decision 1",
+      "type": "decision",
+      "recommended_api": "systemone",
+      "modalities": {
+        "input": [
+          "text",
+          "audio/wav",
+          "audio/mp3",
+          "audio/mpeg",
+          "audio/aiff",
+          "audio/aac",
+          "audio/ogg",
+          "audio/flac",
+          "audio/m4a",
+          "audio/opus",
+          "audio/webm",
+          "audio/l16",
+          "audio/alaw",
+          "audio/mulaw"
+        ],
+        "output": [
+          "decision"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 10
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "gpt-6-luna-decision",
+      "name": "GPT-6 Luna Decision",
+      "type": "decision",
+      "recommended_api": "systemone",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "decision"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 10
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "text-embedding-3-small",
+      "name": "text-embedding-3-small",
+      "type": "embedding",
+      "recommended_api": "embeddings",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "embedding"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 10
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "qwen3-embedding-8b",
+      "name": "Qwen3 Embedding 8B",
+      "type": "embedding",
+      "recommended_api": "embeddings",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "embedding"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 10
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "gemini-embedding-2",
+      "name": "Gemini Embedding 2",
+      "type": "embedding",
+      "recommended_api": "embeddings",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "embedding"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 10
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "hy4-flash",
+      "name": "Hy4.1 flash",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 100
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "beam-contributor",
+      "name": "Beam Contributor",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": null,
+        "training": true,
+        "zdr": false,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "glm-5.4",
+      "name": "GLM-5.4",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "minimax-m4",
+      "name": "MiniMax M4",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "muse-ember-1.1",
+      "name": "Muse Ember 1.1",
+      "type": "chat",
+      "recommended_api": "responses",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "deepseek-v4.1-flash-fast",
+      "name": "DeepSeek V4.1 Flash 1214 Fast",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 20
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": true
+    },
+    {
+      "id": "gemini-decision-2",
+      "name": "Gemini Decision 2",
+      "type": "decision",
+      "recommended_api": "systemone",
+      "modalities": {
+        "input": [
+          "text",
+          "audio/wav",
+          "audio/mp3",
+          "audio/mpeg",
+          "audio/aiff",
+          "audio/aac",
+          "audio/ogg",
+          "audio/flac",
+          "audio/m4a",
+          "audio/opus",
+          "audio/webm",
+          "audio/l16",
+          "audio/alaw",
+          "audio/mulaw"
+        ],
+        "output": [
+          "decision"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 10
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "jev-1.16",
+      "name": "Jev 1.16",
+      "type": "decision",
+      "recommended_api": "systemone",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "decision"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 10
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "glm-5.3-fast",
+      "name": "GLM-5.3 Fast",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 20
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "kimi-k3.1-pro-fast",
+      "name": "Kimi K3.1 Pro Fast",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 20
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "kimi-k3.2-flash",
+      "name": "Kimi K3.2 Flash",
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 15
+        },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "subq-savant-1.4",
+      "name": "SubQ Savant 1.4",
+      "type": "chat",
+      "recommended_api": "responses",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    },
+    {
+      "id": "subq-savant-1.5",
+      "name": "SubQ Savant 1.5",
+      "type": "chat",
+      "recommended_api": "responses",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "go": {
+        "monthly_usage": {
+          "go": 60
+        },
+        "training": false,
+        "zdr": false,
+        "limited_regions": true
+      },
+      "has_peak_multipliers": false
+    }
+  ],
+  "oldIds": [
+    "grok-4.5",
+    "glm-5.2",
+    "glm-5.1",
+    "gpt-5.6-luna",
+    "kimi-k3",
+    "kimi-k2.7-code",
+    "kimi-k2.6",
+    "mimo-v2.5",
+    "mimo-v2.5-pro",
+    "minimax-m3",
+    "minimax-m2.7",
+    "qwen3.8-max",
+    "qwen3.7-max",
+    "qwen3.7-plus",
+    "qwen3.6-plus",
+    "deepseek-v4-pro",
+    "deepseek-v4-flash",
+    "hy3"
+  ],
+  "retained": [
+    "deepseek-v4-pro",
+    "gpt-5.6-luna",
+    "kimi-k3",
+    "minimax-m3",
+    "qwen3.8-max",
+    "qwen3.7-plus"
+  ],
+  "added": [
+    "deepseek-v4.1-flash",
+    "glm-5.3",
+    "grok-4.7",
+    "glm-5.3-flash",
+    "gpt-6-luna",
+    "claude-haiku-5-5",
+    "mimo-v2.6-flash",
+    "mimo-v2.6-pro",
+    "minimax-m3.1-flash",
+    "qwen3.8-flash",
+    "kimi-k3.1-pro",
+    "gemini-4-argon",
+    "hy4",
+    "qwen4-max",
+    "longcat-2.5",
+    "step-5",
+    "hy4-flash",
+    "glm-5.4",
+    "minimax-m4",
+    "muse-ember-1.1",
+    "deepseek-v4.1-flash-fast",
+    "glm-5.3-fast",
+    "kimi-k3.1-pro-fast",
+    "kimi-k3.2-flash",
+    "subq-savant-1.4",
+    "subq-savant-1.5"
+  ],
+  "removed": [
+    "grok-4.5",
+    "glm-5.2",
+    "glm-5.1",
+    "kimi-k2.7-code",
+    "kimi-k2.6",
+    "mimo-v2.5",
+    "mimo-v2.5-pro",
+    "minimax-m2.7",
+    "qwen3.7-max",
+    "qwen3.6-plus",
+    "deepseek-v4-flash",
+    "hy3"
+  ],
+  "contributor": [
+    "iceman-contributor-free",
+    "beam-contributor"
+  ],
+  "chatWithAudio": [
+    "mimo-v2.6-flash",
+    "mimo-v2.6-pro",
+    "gemini-4-argon"
+  ]
+}

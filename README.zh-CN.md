@@ -158,7 +158,60 @@ AgentPlan 实时转写的官方 `bigmodel_async` Base URL 和模型保持只读�
 
 当硅基流动仍使用默认模型 `FunAudioLLM/SenseVoiceSmall` 时，每个符合条件的离线转写动作会在创建 running 任务、空转写稿、上传或 Provider 请求前显示一次模型选择提醒；同一批次或并发等待者共享这一次提醒。提醒仅推荐仍适用的内置模型；本次关闭会保持旧模型，不会强制迁移，下次符合条件的动作仍会提醒。用户可以保存所选模型或“不再提醒”。提醒等待期间若外部修改了 Provider、Base URL 或模型，旧选择不会覆盖新配置，需重新发起转写。历史 `TeleAI/TeleSpeechASR` 值仍作为自定义兼容模型保留，不会被强制替换，也不宣称已下线。
 
-AI 纪要分析按顺序支持硅基流动、**OpenCode Go**、阿里百炼、DeepSeek、OpenAI 官方、火山引擎 AgentPlan、Ollama、LM Studio 和自定义兼容接口。全局默认仍是阿里百炼 `deepseek-v4-pro`；切换到 OpenCode Go 时默认使用 `deepseek-v4-flash`，硅基流动默认模型为 `Qwen/Qwen3.5-4B`。OpenCode Go 仅用于 AI 分析，固定使用官方 Base URL `https://opencode.ai/zen/go/v1`，模型选择器采用当前对接文档快照：Grok 4.5、GLM-5.2/5.1、GPT 5.6 Luna、Kimi K3/K2.7 Code/K2.6、MiMo-V2.5/Pro、MiniMax M3/M2.7、Qwen3.8 Max/Qwen3.7 Max/Plus/Qwen3.6 Plus、DeepSeek V4 Pro/Flash、Hy3。插件会按模型自动路由到文档规定的 Chat Completions、Responses 或 Messages 接口。可用模型、订阅额度和数据留存政策可能变化，发送内容前请查阅 [OpenCode Go 对接文档](https://opencode.ai/docs/zh-cn/go)。选择 AgentPlan 后固定使用套餐专属 Base URL `https://ark.cn-beijing.volces.com/api/plan/v3`，并可从套餐当前支持的文本模型中选择豆包 Seed 2.0 Mini/Lite/Pro、豆包 Seed Evolving、DeepSeek V4、MiniMax M2.7/M3、GLM-5.2、Kimi K2.6/K2.7 Code/K3 等型号。Kimi K3 需要 Medium 及以上套餐，尝鲜模型在高峰期可能出现限流。AgentPlan 分析与 AgentPlan ASR 的配置和密钥仍按用途隔离。
+AI 纪要分析按顺序支持硅基流动、**OpenCode Go**、阿里百炼、DeepSeek、OpenAI 官方、火山引擎 AgentPlan、Ollama、LM Studio 和自定义兼容接口。全局默认仍是阿里百炼 `deepseek-v4-pro`，硅基流动默认模型为 `Qwen/Qwen3.5-4B`。
+
+**OpenCode Go** 仅用于已完成转写稿的 AI 文本分析，不会上传录音，也不接入专用转写。首次切换到 OpenCode Go 或模型为空时，默认选择 `deepseek-v4.1-flash`（DeepSeek V4.1 Flash 1214 普通版）。已保存的有效旧型号会保持不变。如果旧配置中的模型 ID 已不在当前目录，Echo Notes 不会静默替换模型，而是在本地阻断自检、手动分析、自动分析与双模型校对，待你在设置中重新选择有效型号后恢复。
+
+OpenCode Go 的分析根地址固定为只读的 `https://opencode.ai/inference/go`，旧固定地址 `https://opencode.ai/zen/go/v1` 会自动归一到该地址（[官方端点说明](https://opencode.ai/docs/console/go/#endpoints)）。插件会根据所选模型闭集映射到 `/openai/v1/chat/completions`（含经官方跨协议转换的 `gemini-4-argon`）、`/openai/v1/responses` 或 `/anthropic/v1/messages`，使用独立的分析 API Key 与单次任务随机且稳定的 `x-opencode-session` 请求头，同一分析的分块、汇总与短摘要补生成共用该会话且不跨任务留存（[Base URL 与会话说明](https://opencode.ai/docs/console/harnesses/#base-urls)）。官方标注 `training: true` 的两款 Contributor 模型（`iceman-contributor-free`、`beam-contributor`）、决策模型与向量模型均未纳入选项（[官方模型字段定义](https://opencode.ai/docs/console/api/models/)）。
+
+<details>
+<summary>展开查看 OpenCode Go 32 款文本模型快照（2026-12-29 核对，排除训练型、决策与向量模型）</summary>
+
+| 型号名称 | 请求 ID | 请求路径 | 备注 |
+| --- | --- | --- | --- |
+| DeepSeek V4.1 Flash 1214 | `deepseek-v4.1-flash` | `/openai/v1/chat/completions` | 首次默认、检查 Global 区域、峰时倍率 |
+| DeepSeek V4 Pro | `deepseek-v4-pro` | `/openai/v1/chat/completions` | 检查 Global 区域、峰时倍率 |
+| GLM-5.3 | `glm-5.3` | `/openai/v1/chat/completions` | — |
+| Grok 4.7 | `grok-4.7` | `/openai/v1/responses` | 地区受限 |
+| GLM-5.3-Flash | `glm-5.3-flash` | `/openai/v1/chat/completions` | — |
+| GPT-5.6 Luna | `gpt-5.6-luna` | `/openai/v1/responses` | — |
+| GPT-6 Luna | `gpt-6-luna` | `/openai/v1/responses` | 地区受限 |
+| Claude Haiku 5.5 | `claude-haiku-5-5` | `/anthropic/v1/messages` | — |
+| Kimi K3 | `kimi-k3` | `/openai/v1/chat/completions` | — |
+| MiMo-V2.6-Flash | `mimo-v2.6-flash` | `/openai/v1/chat/completions` | 仅文本分析 |
+| MiMo-V2.6-Pro | `mimo-v2.6-pro` | `/openai/v1/chat/completions` | 仅文本分析 |
+| MiniMax-M3 | `minimax-m3` | `/anthropic/v1/messages` | — |
+| MiniMax M3.1 Flash | `minimax-m3.1-flash` | `/openai/v1/chat/completions` | — |
+| Qwen3.8 Max | `qwen3.8-max` | `/anthropic/v1/messages` | — |
+| Qwen3.8 Flash | `qwen3.8-flash` | `/anthropic/v1/messages` | — |
+| Qwen3.7 Plus | `qwen3.7-plus` | `/anthropic/v1/messages` | — |
+| Kimi K3.1 Pro | `kimi-k3.1-pro` | `/openai/v1/chat/completions` | — |
+| Gemini 4 Argon | `gemini-4-argon` | `/openai/v1/chat/completions` | 跨协议转换、仅文本分析 |
+| Hy4 | `hy4` | `/openai/v1/chat/completions` | — |
+| Qwen4 Max | `qwen4-max` | `/anthropic/v1/messages` | — |
+| LongCat-2.5 | `longcat-2.5` | `/openai/v1/chat/completions` | 检查 Global 区域 |
+| Step 5 | `step-5` | `/openai/v1/chat/completions` | — |
+| Hy4.1 flash | `hy4-flash` | `/openai/v1/chat/completions` | — |
+| GLM-5.4 | `glm-5.4` | `/openai/v1/chat/completions` | — |
+| MiniMax M4 | `minimax-m4` | `/openai/v1/chat/completions` | — |
+| Muse Ember 1.1 | `muse-ember-1.1` | `/openai/v1/responses` | 地区受限 |
+| DeepSeek V4.1 Flash 1214 Fast | `deepseek-v4.1-flash-fast` | `/openai/v1/chat/completions` | Fast 版、检查 Global 区域、峰时倍率 |
+| GLM-5.3 Fast | `glm-5.3-fast` | `/openai/v1/chat/completions` | Fast 版 |
+| Kimi K3.1 Pro Fast | `kimi-k3.1-pro-fast` | `/openai/v1/chat/completions` | Fast 版 |
+| Kimi K3.2 Flash | `kimi-k3.2-flash` | `/openai/v1/chat/completions` | — |
+| SubQ Savant 1.4 | `subq-savant-1.4` | `/openai/v1/responses` | 地区受限 |
+| SubQ Savant 1.5 | `subq-savant-1.5` | `/openai/v1/responses` | 地区受限 |
+
+</details>
+
+向 OpenCode Go 发送转写文本前，请先确认以下四点风险边界。
+
+- OpenCode Go 官方主要面向编程智能体场景，未将 Echo Notes 列为已验证客户端（[客户端使用说明](https://opencode.ai/docs/console/go/#where-can-i-use-it)）。Echo Notes 始终发送真实客户端身份，绝不伪装客户端或流量。
+- 尽管已排除训练型 Contributor 模型，不同模型的数据留存与 ZDR（零数据留存）规则仍存在差异（[Go 隐私与留存说明](https://opencode.ai/docs/console/go/#privacy)）。发送敏感转写稿前请先核对官方条款。
+- DeepSeek 系列（含工作日峰时倍率）与 LongCat-2.5 可能要求工作区处于 `Global` 区域，Grok 4.7、GPT-6 Luna、Muse Ember 1.1、SubQ Savant 1.4 与 SubQ Savant 1.5 存在地区可用性限制。本项目未验证你的个人账号或工作区资格，不承诺目录中的每一款模型都可在你的账号下调用。
+- 如果在 OpenCode 控制台开启了 `Use balance`，共用 Go 月度额度用尽后可能动用账户余额产生额外消费（[额度与余额说明](https://opencode.ai/docs/console/go/#usage-limits)）。Echo Notes 不会自动换模型、不会切往按量计费接口，也不会修改控制台开关。
+
+选择 AgentPlan 后固定使用套餐专属 Base URL `https://ark.cn-beijing.volces.com/api/plan/v3`，并可从套餐当前支持的文本模型中选择豆包 Seed 2.0 Mini/Lite/Pro、豆包 Seed Evolving、DeepSeek V4、MiniMax M2.7/M3、GLM-5.2、Kimi K2.6/K2.7 Code/K3 等型号。Kimi K3 需要 Medium 及以上套餐，尝鲜模型在高峰期可能出现限流。AgentPlan 分析与 AgentPlan ASR 的配置和密钥仍按用途隔离。
 
 选择 **OpenAI 官方** 后使用固定地址 `https://api.openai.com/v1/responses`，默认模型为 `gpt-6.1-sol`。模型下拉在每项后标注输入和输出单价，单位为美元 / 百万 tokens。2026-11-09 核验的 Standard 标准短上下文参考价分别为 Sol $2/$10、Terra $1/$5、Luna $0.10/$0.50、Astra $10/$50。缓存、超长上下文等按官方费率计费，分块分析会产生多次请求费用。价格随版本核验更新。详见 [OpenAI 官方价格](https://developers.openai.com/api/docs/pricing)。
 
@@ -177,7 +230,7 @@ Echo Notes 只在触发转写、AI 纪要分析或 Echo Memory 记忆提取时�
 - 火山引擎 AgentPlan 实时 ASR 地址：`wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async`
 - 火山引擎 AgentPlan 文本分析地址：`https://ark.cn-beijing.volces.com/api/plan/v3`
 - OpenAI 官方文本分析地址为 `https://api.openai.com/v1/responses`
-- OpenCode Go 文本分析地址：`https://opencode.ai/zen/go/v1`（具体 API 路径由所选模型决定）
+- OpenCode Go 文本分析根地址为 `https://opencode.ai/inference/go`，按所选模型闭集路由到 `/openai/v1/chat/completions`、`/openai/v1/responses` 或 `/anthropic/v1/messages`，使用 Bearer 鉴权与单次任务随机 `x-opencode-session` 请求头，仅发送转写文本且绝不上传音频（[官方端点](https://opencode.ai/docs/console/go/#endpoints)、[Base URL 与会话](https://opencode.ai/docs/console/harnesses/#base-urls)）。
 - Ollama 转写默认地址：`http://localhost:11434/v1`
 - LM Studio 转写默认地址：`http://localhost:1234/v1`
 - AI 分析默认地址：`https://dashscope.aliyuncs.com/compatible-mode/v1`

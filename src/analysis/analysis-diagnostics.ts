@@ -5,8 +5,9 @@ import {
 	AGENTPLAN_ANALYSIS_MODELS,
 	ANALYSIS_PROVIDER_LABELS,
 	OPENCODE_GO_ANALYSIS_BASE_URL,
-	OPENCODE_GO_ANALYSIS_MODELS,
+	getOpenCodeGoAnalysisModelOption,
 	isAnalysisProviderId,
+	isOpenCodeGoAnalysisBaseUrl,
 	type EchoNotesSettings
 } from "../settings/settings";
 
@@ -86,24 +87,53 @@ export function diagnoseAnalysisProviderSettings(
 		});
 	}
 	if (providerId === "opencode-go") {
-		if (baseUrl && normalizeBaseUrl(baseUrl) !== OPENCODE_GO_ANALYSIS_BASE_URL) {
+		if (baseUrl && !isOpenCodeGoAnalysisBaseUrl(baseUrl)) {
 			items.push({
 				severity: "error",
 				title: "OpenCode Go 分析地址不正确",
 				detail: `必须使用官方基础地址 ${OPENCODE_GO_ANALYSIS_BASE_URL}；模型会自动路由到对应接口。`
 			});
 		}
-		if (model && !OPENCODE_GO_ANALYSIS_MODELS.some((option) => option.id === model)) {
+		const selectedModel = model ? getOpenCodeGoAnalysisModelOption(model) : undefined;
+		if (model && !selectedModel) {
 			items.push({
 				severity: "error",
 				title: "模型不在当前 OpenCode Go 清单中",
-				detail: "请从设置页下拉框选择官方文档当前列出的 OpenCode Go 模型。"
+				detail: "当前已保存的模型已下线或不在支持清单中，请前往设置页分析模型下拉框重新选择有效模型；重新选择前无法发起分析。"
+			});
+		}
+		if (selectedModel?.requiresGlobalRegion) {
+			items.push({
+				severity: "info",
+				title: "OpenCode Go 工作区区域提示",
+				detail: "该模型可能需要 OpenCode Console 工作区启用 Global 区域；如遇 403 拒绝访问，请检查工作区区域设置，插件不会自动切换模型。"
+			});
+		}
+		if (selectedModel?.limitedRegions) {
+			items.push({
+				severity: "info",
+				title: "OpenCode Go 地区限制提示",
+				detail: "官方目录标注该模型存在地区限制，实际可用性取决于当前 OpenCode 账号、工作区与服务端策略。"
+			});
+		}
+		if (selectedModel?.hasPeakMultiplier) {
+			items.push({
+				severity: "info",
+				title: "OpenCode Go 峰时倍率提示",
+				detail: "官方目录标注该模型在工作日部分 UTC 时段存在 2 倍峰时计费倍率，具体用量以 OpenCode Console 为准。"
+			});
+		}
+		if (selectedModel?.zdr === false) {
+			items.push({
+				severity: "info",
+				title: "OpenCode Go 留存策略提示",
+				detail: "不同模型遵循各自的数据留存规则（该模型在官方目录中未标注零数据留存 ZDR），敏感内容请确认留存要求并开启分析前脱敏。"
 			});
 		}
 		items.push({
 			severity: "info",
 			title: "OpenCode Go 订阅凭证",
-			detail: "请先订阅 OpenCode Go 并使用对应 API Key；密钥在 Echo Notes 中按服务商与用途隔离保存。"
+			detail: "请先订阅 OpenCode Go 并使用对应 API Key（按服务商与用途隔离保存）。OpenCode Go 主要面向编程智能体，实际可用性以当前工作区与账号资格为准；若在控制台开启 Use balance，套餐用尽后可能产生额外余额消费，插件不会自动切换模型或按量接口。"
 		});
 	}
 	if (providerId === "openai-official") {

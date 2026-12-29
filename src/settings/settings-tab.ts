@@ -71,6 +71,7 @@ import {
 	LOCAL_OPENAI_DIARIZATION_MODEL,
 	LOCAL_OPENAI_MOSS_MODEL,
 	LOCAL_OPENAI_MODEL_OPTIONS,
+	OPENCODE_GO_ANALYSIS_BASE_URL,
 	OPENCODE_GO_ANALYSIS_MODELS,
 	ANALYSIS_TEMPLATE_CATEGORIES,
 	COPY_LANGUAGE_LABELS,
@@ -96,9 +97,11 @@ import {
 	getOfflineTranscriptionProviderDefaults,
 	getTranscriptionProviderOption,
 	getMosiTranscriptionModel,
+	getOpenCodeGoAnalysisModelOption,
 	isAnalysisProviderId,
 	isMemoryProviderId,
 	isOfflineTranscriptionProviderId,
+	isOpenCodeGoAnalysisModelId,
 	normalizeGoogleTranscribeLanguage,
 	normalizeGoogleTranscribeModel,
 	normalizeTranscriptionLanguageForProvider,
@@ -116,6 +119,7 @@ import {
 	type MemoryMode,
 	type MemoryProviderId,
 	type OfflineTranscriptionProviderId,
+	type OpenCodeGoAnalysisModelOption,
 	type OutputStrategy,
 	type RecordingStorageSettings,
 	type RecordingStorageStrategy,
@@ -240,6 +244,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	private deferredSaveTimers = new Map<string, number>();
 	private deferredSaveCallbacks = new Map<string, () => Promise<boolean>>();
 	private pendingTranscriptionSaves = new Map<string, Promise<boolean>>();
+	private analysisModelSaveGeneration = 0;
 	private customTranscriptionModelProvider: OfflineTranscriptionProviderId | null = null;
 	private stopActiveHotkeyCapture: (() => void) | null = null;
 
@@ -2959,17 +2964,20 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 	private renderAnalysisModelSettings(containerEl: HTMLElement): void {
 		this.renderBasicHeading(containerEl, "模型配置");
+		let analysisProviderSelectEl: HTMLSelectElement | null = null;
 		const analysisProviderSetting = new Setting(containerEl)
 			.setName("分析服务商")
 			.setDesc("用于对转写稿生成纪要的服务商。部分服务商使用各自的专属模型和接口，默认仍为阿里百炼。")
-			.addDropdown((dropdown) =>
-				Object.entries(ANALYSIS_PROVIDER_LABELS)
+			.addDropdown((dropdown) => {
+				analysisProviderSelectEl = dropdown.selectEl;
+				return Object.entries(ANALYSIS_PROVIDER_LABELS)
 					.reduce((control, [value, label]) => control.addOption(value, label), dropdown)
 					.setValue(this.plugin.settings.analysisProvider)
 					.onChange(async (value) => {
 						if (!isAnalysisProviderId(value)) {
 							return;
 						}
+						this.analysisModelSaveGeneration += 1;
 						const previous = {
 							analysisProvider: this.plugin.settings.analysisProvider,
 							analysisBaseUrl: this.plugin.settings.analysisBaseUrl,
@@ -2997,20 +3005,23 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 						} finally {
 							controls.forEach((control, index) => { control.disabled = disabled[index] ?? false; });
 						}
-					})
-			);
+					});
+			});
 		analysisProviderSetting.settingEl.dataset.echoNotesGuideTarget = "analysis-provider";
 
 		const isAgentPlanAnalysis = this.plugin.settings.analysisProvider === "volcengine-agentplan";
 		const isOpenCodeGoAnalysis = this.plugin.settings.analysisProvider === "opencode-go";
 		const isOpenAIOfficialAnalysis = this.plugin.settings.analysisProvider === "openai-official";
 		const usesFixedAnalysisBaseUrl = isAgentPlanAnalysis || isOpenCodeGoAnalysis || isOpenAIOfficialAnalysis;
+		const en = this.plugin.settings.copyLanguage === "en";
 		const analysisApiKeyDescription = createFragment();
 		analysisApiKeyDescription.appendText(
 			isAgentPlanAnalysis
 				? "必须使用 AgentPlan 控制台创建的专属 API Key，并与其他用途的密钥隔离保存。"
 				: isOpenCodeGoAnalysis
-					? "请先订阅 OpenCode Go，再使用该工作空间生成的 API Key；密钥仅用于 AI 分析并隔离保存。"
+					? (en
+						? "Use an OpenCode Go workspace API Key, stored per provider for AI analysis only. If Use balance is enabled in console, extra balance may be charged."
+						: "使用 OpenCode Go 工作空间 API Key，仅用于 AI 分析并隔离保存。控制台开启 Use balance 时，超额可能扣减余额。")
 				: "用于调用当前分析服务商，按服务商隔离保存到 Obsidian SecretStorage。"
 		);
 		this.appendProviderSignupLink(analysisApiKeyDescription, this.plugin.settings.analysisProvider);
@@ -3046,7 +3057,10 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				isAgentPlanAnalysis
 					? "选择 AgentPlan 套餐当前支持的文本生成模型；Kimi K3 仅 Medium 及以上套餐可用。"
 					: isOpenCodeGoAnalysis
-						? "选择 OpenCode Go 当前文档列出的模型；不同模型会自动使用对应的 API 协议。"
+						? formatOpenCodeGoModelDescription(
+							getOpenCodeGoAnalysisModelOption(this.plugin.settings.analysisModel),
+							en
+						)
 					: "用于生成纪要分析的文本模型。"
 			);
 		if (isOpenAIOfficialAnalysis) {
@@ -3072,13 +3086,121 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					updatePriceDescription();
 				});
 			});
-		} else if (isAgentPlanAnalysis || isOpenCodeGoAnalysis) {
+		} else if (isOpenCodeGoAnalysis) {
+			analysisModelSetting.controlEl.addClass("echo-notes-settings-control-feedback");
+			const modelValidationEl = analysisModelSetting.controlEl.createDiv({
+				cls: "echo-notes-inline-validation"
+			});
+			const placeholderLabel = en ? "Select a model" : "请选择模型";
+			const reselectWarningText = en
+				? "Saved model is unavailable. Select an available model above to resume analysis and proofreading."
+				: "原保存模型已不可用，请重新选择可用模型以恢复分析与校对。";
+			let selectElRef: HTMLSelectElement | null = null;
+			let placeholderOptionEl: HTMLOptionElement | null = null;
+
+			const syncOpenCodeGoModelState = (): void => {
+				const currentOption = getOpenCodeGoAnalysisModelOption(this.plugin.settings.analysisModel);
+				analysisModelSetting.setDesc(formatOpenCodeGoModelDescription(currentOption, en));
+				if (currentOption) {
+					if (placeholderOptionEl) {
+						placeholderOptionEl.remove();
+						placeholderOptionEl = null;
+					}
+					if (selectElRef) {
+						selectElRef.value = currentOption.id;
+						selectElRef.setAttribute("aria-invalid", "false");
+					}
+					clearStatusIndicator(modelValidationEl);
+					modelValidationEl.hidden = true;
+				} else {
+					if (selectElRef) {
+						if (!placeholderOptionEl) {
+							placeholderOptionEl = selectElRef.createEl("option", {
+								value: OPENCODE_GO_RESELECT_PLACEHOLDER_VALUE,
+								text: placeholderLabel,
+								attr: {
+									disabled: "true",
+									"data-echo-notes-placeholder": "opencode-go-reselect"
+								}
+							});
+							selectElRef.prepend(placeholderOptionEl);
+						}
+						selectElRef.value = OPENCODE_GO_RESELECT_PLACEHOLDER_VALUE;
+						selectElRef.setAttribute("aria-invalid", "true");
+					}
+					modelValidationEl.hidden = false;
+					renderStatusIndicator(
+						modelValidationEl,
+						{ tone: "warning", text: reselectWarningText, live: "polite" },
+						setIcon
+					);
+				}
+			};
+
 			analysisModelSetting.addDropdown((dropdown) => {
-				const options = isAgentPlanAnalysis ? AGENTPLAN_ANALYSIS_MODELS : OPENCODE_GO_ANALYSIS_MODELS;
-				for (const option of options) {
+				selectElRef = dropdown.selectEl;
+				for (const option of OPENCODE_GO_ANALYSIS_MODELS) {
 					dropdown.addOption(option.id, option.label);
 				}
-				if (isAgentPlanAnalysis && !AGENTPLAN_ANALYSIS_MODELS.some((option) => option.id === this.plugin.settings.analysisModel)) {
+				syncOpenCodeGoModelState();
+				return dropdown.onChange(async (value) => {
+					if (!isOpenCodeGoAnalysisModelId(value)) {
+						syncOpenCodeGoModelState();
+						return;
+					}
+					const previousModel = this.plugin.settings.analysisModel;
+					if (value === previousModel) {
+						syncOpenCodeGoModelState();
+						return;
+					}
+					const saveGeneration = ++this.analysisModelSaveGeneration;
+					const lockedControls = [dropdown.selectEl, analysisProviderSelectEl].filter(
+						(control): control is HTMLSelectElement => Boolean(control)
+					);
+					const previousDisabled = lockedControls.map((control) => control.disabled);
+					lockedControls.forEach((control) => { control.disabled = true; });
+					try {
+						this.plugin.settings.analysisModel = value;
+						await this.plugin.saveSettings();
+						if (
+							saveGeneration !== this.analysisModelSaveGeneration ||
+							this.plugin.settings.analysisProvider !== "opencode-go"
+						) {
+							return;
+						}
+						syncOpenCodeGoModelState();
+					} catch (error) {
+						if (
+							saveGeneration !== this.analysisModelSaveGeneration ||
+							this.plugin.settings.analysisProvider !== "opencode-go"
+						) {
+							return;
+						}
+						this.plugin.settings.analysisModel = previousModel;
+						syncOpenCodeGoModelState();
+						new Notice(
+							en
+								? `Failed to save OpenCode Go model: ${getSanitizedErrorMessage(error)}`
+								: `OpenCode Go 分析模型保存失败：${getSanitizedErrorMessage(error)}`
+						);
+					} finally {
+						if (saveGeneration === this.analysisModelSaveGeneration) {
+							lockedControls.forEach((control, index) => {
+								if (control.isConnected) {
+									control.disabled = previousDisabled[index] ?? false;
+								}
+							});
+						}
+					}
+				});
+			});
+			analysisModelSetting.controlEl.append(modelValidationEl);
+		} else if (isAgentPlanAnalysis) {
+			analysisModelSetting.addDropdown((dropdown) => {
+				for (const option of AGENTPLAN_ANALYSIS_MODELS) {
+					dropdown.addOption(option.id, option.label);
+				}
+				if (!AGENTPLAN_ANALYSIS_MODELS.some((option) => option.id === this.plugin.settings.analysisModel)) {
 					dropdown.addOption(
 						this.plugin.settings.analysisModel,
 						`当前自定义模型：${this.plugin.settings.analysisModel}`
@@ -3114,13 +3236,15 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					: isAgentPlanAnalysis
 					? "AgentPlan OpenAI-compatible Chat API 专属地址；使用普通方舟地址不会抵扣 AgentPlan 套餐额度。"
 					: isOpenCodeGoAnalysis
-						? "OpenCode Go 官方基础地址；模型会自动路由至 Chat Completions、Responses 或 Messages 接口。"
+						? (en
+							? "Fixed official OpenCode Go base URL (read-only). Routes by selected model without switching to pay-as-you-go endpoints."
+							: "OpenCode Go 官方固定地址（只读），按所选模型自动路由，不切换至按量接口。")
 					: "OpenAI-compatible chat completions 基础地址。请确认所选服务商支持 {Base URL}/chat/completions。"
 			);
 		baseUrlSetting.addText((text) => {
 			text
 				.setPlaceholder(this.getAnalysisProviderDefaults().analysisBaseUrl)
-				.setValue(this.plugin.settings.analysisBaseUrl)
+				.setValue(isOpenCodeGoAnalysis ? OPENCODE_GO_ANALYSIS_BASE_URL : this.plugin.settings.analysisBaseUrl)
 				.setDisabled(usesFixedAnalysisBaseUrl);
 			if (!usesFixedAnalysisBaseUrl) {
 				this.bindDeferredTextSave(baseUrlSetting, "analysis-base-url", text.inputEl, async (value) => {
@@ -4373,7 +4497,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 			}
 			: provider === "opencode-go"
 			? {
-				text: "获取 OpenCode Go API Key",
+				text: this.plugin.settings.copyLanguage === "en" ? "Get OpenCode Go API Key" : "获取 OpenCode Go API Key",
 				href: "https://opencode.ai/go?ref=YD4XM7Z5CY"
 			}
 			: provider === "volcengine-agentplan"
@@ -4687,6 +4811,41 @@ function getDiagnosticSeverityLabel(severity: ProviderDiagnosticSeverity): strin
 
 function getDiagnosticStatusTone(severity: ProviderDiagnosticSeverity): StatusIndicatorTone {
 	return severity === "error" ? "failed" : severity === "warning" ? "warning" : "neutral";
+}
+
+const OPENCODE_GO_RESELECT_PLACEHOLDER_VALUE = "";
+
+function formatOpenCodeGoModelDescription(
+	option: OpenCodeGoAnalysisModelOption | undefined,
+	en: boolean
+): string {
+	const parts: string[] = [
+		en
+			? "Lists 32 OpenCode Go text models marked in the official catalog as not using inputs for training. Model-specific retention rules apply."
+			: "仅列出 32 款官方目录标明不将输入用于训练的 OpenCode Go 文本模型；留存策略以各模型官方说明为准。"
+	];
+	if (option?.requiresGlobalRegion) {
+		parts.push(
+			en
+				? "Selected model may require a Global workspace region."
+				: "当前模型可能需工作区启用 Global 区域。"
+		);
+	}
+	if (option?.hasPeakMultiplier) {
+		parts.push(
+			en
+				? "Peak weekday usage multipliers may apply."
+				: "工作日峰时可能按倍率计入月度额度。"
+		);
+	}
+	if (option?.limitedRegions) {
+		parts.push(
+			en
+				? "Selected model has regional availability limits."
+				: "当前模型存在地区可用性限制。"
+		);
+	}
+	return parts.join(" ");
 }
 
 function validateBaseUrl(value: string): string | undefined {

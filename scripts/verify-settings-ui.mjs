@@ -121,6 +121,68 @@ body .modal.mod-settings select.dropdown:not(.is-measuring) {
 }
 `;
 
+const EXPECTED_OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go";
+const EXPECTED_OPENCODE_GO_LEGACY_BASE_URL = "https://opencode.ai/zen/go/v1";
+const EXPECTED_OPENCODE_GO_DEFAULT_MODEL = "deepseek-v4.1-flash";
+const EXPECTED_OPENCODE_GO_MODELS = [
+	{ id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash 1214" },
+	{ id: "deepseek-v4-pro", label: "DeepSeek V4 Pro" },
+	{ id: "glm-5.3", label: "GLM-5.3" },
+	{ id: "grok-4.7", label: "Grok 4.7" },
+	{ id: "glm-5.3-flash", label: "GLM-5.3-Flash" },
+	{ id: "gpt-5.6-luna", label: "GPT-5.6 Luna" },
+	{ id: "gpt-6-luna", label: "GPT-6 Luna" },
+	{ id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
+	{ id: "kimi-k3", label: "Kimi K3" },
+	{ id: "mimo-v2.6-flash", label: "MiMo-V2.6-Flash" },
+	{ id: "mimo-v2.6-pro", label: "MiMo-V2.6-Pro" },
+	{ id: "minimax-m3", label: "MiniMax-M3" },
+	{ id: "minimax-m3.1-flash", label: "MiniMax M3.1 Flash" },
+	{ id: "qwen3.8-max", label: "Qwen3.8 Max" },
+	{ id: "qwen3.8-flash", label: "Qwen3.8 Flash" },
+	{ id: "qwen3.7-plus", label: "Qwen3.7 Plus" },
+	{ id: "kimi-k3.1-pro", label: "Kimi K3.1 Pro" },
+	{ id: "gemini-4-argon", label: "Gemini 4 Argon" },
+	{ id: "hy4", label: "Hy4" },
+	{ id: "qwen4-max", label: "Qwen4 Max" },
+	{ id: "longcat-2.5", label: "LongCat-2.5" },
+	{ id: "step-5", label: "Step 5" },
+	{ id: "hy4-flash", label: "Hy4.1 flash" },
+	{ id: "glm-5.4", label: "GLM-5.4" },
+	{ id: "minimax-m4", label: "MiniMax M4" },
+	{ id: "muse-ember-1.1", label: "Muse Ember 1.1" },
+	{ id: "deepseek-v4.1-flash-fast", label: "DeepSeek V4.1 Flash 1214 Fast" },
+	{ id: "glm-5.3-fast", label: "GLM-5.3 Fast" },
+	{ id: "kimi-k3.1-pro-fast", label: "Kimi K3.1 Pro Fast" },
+	{ id: "kimi-k3.2-flash", label: "Kimi K3.2 Flash" },
+	{ id: "subq-savant-1.4", label: "SubQ Savant 1.4" },
+	{ id: "subq-savant-1.5", label: "SubQ Savant 1.5" }
+];
+const EXCLUDED_OPENCODE_GO_MODEL_IDS = [
+	"iceman-contributor-free",
+	"beam-contributor",
+	"grok-4.5",
+	"glm-5.2",
+	"glm-5.1",
+	"kimi-k2.7-code",
+	"kimi-k2.6",
+	"mimo-v2.5",
+	"mimo-v2.5-pro",
+	"minimax-m2.7",
+	"qwen3.7-max",
+	"qwen3.6-plus",
+	"deepseek-v4-flash",
+	"hy3",
+	"jev-1.14",
+	"gemini-decision-1",
+	"gpt-6-luna-decision",
+	"gemini-decision-2",
+	"jev-1.16",
+	"text-embedding-3-small",
+	"qwen3-embedding-8b",
+	"gemini-embedding-2"
+];
+
 const VIEWPORTS = [
 	{ name: "desktop-1280", width: 1280, height: 900, mobileShell: false, stackedSettings: false },
 	{ name: "desktop-768", width: 768, height: 900, mobileShell: false, stackedSettings: true },
@@ -4022,32 +4084,18 @@ async function verifyTabs(page) {
 		"OpenCode Go 分析模型应在基础配置中使用下拉框展示"
 	);
 	assert(
-		await openCodeGoAnalysisModel.locator("select:not([aria-hidden=\"true\"])").inputValue() === "deepseek-v4-flash",
+		await openCodeGoAnalysisModel.locator("select:not([aria-hidden=\"true\"])").inputValue() === EXPECTED_OPENCODE_GO_DEFAULT_MODEL,
 		"OpenCode Go 默认分析模型不正确"
 	);
 	assert(
 		JSON.stringify(await getSettingOptionValues(page, "分析模型")) ===
-			JSON.stringify([
-				"grok-4.5",
-				"glm-5.2",
-				"glm-5.1",
-				"gpt-5.6-luna",
-				"kimi-k3",
-				"kimi-k2.7-code",
-				"kimi-k2.6",
-				"mimo-v2.5",
-				"mimo-v2.5-pro",
-				"minimax-m3",
-				"minimax-m2.7",
-				"qwen3.8-max",
-				"qwen3.7-max",
-				"qwen3.7-plus",
-				"qwen3.6-plus",
-				"deepseek-v4-pro",
-				"deepseek-v4-flash",
-				"hy3"
-			]),
-		"OpenCode Go 模型清单不符合官方文档快照"
+			JSON.stringify(EXPECTED_OPENCODE_GO_MODELS.map((item) => item.id)),
+		"OpenCode Go 模型清单 ID 或顺序不符合 32 款官方文档快照"
+	);
+	assert(
+		JSON.stringify(await getSettingOptionLabels(page, "分析模型")) ===
+			JSON.stringify(EXPECTED_OPENCODE_GO_MODELS.map((item) => item.label)),
+		"OpenCode Go 模型展示名称不符合 32 款官方文档快照"
 	);
 	analysisAdvanced = activePanel.locator(
 		'.echo-notes-settings-section-panel:not([hidden]) .echo-notes-settings-advanced'
@@ -4060,8 +4108,8 @@ async function verifyTabs(page) {
 	const openCodeGoBaseUrl = (await getActiveSetting(page, "分析 Base URL")).locator("input");
 	assert(
 		await openCodeGoBaseUrl.isDisabled() &&
-		await openCodeGoBaseUrl.inputValue() === "https://opencode.ai/zen/go/v1",
-		"OpenCode Go Base URL 应为只读官方地址"
+		await openCodeGoBaseUrl.inputValue() === EXPECTED_OPENCODE_GO_BASE_URL,
+		"OpenCode Go Base URL 应为只读官方新根地址"
 	);
 
 	await selectSettingOption(page, "分析服务商", "volcengine-agentplan");
@@ -4231,6 +4279,510 @@ async function verifyTabs(page) {
 	}
 	}
 	await pickerModal.waitFor({ state: "detached" });
+}
+
+async function verifyOpenCodeGoSettings(page) {
+	const secretIds = [
+		"echo-notes-analysis-api-key-opencode-go",
+		"echo-notes-analysis-api-key-custom-openai-compatible"
+	];
+	const snapshot = await page.evaluate(({ id, secretIds }) => {
+		const plugin = window.app.plugins.plugins[id];
+		return {
+			settings: JSON.stringify(plugin.settings),
+			navigation: {
+				activeSettingsStage: plugin.settingTab.activeSettingsStage,
+				activeAnalysisSettingsSection: plugin.settingTab.activeAnalysisSettingsSection
+			},
+			secrets: secretIds.map((key) => window.app.secretStorage.getSecret(key))
+		};
+	}, { id: PLUGIN_ID, secretIds });
+	const outboundRequests = [];
+	const onRequest = (request) => {
+		const url = request.url();
+		if (/^https?:\/\//i.test(url) && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(url)) {
+			outboundRequests.push(url);
+		}
+	};
+	page.on("request", onRequest);
+	const layouts = [];
+	try {
+		// 安装渲染器级外发请求观测，并用非外发 data: URL 做 positive-control 验证观测链路有效。
+		const probeCount = await page.evaluate(async () => {
+			window.__echoGoOrigFetch = window.fetch;
+			window.__echoGoFetchUrls = [];
+			window.fetch = (...args) => {
+				const rawUrl = typeof args[0] === "string" ? args[0] : args[0]?.url ?? "";
+				window.__echoGoFetchUrls.push(String(rawUrl));
+				return window.__echoGoOrigFetch.apply(window, args);
+			};
+			try {
+				await window.fetch("data:text/plain,echo-go-observer-probe");
+			} catch {
+				// 忽略 data URL 兼容差异，仅校验调用已被观测到。
+			}
+			const captured = window.__echoGoFetchUrls.length;
+			window.__echoGoFetchUrls = [];
+			return captured;
+		});
+		assert(probeCount === 1, `OpenCode Go 零外发观测器 positive-control 未生效：${probeCount}`);
+
+		await page.evaluate(async (id) => {
+			const plugin = window.app.plugins.plugins[id];
+			plugin.settings.analysisEnabled = true;
+			plugin.settings.copyLanguage = "zh";
+			plugin.settings.analysisProvider = "aliyun-bailian";
+			plugin.settings.analysisModel = "deepseek-v4-pro";
+			await plugin.saveSettings();
+			plugin.settingTab.showDestination("analysis-model");
+		}, PLUGIN_ID);
+
+		// 1. 首次切换至 OpenCode Go：默认 deepseek-v4.1-flash、32 款目录顺序与 Fast/普通区分、排除项检查。
+		await selectSettingOption(page, "分析服务商", "opencode-go");
+		let modelSetting = await getActiveSetting(page, "分析模型");
+		let modelSelect = modelSetting.locator('select:not([aria-hidden="true"])');
+		assert(await modelSelect.inputValue() === EXPECTED_OPENCODE_GO_DEFAULT_MODEL, "首次切换 OpenCode Go 默认模型应为 deepseek-v4.1-flash");
+		assert(await modelSelect.getAttribute("aria-invalid") === "false", "有效 Go 模型不应标记 aria-invalid");
+		const optionIds = await getSettingOptionValues(page, "分析模型");
+		const optionLabels = await getSettingOptionLabels(page, "分析模型");
+		assert(optionIds.length === 32, `OpenCode Go 模型数量应为 32，实际 ${optionIds.length}`);
+		assert(JSON.stringify(optionIds) === JSON.stringify(EXPECTED_OPENCODE_GO_MODELS.map((item) => item.id)), "OpenCode Go 32 款模型 ID/顺序不一致");
+		assert(JSON.stringify(optionLabels) === JSON.stringify(EXPECTED_OPENCODE_GO_MODELS.map((item) => item.label)), "OpenCode Go 32 款模型展示名不一致");
+		for (const excludedId of EXCLUDED_OPENCODE_GO_MODEL_IDS) {
+			assert(!optionIds.includes(excludedId), `OpenCode Go 下拉不应包含已排除/移出模型：${excludedId}`);
+		}
+		assert(
+			optionLabels.includes("DeepSeek V4.1 Flash 1214") &&
+			optionLabels.includes("DeepSeek V4.1 Flash 1214 Fast") &&
+			optionLabels.includes("GLM-5.3") &&
+			optionLabels.includes("GLM-5.3 Fast") &&
+			optionLabels.includes("Kimi K3.1 Pro") &&
+			optionLabels.includes("Kimi K3.1 Pro Fast"),
+			"OpenCode Go Fast 与普通版本展示名称必须可清晰区分"
+		);
+
+		// 2. 键盘焦点切换 + 持久化 + 仅针对当前所选模型的可操作提示（无重复冗余）。
+		const defaultDesc = await modelSetting.locator(".setting-item-description").textContent();
+		assert(
+			(defaultDesc.match(/Global/g) ?? []).length === 1 && defaultDesc.includes("峰时") && !defaultDesc.includes("Use balance"),
+			`默认 DeepSeek 模型描述应仅出现一次 Global 提示且不重复 Use balance：${defaultDesc}`
+		);
+		await modelSelect.focus();
+		assert(await modelSelect.evaluate((el) => document.activeElement === el), "分析模型下拉框应可通过键盘获得焦点");
+		await modelSelect.selectOption("grok-4.7");
+		await page.waitForFunction((id) => window.app.plugins.plugins[id].settings.analysisModel === "grok-4.7", PLUGIN_ID);
+		const grokDesc = await modelSetting.locator(".setting-item-description").textContent();
+		assert(grokDesc.includes("地区可用性限制") && !grokDesc.includes("Global"), `地区受限模型描述应仅提示地区限制而不附带无关 Global 提示：${grokDesc}`);
+		const savedAfterKeyboard = await page.evaluate(async (id) => (await window.app.plugins.plugins[id].loadData()).analysisModel, PLUGIN_ID);
+		assert(savedAfterKeyboard === "grok-4.7", "OpenCode Go 模型选择未持久化");
+
+		// 3. 有效态下保存失败回滚 + 并发服务商切换时旧 Go 模型延迟拒绝不得覆盖新服务商模型。
+		await page.evaluate((id) => {
+			const plugin = window.app.plugins.plugins[id];
+			window.__echoGoOrigSave = plugin.saveSettings;
+			plugin.saveSettings = async () => { throw new Error("synthetic-opencode-go-save-failure"); };
+		}, PLUGIN_ID);
+		try {
+			await modelSelect.selectOption("glm-5.3");
+			await page.waitForFunction((id) => {
+				const item = [...document.querySelectorAll('.echo-notes-settings-panel:not([hidden]) .setting-item')]
+					.find((el) => el.querySelector('.setting-item-name')?.textContent === '分析模型');
+				const select = item?.querySelector('select:not([aria-hidden="true"])');
+				return window.app.plugins.plugins[id].settings.analysisModel === "grok-4.7"
+					&& select?.value === "grok-4.7"
+					&& !select?.disabled;
+			}, PLUGIN_ID);
+		} finally {
+			await page.evaluate((id) => {
+				window.app.plugins.plugins[id].saveSettings = window.__echoGoOrigSave;
+				delete window.__echoGoOrigSave;
+				document.querySelectorAll(".notice").forEach((notice) => notice.remove());
+			}, PLUGIN_ID);
+		}
+
+		// 3b. 挂起 Go 模型保存并延迟 reject，同时切换分析服务商：断言保存期间锁定服务商下拉且过期 reject 不覆盖新服务商模型。
+		await page.evaluate((id) => {
+			const plugin = window.app.plugins.plugins[id];
+			const originalSave = plugin.saveSettings;
+			window.__echoGoRaceOrigSave = originalSave;
+			let interceptedFirst = false;
+			plugin.saveSettings = function (...args) {
+				if (!interceptedFirst) {
+					interceptedFirst = true;
+					return new Promise((_, reject) => {
+						window.__echoGoRejectStaleSave = () => reject(new Error("synthetic-stale-go-save-rejection"));
+					});
+				}
+				return originalSave.apply(this, args);
+			};
+		}, PLUGIN_ID);
+		try {
+			await modelSelect.selectOption("glm-5.3");
+			await page.waitForFunction(() => typeof window.__echoGoRejectStaleSave === "function");
+			const providerSelect = (await getActiveSetting(page, "分析服务商")).locator('select:not([aria-hidden="true"])');
+			assert(await modelSelect.isDisabled() && await providerSelect.isDisabled(), "Go 模型保存期间必须同时锁定模型与分析服务商下拉框");
+			// 模拟在延迟拒绝前发生服务商切换（解除临时禁用后经真实服务商下拉切换到 siliconflow），再触发旧保存 reject。
+			await providerSelect.evaluate((el) => { el.disabled = false; });
+			await selectSettingOption(page, "分析服务商", "siliconflow");
+			await page.evaluate(async () => {
+				window.__echoGoRejectStaleSave?.();
+				await new Promise((resolve) => window.setTimeout(resolve, 40));
+			});
+			const afterRace = await page.evaluate((id) => ({
+				provider: window.app.plugins.plugins[id].settings.analysisProvider,
+				model: window.app.plugins.plugins[id].settings.analysisModel
+			}), PLUGIN_ID);
+			assert(
+				afterRace.provider === "siliconflow" && afterRace.model === "Qwen/Qwen3.5-4B",
+				`过期 Go 模型保存拒绝覆盖了新服务商配置：${JSON.stringify(afterRace)}`
+			);
+			assert(
+				(await getSettingTextValue(page, "分析模型")) === "Qwen/Qwen3.5-4B",
+				"过期 Go 模型保存拒绝影响了新服务商界面"
+			);
+		} finally {
+			await page.evaluate((id) => {
+				if (window.__echoGoRaceOrigSave) {
+					window.app.plugins.plugins[id].saveSettings = window.__echoGoRaceOrigSave;
+					delete window.__echoGoRaceOrigSave;
+				}
+				delete window.__echoGoRejectStaleSave;
+				document.querySelectorAll(".notice").forEach((notice) => notice.remove());
+			}, PLUGIN_ID);
+		}
+		await selectSettingOption(page, "分析服务商", "opencode-go");
+		modelSetting = await getActiveSetting(page, "分析模型");
+		modelSelect = modelSetting.locator('select:not([aria-hidden="true"])');
+
+		// 4. 保留的 6 款有效旧模型 + 旧 URL 归一化。
+		await page.evaluate(async ({ id, legacyUrl }) => {
+			const plugin = window.app.plugins.plugins[id];
+			const nextData = {
+				...(await plugin.loadData() ?? {}),
+				...plugin.settings,
+				analysisEnabled: true,
+				analysisProvider: "opencode-go",
+				analysisBaseUrl: legacyUrl,
+				analysisModel: "gpt-5.6-luna"
+			};
+			await plugin.saveData(nextData);
+			await plugin.loadSettings();
+			window.app.setting.close();
+			window.app.setting.open();
+			await window.app.setting.openTabById(id);
+			plugin.settingTab.showDestination("analysis-model");
+		}, { id: PLUGIN_ID, legacyUrl: EXPECTED_OPENCODE_GO_LEGACY_BASE_URL });
+		await getActivePanel(page).getByRole("tab", { name: "模型配置", exact: true }).waitFor();
+		modelSetting = await getActiveSetting(page, "分析模型");
+		modelSelect = modelSetting.locator('select:not([aria-hidden="true"])');
+		assert(await modelSelect.inputValue() === "gpt-5.6-luna", "保留的旧有效 Go 模型 gpt-5.6-luna 应原样保持");
+		assert((await getSettingOptionValues(page, "分析模型")).length === 32, "有效旧模型不应插入重新选择占位项");
+		assert(await modelSelect.getAttribute("aria-invalid") === "false", "有效旧模型不应标记 aria-invalid");
+		assert(
+			await page.evaluate((id) => window.app.plugins.plugins[id].settings.analysisBaseUrl, PLUGIN_ID) === EXPECTED_OPENCODE_GO_BASE_URL,
+			"旧 OpenCode Go URL 应自动归一为新根地址"
+		);
+
+		// 5. 失效旧模型（deepseek-v4-flash）与任意非目录哨兵字符串：重新选择态 + 零回显 + 占位守卫 + 重载持久化 + 自检阻断。
+		const invalidCases = [
+			{ model: "deepseek-v4-flash", baseUrl: EXPECTED_OPENCODE_GO_LEGACY_BASE_URL, leakTokens: ["deepseek-v4-flash", "zen/go/v1"] },
+			{ model: "untrusted-raw-go-sentinel-9f3a", baseUrl: "https://untrusted-go.invalid/v9", leakTokens: ["untrusted-raw-go-sentinel-9f3a", "untrusted-go.invalid"] }
+		];
+		for (const invalidCase of invalidCases) {
+			await page.evaluate(async ({ id, invalidCase }) => {
+				const plugin = window.app.plugins.plugins[id];
+				const nextData = {
+					...(await plugin.loadData() ?? {}),
+					...plugin.settings,
+					analysisEnabled: true,
+					copyLanguage: "zh",
+					analysisProvider: "opencode-go",
+					analysisBaseUrl: invalidCase.baseUrl,
+					analysisModel: invalidCase.model
+				};
+				await plugin.saveData(nextData);
+				await plugin.loadSettings();
+				window.app.setting.close();
+				window.app.setting.open();
+				await window.app.setting.openTabById(id);
+				plugin.settingTab.showDestination("analysis-model");
+			}, { id: PLUGIN_ID, invalidCase });
+			await getActivePanel(page).getByRole("tab", { name: "模型配置", exact: true }).waitFor();
+
+			const stateAfterLoad = await page.evaluate((id) => ({
+				analysisBaseUrl: window.app.plugins.plugins[id].settings.analysisBaseUrl,
+				analysisModel: window.app.plugins.plugins[id].settings.analysisModel
+			}), PLUGIN_ID);
+			assert(stateAfterLoad.analysisBaseUrl === EXPECTED_OPENCODE_GO_BASE_URL, "失效 Go 配置的旧/非法 URL 必须归一为新根地址");
+			assert(stateAfterLoad.analysisModel === invalidCase.model, `失效 Go 模型不得在加载时静默回退：期望 ${invalidCase.model}，实际 ${stateAfterLoad.analysisModel}`);
+
+			modelSetting = await getActiveSetting(page, "分析模型");
+			modelSelect = modelSetting.locator('select:not([aria-hidden="true"])');
+			assert(await modelSelect.inputValue() === "", "失效 Go 模型下拉应选中禁用占位项");
+			assert(await modelSelect.getAttribute("aria-invalid") === "true", "失效 Go 模型下拉应标记 aria-invalid=true");
+			const invalidOptionInfo = await modelSelect.locator("option").evaluateAll((options) => options.map((opt) => ({
+				value: opt.value,
+				label: opt.textContent.trim(),
+				disabled: opt.disabled,
+				placeholder: opt.dataset.echoNotesPlaceholder ?? null
+			})));
+			assert(invalidOptionInfo.length === 33, `失效态应为 1 个禁用占位项 + 32 个有效选项，实际 ${invalidOptionInfo.length}`);
+			assert(
+				invalidOptionInfo[0].value === "" && invalidOptionInfo[0].disabled && invalidOptionInfo[0].placeholder === "opencode-go-reselect",
+				`失效态首项必须是禁用占位项：${JSON.stringify(invalidOptionInfo[0])}`
+			);
+			assert(
+				JSON.stringify(invalidOptionInfo.slice(1).map((item) => item.value)) === JSON.stringify(EXPECTED_OPENCODE_GO_MODELS.map((item) => item.id)),
+				"失效态占位项之后必须完整保留 32 款有效选项"
+			);
+			const validationEl = modelSetting.locator(".echo-notes-inline-validation");
+			assert(await validationEl.isVisible() && await validationEl.getAttribute("data-status-tone") === "warning", "失效 Go 模型应展示行内警告提示");
+
+			// #12 零回显断言：设置页与选项不得出现原始失效字符串或非法 URL。
+			const settingsModalText = await page.locator(".modal.mod-settings").textContent();
+			for (const token of invalidCase.leakTokens) {
+				assert(!settingsModalText.includes(token), `设置页 DOM 泄露了原始失效配置字符串：${token}`);
+				assert(!invalidOptionInfo.some((opt) => opt.value.includes(token) || opt.label.includes(token)), `下拉选项泄露了原始失效字符串：${token}`);
+			}
+
+			// #17 占位值 onChange 守卫：尝试触发空占位值 change 不得把空值写回设置。
+			await modelSelect.evaluate((el) => {
+				el.value = "";
+				el.dispatchEvent(new Event("change", { bubbles: true }));
+			});
+			assert(
+				await page.evaluate((id) => window.app.plugins.plugins[id].settings.analysisModel, PLUGIN_ID) === invalidCase.model,
+				"触发占位值 change 不得清空已保存的失效模型标识"
+			);
+
+			// 重载持久化断言：再次关闭、loadSettings 并重开，失效态和提示必须完整保留。
+			await page.evaluate(async (id) => {
+				const plugin = window.app.plugins.plugins[id];
+				window.app.setting.close();
+				await plugin.loadSettings();
+				window.app.setting.open();
+				await window.app.setting.openTabById(id);
+				plugin.settingTab.showDestination("analysis-model");
+			}, PLUGIN_ID);
+			await getActivePanel(page).getByRole("tab", { name: "模型配置", exact: true }).waitFor();
+			modelSetting = await getActiveSetting(page, "分析模型");
+			modelSelect = modelSetting.locator('select:not([aria-hidden="true"])');
+			assert(
+				await page.evaluate((id) => window.app.plugins.plugins[id].settings.analysisModel, PLUGIN_ID) === invalidCase.model,
+				"重载插件后失效 Go 模型被意外覆盖"
+			);
+			assert(await modelSelect.inputValue() === "" && await modelSelect.getAttribute("aria-invalid") === "true", "重载后重新选择占位状态丢失");
+			assert(await modelSetting.locator(".echo-notes-inline-validation").isVisible(), "重载后失效模型提示被冲掉");
+
+			// 展开高级配置：检查只读新 URL 并运行本地自检（必须阻断且零回显、零外发）。
+			const advanced = getActivePanel(page).locator('.echo-notes-settings-section-panel:not([hidden]) .echo-notes-settings-advanced').first();
+			if (await advanced.getAttribute("open") === null) {
+				await advanced.locator("summary").click();
+			}
+			const baseUrlSetting = await getActiveSetting(page, "分析 Base URL");
+			const baseUrlInput = baseUrlSetting.locator("input");
+			const baseUrlDesc = await baseUrlSetting.locator(".setting-item-description").textContent();
+			assert(await baseUrlInput.isDisabled() && await baseUrlInput.inputValue() === EXPECTED_OPENCODE_GO_BASE_URL, "失效态只读 Base URL 仍应显示官方新根地址");
+			assert(
+				!baseUrlDesc.includes("/openai/v1/chat/completions") &&
+				!baseUrlDesc.includes("/openai/v1/responses") &&
+				!baseUrlDesc.includes("/anthropic/v1/messages"),
+				`Base URL 描述不应堆砌原始协议路径：${baseUrlDesc}`
+			);
+			await (await getActiveSetting(page, "分析配置自检")).getByRole("button", { name: "检查分析配置", exact: true }).click();
+			const diagModal = page.locator(".modal").filter({ has: page.locator(".echo-notes-provider-diagnostics-modal") });
+			await diagModal.waitFor({ state: "visible" });
+			const diagSummaryTone = await diagModal.locator(".echo-notes-provider-diagnostics-summary").getAttribute("data-status-tone");
+			const diagText = await diagModal.textContent();
+			assert(diagSummaryTone === "failed" && diagText.includes("存在需要先处理的问题"), `失效 Go 模型本地自检未阻断：${diagText}`);
+			for (const token of invalidCase.leakTokens) {
+				assert(!diagText.includes(token), `本地自检弹窗泄露了原始失效配置字符串：${token}`);
+			}
+			if (await diagModal.locator(".modal-close-button").count() > 0) {
+				await diagModal.locator(".modal-close-button").click();
+			} else {
+				await page.keyboard.press("Escape");
+			}
+			await diagModal.waitFor({ state: "detached" });
+		}
+
+		// 6. 失效态保存失败回滚 + 重新选择有效模型后恢复。
+		modelSetting = await getActiveSetting(page, "分析模型");
+		modelSelect = modelSetting.locator('select:not([aria-hidden="true"])');
+		await page.evaluate((id) => {
+			const plugin = window.app.plugins.plugins[id];
+			window.__echoGoOrigSave = plugin.saveSettings;
+			plugin.saveSettings = async () => { throw new Error("synthetic-opencode-go-reselect-failure"); };
+		}, PLUGIN_ID);
+		try {
+			await modelSelect.selectOption("kimi-k3.1-pro");
+			await page.waitForFunction((id) => {
+				const item = [...document.querySelectorAll('.echo-notes-settings-panel:not([hidden]) .setting-item')]
+					.find((el) => el.querySelector('.setting-item-name')?.textContent === '分析模型');
+				const select = item?.querySelector('select:not([aria-hidden="true"])');
+				return window.app.plugins.plugins[id].settings.analysisModel === "untrusted-raw-go-sentinel-9f3a"
+					&& select?.value === ""
+					&& select?.getAttribute("aria-invalid") === "true"
+					&& !select?.disabled;
+			}, PLUGIN_ID);
+		} finally {
+			await page.evaluate((id) => {
+				window.app.plugins.plugins[id].saveSettings = window.__echoGoOrigSave;
+				delete window.__echoGoOrigSave;
+				document.querySelectorAll(".notice").forEach((notice) => notice.remove());
+			}, PLUGIN_ID);
+		}
+
+		await modelSelect.selectOption("kimi-k3.1-pro");
+		await page.waitForFunction((id) => window.app.plugins.plugins[id].settings.analysisModel === "kimi-k3.1-pro", PLUGIN_ID);
+		assert(await modelSelect.inputValue() === "kimi-k3.1-pro", "重新选择有效 Go 模型后下拉值未更新");
+		assert((await getSettingOptionValues(page, "分析模型")).length === 32, "重新选择有效 Go 模型后应移除占位项");
+		assert(await modelSelect.getAttribute("aria-invalid") === "false", "重新选择有效 Go 模型后应清除 aria-invalid");
+		assert(!(await modelSetting.locator(".echo-notes-inline-validation").isVisible()), "重新选择有效 Go 模型后应隐藏警告提示");
+		const savedReselected = await page.evaluate(async (id) => (await window.app.plugins.plugins[id].loadData()).analysisModel, PLUGIN_ID);
+		assert(savedReselected === "kimi-k3.1-pro", "重新选择有效 Go 模型未持久化");
+
+		// 7. 中英文 × 视口（含 554px 窄面板与 375px 窄屏）× 深浅主题布局矩阵（覆盖失效重选态与有效态）。
+		const viewports = [...VIEWPORTS, { ...VIEWPORTS[0], name: "desktop-panel-554", panelWidth: 554 }];
+		const statesToCheck = [
+			{ mode: "valid", model: "deepseek-v4.1-flash" },
+			{ mode: "invalid", model: "deepseek-v4-flash" }
+		];
+		for (const lang of ["zh", "en"]) {
+			for (const state of statesToCheck) {
+				await page.evaluate(async ({ id, lang, model }) => {
+					const plugin = window.app.plugins.plugins[id];
+					plugin.settings.copyLanguage = lang;
+					plugin.settings.analysisEnabled = true;
+					plugin.settings.analysisProvider = "opencode-go";
+					plugin.settings.analysisBaseUrl = "https://opencode.ai/inference/go";
+					plugin.settings.analysisModel = model;
+					plugin.settingTab.display();
+					plugin.settingTab.showDestination("analysis-model");
+				}, { id: PLUGIN_ID, lang, model: state.model });
+				await getActivePanel(page).getByRole("tab", { name: "模型配置", exact: true }).waitFor();
+				for (const viewport of viewports) {
+					for (const theme of THEMES) {
+						await setViewportMode(page, viewport, theme);
+						const fixture = viewport.panelWidth ? await page.addStyleTag({ content: `
+							.modal.mod-settings { width: 900px !important; }
+							.echo-notes-settings-shell { width: 596px !important; max-width: none !important; }
+						` }) : null;
+						try {
+							const metrics = await getActivePanel(page).evaluate(() => {
+								const panel = document.querySelector(".echo-notes-settings-panel:not([hidden])");
+								const items = [...panel.querySelectorAll(".setting-item")];
+								const modelItem = items.find((item) => item.querySelector(".setting-item-name")?.textContent === "分析模型");
+								const keyItem = items.find((item) => item.querySelector(".setting-item-name")?.textContent === "OpenCode Go 分析 API Key");
+								const description = modelItem.querySelector(".setting-item-description");
+								const keyDescription = keyItem.querySelector(".setting-item-description");
+								const select = modelItem.querySelector('select:not([aria-hidden="true"])');
+								const validation = modelItem.querySelector(".echo-notes-inline-validation");
+								return {
+									panelWidth: panel.getBoundingClientRect().width,
+									panelOverflow: panel.scrollWidth - panel.clientWidth,
+									documentOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+									descriptionOverflow: description.scrollWidth - description.clientWidth,
+									validationOverflow: validation && !validation.hidden ? validation.scrollWidth - validation.clientWidth : 0,
+									descriptionText: description.textContent.trim(),
+									keyDescriptionText: keyDescription.textContent.trim(),
+									placeholderText: select.options[0]?.dataset.echoNotesPlaceholder ? select.options[0].textContent.trim() : "",
+									validationText: validation && !validation.hidden ? validation.textContent.trim() : ""
+								};
+							});
+							assert(
+								metrics.panelOverflow <= 1 &&
+								metrics.documentOverflow <= 1 &&
+								metrics.descriptionOverflow <= 1 &&
+								metrics.validationOverflow <= 1,
+								`OpenCode Go 布局溢出 ${lang}/${state.mode}/${viewport.name}/${theme} ${JSON.stringify(metrics)}`
+							);
+							if (viewport.panelWidth) {
+								assert(Math.abs(metrics.panelWidth - viewport.panelWidth) <= 1, "554px 设置面板夹具不正确");
+							}
+							assert(metrics.keyDescriptionText.includes("Use balance"), `OpenCode Go API Key 描述缺少 Use balance 披露（${lang}）`);
+							assert(!metrics.descriptionText.includes("Use balance"), `OpenCode Go 模型描述不应重复 Use balance 提示（${lang}/${state.mode}）`);
+							if (lang === "zh") {
+								assert(
+									metrics.descriptionText.includes("不将输入用于训练") && !metrics.descriptionText.includes("非训练"),
+									`中文 OpenCode Go 模型描述应明确说明不将输入用于训练：${metrics.descriptionText}`
+								);
+							}
+							if (state.mode === "valid") {
+								assert((metrics.descriptionText.match(/Global/g) ?? []).length === 1, `DeepSeek 模型描述应仅出现一次 Global 提示（${lang}）：${metrics.descriptionText}`);
+							} else {
+								assert(!metrics.descriptionText.includes("deepseek-v4-flash") && !metrics.validationText.includes("deepseek-v4-flash"), "布局矩阵中泄露了失效模型 ID");
+								assert(!metrics.descriptionText.includes("不可用") && !metrics.descriptionText.includes("unavailable"), `失效态模型描述不应重复行内不可用警告（${lang}）：${metrics.descriptionText}`);
+								assert(
+									metrics.placeholderText === (lang === "en" ? "Select a model" : "请选择模型"),
+									`失效态占位文案应简洁无冗余（${lang}）：${metrics.placeholderText}`
+								);
+								assert(
+									lang === "en"
+										? metrics.validationText.includes("resume analysis and proofreading")
+										: metrics.validationText.includes("重新选择可用模型以恢复分析与校对"),
+									`失效态应保留唯一直接重选提示（${lang}）：${metrics.validationText}`
+								);
+							}
+							if (lang === "en") {
+								assert(!/[\u4e00-\u9fff]/.test(metrics.descriptionText), `英文 OpenCode Go 模型描述含中文残留：${metrics.descriptionText}`);
+								assert(!/[\u4e00-\u9fff]/.test(metrics.keyDescriptionText), `英文 OpenCode Go Key 描述含中文残留：${metrics.keyDescriptionText}`);
+								if (state.mode === "invalid") {
+									assert(!/[\u4e00-\u9fff]/.test(metrics.placeholderText), `英文占位项含中文残留：${metrics.placeholderText}`);
+									assert(!/[\u4e00-\u9fff]/.test(metrics.validationText), `英文失效警告含中文残留：${metrics.validationText}`);
+								}
+							}
+							if (lang === "zh" && (viewport.name === "desktop-panel-554" || viewport.name === "mobile-content-375")) {
+								const fileName = `opencode-go-${state.mode}-${viewport.name}-${theme}.png`;
+								await getActivePanel(page).screenshot({ path: path.join(OUTPUT_DIR, fileName) });
+								layouts.push({ lang, mode: state.mode, viewport: viewport.name, theme, fileName, metrics });
+							} else {
+								layouts.push({ lang, mode: state.mode, viewport: viewport.name, theme, metrics });
+							}
+						} finally {
+							if (fixture) await fixture.evaluate((element) => element.remove());
+						}
+					}
+				}
+			}
+		}
+
+		// 8. 断言全程零外发网络请求。
+		const fetchUrls = await page.evaluate(() => {
+			const urls = Array.isArray(window.__echoGoFetchUrls) ? [...window.__echoGoFetchUrls] : [];
+			return urls.filter((url) => /^https?:\/\//i.test(url) && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(url));
+		});
+		assert(outboundRequests.length === 0 && fetchUrls.length === 0, `OpenCode Go 设置页与本地自检不应触发外发网络请求：${JSON.stringify({ outboundRequests, fetchUrls })}`);
+
+		return {
+			modelCount: optionIds.length,
+			defaultModel: EXPECTED_OPENCODE_GO_DEFAULT_MODEL,
+			baseUrl: EXPECTED_OPENCODE_GO_BASE_URL,
+			invalidReselectionVerified: true,
+			zeroRawInvalidModelEcho: true,
+			zeroOutboundNetwork: true,
+			layoutsCount: layouts.length
+		};
+	} finally {
+		page.off("request", onRequest);
+		await page.evaluate(async ({ id, secretIds, snapshot }) => {
+			if (window.__echoGoOrigFetch) {
+				window.fetch = window.__echoGoOrigFetch;
+				delete window.__echoGoOrigFetch;
+				delete window.__echoGoFetchUrls;
+			}
+			for (const [index, secretId] of secretIds.entries()) {
+				window.app.secretStorage.setSecret(secretId, snapshot.secrets[index] ?? "");
+			}
+			const plugin = window.app.plugins.plugins[id];
+			const restored = JSON.parse(snapshot.settings);
+			await plugin.saveData(restored);
+			await plugin.loadSettings();
+			Object.assign(plugin.settingTab, snapshot.navigation);
+			plugin.settingTab.display();
+		}, { id: PLUGIN_ID, secretIds, snapshot });
+		await setViewportMode(page, VIEWPORTS[0], "light");
+	}
 }
 
 async function verifyOpenAIOfficialSettings(page) {
@@ -7723,6 +8275,7 @@ try {
 	await verifyTabs(page);
 	await reopenSettings(page);
 	const openAIOfficialSettings = await verifyOpenAIOfficialSettings(page);
+	const openCodeGoSettings = await verifyOpenCodeGoSettings(page);
 	const googleTranscribeSettings = await verifyGoogleTranscribeSettings(page);
 	const responsiveSettingsLayouts = await verifySettingsLayout(page, {
 		pluginId: PLUGIN_ID, outputDir: OUTPUT_DIR, getActivePanel, setViewportMode, viewports: VIEWPORTS
@@ -7775,6 +8328,7 @@ try {
 		durationMs: Date.now() - verificationStartedAt,
 		meetingWorkspaceIntegration,
 		semanticChecks: {
+			openCodeGoSettings: true,
 			googleTranscribeSettings: true,
 			localOpenAISettings: true,
 			meetingSense: true,
@@ -7817,6 +8371,7 @@ try {
 		gettingStartedInitialLayouts: gettingStartedLayouts.initialLayouts,
 		responsiveSettingsLayouts,
 		openAIOfficialSettings,
+		openCodeGoSettings,
 		googleTranscribeSettings,
 		recordingStorageLayouts,
 		recordingStorageIntegration,

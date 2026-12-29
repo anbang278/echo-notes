@@ -8,7 +8,12 @@ import {
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	isGoogleTranscribeModelId
 } from "../providers/gemini-model-catalog";
-import type { CopyLanguage } from "../settings/settings";
+import {
+	OPENCODE_GO_ANALYSIS_BASE_URL,
+	getOpenCodeGoAnalysisModelOption,
+	isOpenCodeGoAnalysisBaseUrl,
+	type CopyLanguage
+} from "../settings/settings";
 
 export interface UploadPreviewSettings {
 	provider: string;
@@ -140,11 +145,17 @@ export function buildTranscriptionUploadPreview(
 	}
 
 	if (settings.analysisEnabled) {
+		const openCodeGoBlocked = isOpenCodeGoAnalysisBlocked(settings);
 		rows.push(
 			{ label: "AI 分析服务商", value: settings.analysisProvider },
-			{ label: "AI 分析 Base URL", value: settings.analysisBaseUrl || "未配置" },
-			{ label: "AI 分析模型", value: settings.analysisModel || "未配置" }
+			{ label: "AI 分析 Base URL", value: formatAnalysisBaseUrlForPreview(settings, false) },
+			{ label: "AI 分析模型", value: formatAnalysisModelForPreview(settings, false) }
 		);
+		if (openCodeGoBlocked) {
+			warnings.push(
+				"已启用 AI 分析，但当前 OpenCode Go 模型或地址无效，本地预检将阻断分析；转写完成后不会自动发送转写文本，请在设置中重新选择有效模型后再分析。"
+			);
+		}
 	}
 
 	return {
@@ -246,26 +257,33 @@ function buildGoogleTranscribeUploadPreview(
 		];
 
 	if (settings.analysisEnabled) {
+		const analysisBaseUrlDisplay = formatAnalysisBaseUrlForPreview(settings, english);
+		const analysisModelDisplay = formatAnalysisModelForPreview(settings, english);
+		const openCodeGoBlocked = isOpenCodeGoAnalysisBlocked(settings);
 		if (english) {
 			rows.push(
 				{ label: "AI analysis service", value: settings.analysisProvider },
-				{ label: "AI analysis Base URL", value: settings.analysisBaseUrl || "Not configured" },
-				{ label: "AI analysis model", value: settings.analysisModel || "Not configured" }
+				{ label: "AI analysis Base URL", value: analysisBaseUrlDisplay },
+				{ label: "AI analysis model", value: analysisModelDisplay }
 			);
 			warnings.push(
-				`AI analysis is enabled: after transcription completes, the transcript will be sent separately to "${settings.analysisProvider}" (${settings.analysisModel || "not configured"}) under its own billing and terms. No other external services are added automatically.`
+				openCodeGoBlocked
+					? "AI analysis is enabled, but the current OpenCode Go model or endpoint is invalid and blocked locally; completed transcripts will not be sent automatically until you re-select a valid model in settings."
+					: `AI analysis is enabled: after transcription completes, the transcript will be sent separately to "${settings.analysisProvider}" (${analysisModelDisplay}) under its own billing and terms. No other external services are added automatically.`
 			);
 		} else {
 			rows.push(
 				{ label: "AI 分析服务商", value: settings.analysisProvider },
-				{ label: "AI 分析 Base URL", value: settings.analysisBaseUrl || "未配置" },
-				{ label: "AI 分析模型", value: settings.analysisModel || "未配置" }
+				{ label: "AI 分析 Base URL", value: analysisBaseUrlDisplay },
+				{ label: "AI 分析模型", value: analysisModelDisplay }
 			);
 			warnings.push(
-				`已启用既有 AI 分析：转写完成后将由另外的 AI 服务「${settings.analysisProvider}（${settings.analysisModel || "未配置"}）」处理转写文本，相关费用与条款另计；不会新增其他自动外发。`
+				openCodeGoBlocked
+					? "已启用 AI 分析，但当前 OpenCode Go 模型或地址无效，本地预检将阻断分析；转写完成后不会自动发送转写文本，请在设置中重新选择有效模型后再分析。"
+					: `已启用既有 AI 分析：转写完成后将由另外的 AI 服务「${settings.analysisProvider}（${analysisModelDisplay}）」处理转写文本，相关费用与条款另计；不会新增其他自动外发。`
 			);
 		}
-		if (isInsecureRemoteBaseUrl(settings.analysisBaseUrl)) {
+		if (!openCodeGoBlocked && isInsecureRemoteBaseUrl(settings.analysisBaseUrl)) {
 			warnings.push(
 				english
 					? "The AI analysis Base URL uses plain HTTP on a non-local host; transcript text may be sent unencrypted."
@@ -281,6 +299,42 @@ function buildGoogleTranscribeUploadPreview(
 	}
 
 	return { rows, warnings };
+}
+
+function isOpenCodeGoAnalysisBlocked(
+	settings: Pick<UploadPreviewSettings, "analysisProvider" | "analysisBaseUrl" | "analysisModel">
+): boolean {
+	if (settings.analysisProvider !== "opencode-go") {
+		return false;
+	}
+	return !getOpenCodeGoAnalysisModelOption(settings.analysisModel) || !isOpenCodeGoAnalysisBaseUrl(settings.analysisBaseUrl);
+}
+
+function formatAnalysisBaseUrlForPreview(
+	settings: Pick<UploadPreviewSettings, "analysisProvider" | "analysisBaseUrl">,
+	english: boolean
+): string {
+	if (settings.analysisProvider === "opencode-go") {
+		if (isOpenCodeGoAnalysisBaseUrl(settings.analysisBaseUrl)) {
+			return OPENCODE_GO_ANALYSIS_BASE_URL;
+		}
+		return english ? "Invalid endpoint (official URL required)" : "地址无效（需使用官方固定地址）";
+	}
+	return settings.analysisBaseUrl || (english ? "Not configured" : "未配置");
+}
+
+function formatAnalysisModelForPreview(
+	settings: Pick<UploadPreviewSettings, "analysisProvider" | "analysisModel">,
+	english: boolean
+): string {
+	if (settings.analysisProvider === "opencode-go") {
+		const validOption = getOpenCodeGoAnalysisModelOption(settings.analysisModel);
+		if (validOption) {
+			return validOption.id;
+		}
+		return english ? "Reselection required in settings" : "需在设置中重新选择";
+	}
+	return settings.analysisModel || (english ? "Not configured" : "未配置");
 }
 
 function formatDecimal(value: number): string {
