@@ -724,18 +724,32 @@ async function verifyDiaryCase(page, mock, prefix) {
 		assert(await openEditorMenu(page) === 1, "清单入口未保留原转写菜单");
 		await clickTranscriptionMenuItem(page, checkMenuTitle);
 	};
-	// Preparing the diary writes fixtures and schedules the workspace's 350 ms projection
-	// refresh. Let those writes settle before measuring the first read and the post-repair
-	// read. The two consecutive initial scans still run back to back with no intervening wait.
+	// Preparing the diary or completing repairs writes fixtures, inserts transcript links into
+	// the open MarkdownView editor (which Obsidian flushes on its ~2s requestSave debounce), and
+	// schedules the workspace's 350 ms projection refresh. Let those prior writes settle before
+	// measuring the first read and the post-repair read. The two consecutive initial scans still
+	// run back to back with no intervening wait.
 	const settleFixtureWrites = async () => {
 		await page.evaluate(async id => {
 			const vault = window.app.vault;
 			const workspace = window.app.plugins.plugins[id].meetingWorkspace;
+			const hasDirtyMarkdownEditor = async () => {
+				for (const leaf of window.app.workspace.getLeavesOfType("markdown")) {
+					const view = leaf.view;
+					if (!view?.file) continue;
+					if (view.dirty === true) return true;
+					if (typeof view.editor?.getValue === "function") {
+						const disk = (await vault.read(view.file)).replace(/\r\n/g, "\n");
+						if (view.editor.getValue().replace(/\r\n/g, "\n") !== disk) return true;
+					}
+				}
+				return false;
+			};
 			const start = performance.now();
 			let last = start;
 			const refs = ["modify", "create", "delete", "rename"].map(type => vault.on(type, () => { last = performance.now(); }));
 			try {
-				while (performance.now() - last < 550 || workspace.refreshTimer != null) {
+				while (performance.now() - last < 550 || workspace.refreshTimer != null || await hasDirtyMarkdownEditor()) {
 					if (performance.now() - start > 10_000) throw new Error("制作测试笔记后仍有持续写入");
 					await new Promise(resolve => setTimeout(resolve, 50));
 				}
