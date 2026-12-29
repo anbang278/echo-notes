@@ -1,4 +1,13 @@
 import type { TFile } from "obsidian";
+import {
+	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MAX_SPEAKERS,
+	GOOGLE_TRANSCRIBE_PROVIDER_ID,
+	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS
+} from "../providers/gemini-model-catalog";
 import type { TranscriptionSegment, TranscriptionUtterance } from "../providers/transcription-provider";
 import type { TranscriptionConfig } from "../settings/settings";
 import { createSourceAudioMetadata, type SourceAudioMetadata } from "./transcript-source-metadata";
@@ -63,9 +72,48 @@ export function createTranscriptionConfigurationFingerprint(
 		localEnhancement: config.provider === "local-openai-compatible" &&
 			(config.localEnhancement?.hotwordEnhancementEnabled || config.localEnhancement?.contextEnhancementEnabled)
 			? { ...config.localEnhancement, enhancementFingerprint } : undefined,
-		googleTranscribe: config.provider === "google-transcribe"
-			? { maxSegmentSeconds: 900, maxSpeakers: 8, mode: "VERBATIM", diarization: true, wordTimestamp: true }
+		googleTranscribe: config.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
+			? {
+				maxSegmentSeconds: GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
+				softTargetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+				localChunkMaxSegmentSeconds: GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+				localChunkMaxRequestJsonBytes: GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+				maxSpeakers: GOOGLE_TRANSCRIBE_MAX_SPEAKERS,
+				mode: "VERBATIM",
+				diarization: true,
+				wordTimestamp: true
+			}
 			: undefined
+	}));
+}
+
+/**
+ * Legacy 0.6.4 fingerprint strictly scoped to google-transcribe + gemini-transcribe-1.
+ * Never returns a fingerprint for gemini-3.5-transcribe or any other provider/model so
+ * cross-model checkpoint reuse is impossible.
+ */
+export function createLegacyGoogle064ConfigurationFingerprint(config: TranscriptionConfig): string | null {
+	if (config.provider !== GOOGLE_TRANSCRIBE_PROVIDER_ID || config.model.trim() !== GOOGLE_TRANSCRIBE_DEFAULT_MODEL) {
+		return null;
+	}
+	return createStableFingerprint(JSON.stringify({
+		segmentationVersion: TRANSCRIPTION_SEGMENTATION_VERSION,
+		provider: config.provider,
+		baseUrl: config.baseUrl.trim().replace(/\/+$/, ""),
+		model: config.model.trim(),
+		language: config.language.trim(),
+		credentialRevision: undefined,
+		aliyunFiletrans: config.aliyunFiletrans
+			? {
+				diarizationEnabled: config.aliyunFiletrans.diarizationEnabled,
+				speakerCount: config.aliyunFiletrans.speakerCount,
+				hotwordEnhancementEnabled: config.aliyunFiletrans.hotwordEnhancementEnabled,
+				contextEnhancementEnabled: config.aliyunFiletrans.contextEnhancementEnabled,
+				enhancementFingerprint: undefined
+			}
+			: undefined,
+		localEnhancement: undefined,
+		googleTranscribe: { maxSegmentSeconds: 900, maxSpeakers: 8, mode: "VERBATIM", diarization: true, wordTimestamp: true }
 	}));
 }
 
@@ -90,15 +138,29 @@ export function renderTranscriptionCheckpoint(checkpoint: TranscriptionCheckpoin
 
 export function readResumableTranscriptionSegments(
 	content: string,
-	expected: TranscriptionCheckpointIdentity
+	expected: TranscriptionCheckpointIdentity,
+	legacyConfigurationFingerprints?: readonly string[]
 ): TranscriptionSegment[] {
 	const checkpoint = parseTranscriptionCheckpoint(content);
-	if (!checkpoint || !matchesIdentity(checkpoint, expected)) {
+	if (!checkpoint) {
 		return [];
 	}
-	return isContinuousSegmentPrefix(checkpoint.segments)
-		? checkpoint.segments.map(cloneSegment)
-		: [];
+	if (matchesIdentity(checkpoint, expected)) {
+		return isContinuousSegmentPrefix(checkpoint.segments)
+			? checkpoint.segments.map(cloneSegment)
+			: [];
+	}
+	if (
+		legacyConfigurationFingerprints &&
+		legacyConfigurationFingerprints.length > 0 &&
+		matchesBaseIdentity(checkpoint, expected) &&
+		legacyConfigurationFingerprints.includes(checkpoint.configurationFingerprint)
+	) {
+		return isContinuousSegmentPrefix(checkpoint.segments)
+			? checkpoint.segments.map(cloneSegment)
+			: [];
+	}
+	return [];
 }
 
 export function parseTranscriptionCheckpoint(content: string): TranscriptionCheckpoint | null {
@@ -210,7 +272,7 @@ function parseUtterance(value: unknown): TranscriptionUtterance | null {
 	};
 }
 
-function matchesIdentity(
+function matchesBaseIdentity(
 	checkpoint: TranscriptionCheckpointIdentity,
 	expected: TranscriptionCheckpointIdentity
 ): boolean {
@@ -218,7 +280,14 @@ function matchesIdentity(
 		checkpoint.sourceAudio.size === expected.sourceAudio.size &&
 		checkpoint.sourceAudio.mtime === expected.sourceAudio.mtime &&
 		checkpoint.provider === expected.provider &&
-		checkpoint.model === expected.model &&
+		checkpoint.model === expected.model;
+}
+
+function matchesIdentity(
+	checkpoint: TranscriptionCheckpointIdentity,
+	expected: TranscriptionCheckpointIdentity
+): boolean {
+	return matchesBaseIdentity(checkpoint, expected) &&
 		checkpoint.configurationFingerprint === expected.configurationFingerprint;
 }
 

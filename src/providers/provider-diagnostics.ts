@@ -6,11 +6,12 @@ import {
 	GOOGLE_TRANSCRIBE_BASE_URL,
 	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
 	GOOGLE_TRANSCRIBE_LANGUAGES,
-	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_MODELS,
 	MOSI_PLAIN_TRANSCRIPTION_MODEL,
 	MOSI_TRANSCRIPTION_BASE_URL,
 	MOSI_TRANSCRIPTION_MODEL,
 	PROVIDER_LABELS,
+	isGoogleTranscribeModelId,
 	isMosiSpeakerDiarizationModel,
 	isProviderId,
 	validateLocalOpenAIBaseUrl
@@ -125,16 +126,17 @@ function diagnoseGoogleTranscribe(
 	const items: ProviderDiagnosticItem[] = [];
 	const trimmedApiKey = apiKey.trim();
 	const trimmedBaseUrl = settings.baseUrl.trim();
-	const trimmedModel = settings.model.trim();
+	const rawModel = settings.model;
 	const trimmedLanguage = settings.language.trim();
+	const allowedModelsText = GOOGLE_TRANSCRIBE_MODELS.join(" / ");
 
 	if (options.usage === "realtime") {
 		items.push({
 			severity: "error",
 			title: en ? "Offline file transcription only" : "仅支持离线文件转写",
 			detail: en
-				? "Google Gemini Transcribe 1 transcribes existing Vault audio files and is not used for real-time microphone sessions."
-				: "Google Gemini Transcribe 1 仅用于转写 Vault 中已有的录音文件，不支持麦克风实时转写。"
+				? `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} transcribes existing Vault audio files and is not used for real-time microphone sessions.`
+				: `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 仅用于转写 Vault 中已有的录音文件，不支持麦克风实时转写。`
 		});
 	}
 
@@ -144,8 +146,8 @@ function diagnoseGoogleTranscribe(
 			severity: "error",
 			title: en ? "API Key missing" : "API Key 缺失",
 			detail: en
-				? "Enter a dedicated Google AI Studio API Key for Google Gemini Transcribe 1. Keys are stored in Obsidian SecretStorage."
-				: "请先配置 Google Gemini Transcribe 1 专属的 Google AI Studio API Key。密钥按服务商隔离保存在 Obsidian SecretStorage。"
+				? `Enter a dedicated ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} API Key. Keys are stored in Obsidian SecretStorage.`
+				: `请先配置专属的 ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} API Key。密钥按服务商隔离保存在 Obsidian SecretStorage。`
 		});
 	} else if (keyFormatError) {
 		items.push({
@@ -160,18 +162,18 @@ function diagnoseGoogleTranscribe(
 			severity: "error",
 			title: en ? "Base URL mismatch" : "Google Base URL 不匹配",
 			detail: en
-				? `Google Gemini Transcribe 1 is fixed to the official endpoint ${GOOGLE_TRANSCRIBE_BASE_URL}.`
-				: `Google Gemini Transcribe 1 固定使用官方地址 ${GOOGLE_TRANSCRIBE_BASE_URL}，不可修改。`
+				? `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} is fixed to the official endpoint ${GOOGLE_TRANSCRIBE_BASE_URL}.`
+				: `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 固定使用官方地址 ${GOOGLE_TRANSCRIBE_BASE_URL}，不可修改。`
 		});
 	}
 
-	if (trimmedModel !== GOOGLE_TRANSCRIBE_MODEL) {
+	if (!isGoogleTranscribeModelId(rawModel)) {
 		items.push({
 			severity: "error",
-			title: en ? "Model mismatch" : "Google 转写模型不匹配",
+			title: en ? "Unsupported transcription model" : "Google 转写模型不在支持列表中",
 			detail: en
-				? `Google Gemini Transcribe 1 is fixed to ${GOOGLE_TRANSCRIBE_MODEL}.`
-				: `Google Gemini Transcribe 1 固定使用模型 ${GOOGLE_TRANSCRIBE_MODEL}。`
+				? `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} only allows built-in file transcription models: ${allowedModelsText}.`
+				: `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 仅支持内置文件转写模型：${allowedModelsText}。`
 		});
 	}
 
@@ -196,15 +198,15 @@ function diagnoseGoogleTranscribe(
 		severity: "info",
 		title: en ? "Availability, billing, and privacy" : "地区、计费与隐私提醒",
 		detail: en
-			? "Available in the US; not currently available in mainland China. Free on projects eligible for Google's Free Tier; Paid Tier or billing-enabled projects may incur charges (using a dedicated Free Tier API Key is recommended). Each file requires manual confirmation; under unpaid terms audio and outputs may be used to improve products and reviewed by humans—do not upload personal, sensitive, or confidential content."
-			: "美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目免费，付费或已开通计费的项目可能产生费用（建议使用专用 Free Tier API Key）。每次上传需手动逐文件确认；免费条款下提交音频和结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
+			? "Available in the US; not currently available in mainland China. Projects eligible for Google's Free Tier have a free quota; Paid Tier or billing-enabled projects may incur charges (using a dedicated Free Tier API Key is recommended). Each file requires manual confirmation; under unpaid terms audio and outputs may be used to improve products and reviewed by humans—do not upload personal, sensitive, or confidential content."
+			: "美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目有免费额度，付费或已开通计费的项目可能产生费用（建议使用专用 Free Tier API Key）。每次上传需手动逐文件确认；免费条款下提交音频和结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
 	});
 	items.push({
 		severity: "info",
 		title: en ? "Segmentation and speaker limits" : "分段与发言人限制",
 		detail: en
-			? "Always uses verbatim transcription, word timestamps, and anonymous diarization (up to 15 minutes and 8 speakers per segment; longer recordings are split locally and speaker labels reset per segment)."
-			: "固定开启逐字转写、词级时间戳和匿名发言人分离；单段最长 15 分钟、最多 8 位发言人，长录音会在本地分段上传，发言人编号仅在段内有效。"
+			? "Always uses verbatim transcription, word timestamps, and anonymous diarization (up to 8 speakers per segment). Official single-request limits are 15 minutes for gemini-transcribe-1 (diarization) and 30 minutes for gemini-3.5-transcribe (file mode); Echo Notes applies a uniform conservative ≤15-minute (900 s) direct-upload cap and splits longer or uncertain-duration audio locally into ~5-minute (hard max 6-minute, <16 MB JSON) 16 kHz mono WAV segments sequentially, with speaker labels resetting per segment."
+			: "固定开启逐字转写、词级时间戳和匿名发言人分离（单段最多 8 位发言人）。官方单次上限：gemini-transcribe-1 分人模式 15 分钟、gemini-3.5-transcribe 文件模式 30 分钟；Echo Notes 对两款模型统一采用不超过 15 分钟（900 秒）的保守直传上限，超限或时长不确定时本地切为约 5 分钟（硬上限 6 分钟、单段 JSON 低于 16 MB）的 16 kHz 单声道 WAV 分段顺序上传，发言人编号仅在段内有效。"
 	});
 
 	return {

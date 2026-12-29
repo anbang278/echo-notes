@@ -1,4 +1,17 @@
+import type { DiagnosticSession } from "../diagnostics/diagnostic-types";
 import type { GettingStartedStatus } from "../getting-started/getting-started-state";
+import { GOOGLE_TRANSCRIBE_DISPLAY_NAME, GOOGLE_TRANSCRIBE_PROVIDER_ID, isGoogleTranscribeModelId } from "../providers/gemini-model-catalog";
+import {
+	formatGoogleTranscribeControlledErrorMessage,
+	GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
+	inferGoogleFailureKindFromCode,
+	isControlledGoogleTranscribeErrorMessage,
+	resolveGoogleSegmentRangeText,
+	sanitizeGoogleTranscribeErrorDetails,
+	type GoogleTranscribeErrorDetails,
+	type TranscriptionErrorCode
+} from "../providers/transcription-provider";
+import type { CopyLanguage } from "../settings/settings";
 import type { EchoNotesTask, EchoNotesTaskKind, EchoNotesTaskStatus, TranscriptBacklinkSummary } from "./task-center-store";
 
 export type TaskCenterSection = "guide" | "tasks";
@@ -6,6 +19,12 @@ export type TaskCenterSection = "guide" | "tasks";
 export interface TaskFailureGuidance {
 	causedBy: string;
 	nextStep: string;
+}
+
+export interface TaskGuidanceOptions {
+	task?: EchoNotesTask;
+	boundDiagnosticSession?: DiagnosticSession;
+	copyLanguage?: CopyLanguage;
 }
 
 export interface TaskCenterFilters {
@@ -35,7 +54,151 @@ export function filterTaskCenterTasks(
 	});
 }
 
-export function getTaskNextStep(task: EchoNotesTask): string {
+/**
+ * Resolve structured failure details for a Google task with strict session attribution:
+ * 1) Use persisted `task.googleFailure` if its bound session ID (when set) matches `task.diagnosticSessionId`.
+ * 2) For legacy 0.6.4 failed tasks without `googleFailure`, ONLY attribute HTTP status (e.g. 503) when
+ *    a uniquely bound `DiagnosticSession` with `session.id === task.diagnosticSessionId` carries that
+ *    structured event. Never infer or guess HTTP 503 from unrelated sessions or historical logs.
+ */
+export function resolveGoogleTaskFailureDetails(
+	task: EchoNotesTask | undefined,
+	boundDiagnosticSession?: DiagnosticSession
+): GoogleTranscribeErrorDetails | undefined {
+	if (!task || task.provider !== GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+		return undefined;
+	}
+
+	const persisted = sanitizeGoogleTranscribeErrorDetails(task.googleFailure);
+	if (persisted) {
+		if (persisted.diagnosticSessionId && persisted.diagnosticSessionId !== task.diagnosticSessionId) {
+			return undefined;
+		}
+		return persisted;
+	}
+
+	if (
+		!task.diagnosticSessionId ||
+		!boundDiagnosticSession ||
+		boundDiagnosticSession.id !== task.diagnosticSessionId ||
+		boundDiagnosticSession.kind !== "transcription" ||
+		boundDiagnosticSession.status !== "failed"
+	) {
+		return undefined;
+	}
+
+	let httpStatus: number | undefined;
+	let errorCode: TranscriptionErrorCode | undefined;
+	let model = task.model && isGoogleTranscribeModelId(task.model) ? task.model : undefined;
+	let audioDurationSeconds = task.totalSeconds;
+	let segmentIndex = task.currentSegment;
+	let totalSegments = task.totalSegments;
+	let segmentStartSeconds: number | undefined;
+	let segmentEndSeconds: number | undefined;
+	let resumedSegments = 0;
+	let completedInSession = 0;
+	let verifiedGoogleSession = false;
+
+	for (const event of boundDiagnosticSession.events) {
+		const data = event.data;
+		if (event.name === "segment-completed") {
+			completedInSession += event.count ?? 1;
+		}
+		if (!data) {
+			continue;
+		}
+		if (event.name === "transcription-configuration" || event.name === "google-transcribe-configuration") {
+			if (typeof data.provider === "string") {
+				if (data.provider !== GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+					return undefined;
+				}
+				verifiedGoogleSession = true;
+			} else if (event.name === "google-transcribe-configuration") {
+				verifiedGoogleSession = true;
+			}
+			if (typeof data.model === "string" && isGoogleTranscribeModelId(data.model)) {
+				model = data.model;
+			}
+			if (typeof data.durationSeconds === "number" && Number.isFinite(data.durationSeconds) && data.durationSeconds > 0) {
+				audioDurationSeconds = data.durationSeconds;
+			}
+			if (typeof data.resumedSegments === "number" && Number.isInteger(data.resumedSegments) && data.resumedSegments >= 0) {
+				resumedSegments = Math.max(resumedSegments, data.resumedSegments);
+			}
+		} else if (event.name === "google-transcribe-segment-started") {
+			verifiedGoogleSession = true;
+			if (typeof data.segmentIndex === "number" && Number.isInteger(data.segmentIndex) && data.segmentIndex > 0) {
+				segmentIndex = data.segmentIndex;
+			}
+			if (typeof data.totalSegments === "number" && Number.isInteger(data.totalSegments) && data.totalSegments > 0) {
+				totalSegments = data.totalSegments;
+			}
+			if (typeof data.startSeconds === "number" && Number.isFinite(data.startSeconds) && data.startSeconds >= 0) {
+				segmentStartSeconds = data.startSeconds;
+			}
+			if (typeof data.endSeconds === "number" && Number.isFinite(data.endSeconds) && data.endSeconds >= 0) {
+				segmentEndSeconds = data.endSeconds;
+			}
+		} else if (event.name === "google-transcribe-request-failed") {
+			verifiedGoogleSession = true;
+			// Always use the latest terminal failure event rather than keeping a stale earlier status.
+			httpStatus =
+				typeof data.httpStatus === "number" && Number.isInteger(data.httpStatus) && data.httpStatus >= 100 && data.httpStatus <= 599
+					? data.httpStatus
+					: undefined;
+			errorCode = typeof data.code === "string" ? (data.code as TranscriptionErrorCode) : undefined;
+		} else if (event.name === "google-transcribe-request-finished") {
+			verifiedGoogleSession = true;
+			if (typeof data.status === "number" && Number.isInteger(data.status) && (data.status < 200 || data.status >= 300)) {
+				httpStatus = data.status;
+			}
+		}
+	}
+
+	if (!verifiedGoogleSession || (httpStatus === undefined && !errorCode)) {
+		return undefined;
+	}
+
+	const completedSegments = resumedSegments + completedInSession;
+
+	const failureKind = inferGoogleFailureKindFromCode(errorCode ?? "api_error", httpStatus);
+	return sanitizeGoogleTranscribeErrorDetails({
+		failureKind,
+		httpStatus,
+		model,
+		audioDurationSeconds,
+		segmentDurationSeconds:
+			segmentStartSeconds !== undefined && segmentEndSeconds !== undefined && segmentEndSeconds > segmentStartSeconds
+				? segmentEndSeconds - segmentStartSeconds
+				: undefined,
+		segmentStartSeconds,
+		segmentEndSeconds,
+		segmentIndex,
+		totalSegments,
+		completedSegments,
+		retryAttempts: 0,
+		maxRetryAttempts: GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
+		retryConsentGranted: false,
+		legacyNoRetryOption: true,
+		diagnosticSessionId: boundDiagnosticSession.id
+	});
+}
+
+export function getTaskNextStep(task: EchoNotesTask, options?: Pick<TaskGuidanceOptions, "boundDiagnosticSession" | "copyLanguage">): string {
+	const copyLanguage: CopyLanguage = options?.copyLanguage === "en" ? "en" : "zh";
+	if (task.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && task.status === "failed") {
+		const details = resolveGoogleTaskFailureDetails(task, options?.boundDiagnosticSession);
+		const hasRetryAction = Boolean(task.retry);
+		if (details?.failureKind === "http_503") {
+			return formatGoogle503TopNextStep(details, copyLanguage, hasRetryAction);
+		}
+		const guidance = getTaskFailureGuidance(task.kind, task.error ?? "", {
+			task,
+			boundDiagnosticSession: options?.boundDiagnosticSession,
+			copyLanguage
+		});
+		return guidance.nextStep;
+	}
 	if (task.status === "running") {
 		return task.totalSegments ? `等待完成（${task.currentSegment ?? 0}/${task.totalSegments}）` : "等待完成，可在这里查看实时进度";
 	}
@@ -43,7 +206,12 @@ export function getTaskNextStep(task: EchoNotesTask): string {
 		return "点击“继续跟踪”恢复原百炼任务；云端可能仍在执行并计费";
 	}
 	if (task.status === "cancelled") {
-		return "云端任务已取消，无需继续处理";
+		if (task.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && copyLanguage === "en") {
+			return "Google transcription cancelled locally; sent requests cannot be guaranteed cancelled.";
+		}
+		return task.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
+			? "已停止本地等待并取消任务；已发出的请求不保证可撤销"
+			: "云端任务已取消，无需继续处理";
 	}
 	if (task.status === "failed") {
 		return task.retry ? "按“重试”重新执行；仍失败时展开技术详情" : "检查输入和设置，再回到命令重试";
@@ -63,7 +231,144 @@ export function getTaskPathDisplayName(path: string): string {
 	return normalized.split("/").filter(Boolean).at(-1) ?? path;
 }
 
-export function formatTaskDetailsForClipboard(task: EchoNotesTask): string {
+export function formatGoogleTaskTechnicalDetails(
+	task: EchoNotesTask,
+	boundDiagnosticSession?: DiagnosticSession,
+	copyLanguage: CopyLanguage = "zh"
+): string {
+	const english = copyLanguage === "en";
+	const details = resolveGoogleTaskFailureDetails(task, boundDiagnosticSession);
+	if (!details) {
+		const fallbackLines: string[] = [
+			english
+				? `Service: ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} (${GOOGLE_TRANSCRIBE_PROVIDER_ID})`
+				: `服务商：${GOOGLE_TRANSCRIBE_DISPLAY_NAME}（${GOOGLE_TRANSCRIBE_PROVIDER_ID}）`,
+			english
+				? `Model: ${task.model ?? "unknown"}`
+				: `模型：${task.model ?? "未记录"}`
+		];
+		if (task.totalSegments) {
+			fallbackLines.push(
+				english
+					? `Segment: ${task.currentSegment ?? 0}/${task.totalSegments}`
+					: `分段：${task.currentSegment ?? 0}/${task.totalSegments}`
+			);
+		}
+		if (task.traceId) {
+			fallbackLines.push(`Trace ID: ${task.traceId}`);
+		}
+		const safeError = task.error && isControlledGoogleTranscribeErrorMessage(task.error)
+			? task.error
+			: english
+				? "Google transcription did not complete; no uniquely bound HTTP status record was found for this task."
+				: "Google 转写未完成；未找到与本任务唯一绑定的 HTTP 状态记录，请核对后手动重试。";
+		fallbackLines.push(english ? `Summary: ${safeError}` : `受控说明：${safeError}`);
+		return fallbackLines.join("\n");
+	}
+
+	const lines: string[] = [
+		english
+			? `Service: ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} (${GOOGLE_TRANSCRIBE_PROVIDER_ID})`
+			: `服务商：${GOOGLE_TRANSCRIBE_DISPLAY_NAME}（${GOOGLE_TRANSCRIBE_PROVIDER_ID}）`,
+		english
+			? `Model: ${details.model ?? task.model ?? "unknown"}`
+			: `模型：${details.model ?? task.model ?? "未记录"}`,
+		english
+			? `Category: ${details.failureKind}`
+			: `错误分类：${details.failureKind}`
+	];
+
+	if (details.httpStatus !== undefined) {
+		lines.push(english ? `HTTP status: HTTP ${details.httpStatus}` : `HTTP 状态码：HTTP ${details.httpStatus}`);
+	}
+	if (details.audioDurationSeconds !== undefined) {
+		lines.push(english ? `Audio duration: ${details.audioDurationSeconds}s` : `录音时长：${details.audioDurationSeconds}s`);
+	}
+	if (details.segmentIndex !== undefined && details.totalSegments !== undefined) {
+		const range = resolveGoogleSegmentRangeText(details);
+		lines.push(
+			english
+				? `Current segment: ${details.segmentIndex}/${details.totalSegments}${range ? ` (${range})` : ""}`
+				: `当前分段：${details.segmentIndex}/${details.totalSegments}${range ? `（${range}）` : ""}`
+		);
+	} else if (details.totalSegments !== undefined) {
+		lines.push(english ? `Segments: ${details.totalSegments}` : `总分段：${details.totalSegments}`);
+	} else {
+		lines.push(english ? "Current segment: 1/1 (single request)" : "当前分段：1/1（单次请求）");
+	}
+
+	const totalSeg = details.totalSegments ?? Math.max(1, details.completedSegments);
+	lines.push(
+		details.completedSegments > 0
+			? english
+				? `Completed segments: ${details.completedSegments}/${totalSeg} (preserved for resume)`
+				: `已完成分段：${details.completedSegments}/${totalSeg}（已保留已完成分段）`
+			: english
+				? `Completed segments: 0/${totalSeg} (none completed)`
+				: `已完成分段：0/${totalSeg}（无已完成分段）`
+	);
+
+	if (details.failureKind === "http_503" || details.retryAttempts > 0 || details.retryConsentGranted) {
+		const retryStatusEn = details.retryConsentGranted
+			? "enabled for this file"
+			: details.legacyNoRetryOption
+				? "not enabled"
+				: "off";
+		const retryStatusZh = details.retryConsentGranted
+			? "仅本次已勾选"
+			: details.legacyNoRetryOption
+				? "本次未启用重试"
+				: "本次未勾选";
+		lines.push(
+			english
+				? `503 auto-retry: ${retryStatusEn} (extra attempts ${details.retryAttempts}/${details.maxRetryAttempts})`
+				: `503 自动重试：${retryStatusZh}（已额外重试 ${details.retryAttempts}/${details.maxRetryAttempts} 次）`
+		);
+	}
+
+	if (details.retryWaitExceeded && details.retryAfterSeconds !== undefined) {
+		lines.push(
+			english
+				? `Wait advice: Retry-After ${details.retryAfterSeconds}s exceeds automatic wait limit; retry manually later`
+				: `等待建议：Retry-After ${details.retryAfterSeconds} 秒超过自动等待上限，已停止自动重试，请等待后手动重试`
+		);
+	} else if (details.retryAfterSeconds !== undefined) {
+		lines.push(
+			english
+				? `Wait advice: wait about ${details.retryAfterSeconds}s per Retry-After before retrying manually`
+				: `等待建议：按 Retry-After 等待约 ${details.retryAfterSeconds} 秒后手动重试`
+		);
+	} else if (details.suggestedWaitSeconds !== undefined) {
+		lines.push(
+			english
+				? `Wait advice: wait about ${details.suggestedWaitSeconds}s before retrying manually`
+				: `等待建议：建议等待约 ${details.suggestedWaitSeconds} 秒后手动重试`
+		);
+	}
+
+	if (details.failureKind === "http_503") {
+		lines.push(
+			english
+				? "Diagnostic note: HTTP 503 only indicates temporary service unavailability; it cannot determine whether upstream load or gateway caused it, and does not imply payload size, region, quota, or API key issues."
+				: "诊断说明：HTTP 503 仅表示服务暂不可用，无法仅据此判断是上游繁忙还是网关等具体原因，也无依据归因于音频体积、地区、额度或 API Key。"
+		);
+	}
+
+	if (task.traceId) {
+		lines.push(`Trace ID: ${task.traceId}`);
+	}
+	lines.push(
+		english
+			? `Controlled summary: ${formatGoogleTranscribeControlledErrorMessage("api_error", details, "en")}`
+			: `受控摘要：${formatGoogleTranscribeControlledErrorMessage("api_error", details, "zh")}`
+	);
+	return lines.join("\n");
+}
+
+export function formatTaskDetailsForClipboard(
+	task: EchoNotesTask,
+	options?: Pick<TaskGuidanceOptions, "boundDiagnosticSession" | "copyLanguage">
+): string {
 	const lines = [
 		`任务：${task.title}`,
 		`类型：${getKindLabel(task.kind)}`,
@@ -85,7 +390,9 @@ export function formatTaskDetailsForClipboard(task: EchoNotesTask): string {
 	if (task.traceId) {
 		lines.push(`Trace ID：${task.traceId}`);
 	}
-	if (task.error) {
+	if (task.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && (task.error || task.googleFailure)) {
+		lines.push(`技术详情：\n${formatGoogleTaskTechnicalDetails(task, options?.boundDiagnosticSession, options?.copyLanguage ?? "zh")}`);
+	} else if (task.error) {
 		lines.push(`错误：${task.error}`);
 	}
 	return lines.join("\n");
@@ -101,7 +408,21 @@ export function formatTranscriptBacklink(backlink: TranscriptBacklinkSummary): s
 	return backlink.reason ? `${status}：${backlink.reason}` : status;
 }
 
-export function getTaskFailureGuidance(kind: EchoNotesTaskKind, error: string): TaskFailureGuidance {
+export function getTaskFailureGuidance(
+	kind: EchoNotesTaskKind,
+	error: string,
+	options?: TaskGuidanceOptions
+): TaskFailureGuidance {
+	const copyLanguage: CopyLanguage = options?.copyLanguage === "en" ? "en" : "zh";
+	if (options?.task?.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+		const details = resolveGoogleTaskFailureDetails(options.task, options.boundDiagnosticSession);
+		const hasRetryAction = Boolean(options.task.retry);
+		if (details) {
+			return buildGoogleStructuredFailureGuidance(details, copyLanguage, hasRetryAction);
+		}
+		return buildLegacyOrUnboundGoogleFailureGuidance(options.task, copyLanguage, hasRetryAction);
+	}
+
 	const normalized = error.toLocaleLowerCase();
 	if (normalized.includes("api key") || normalized.includes("apikey") || error.includes("密钥") || error.includes("API Key")) {
 		if (kind === "memory") {
@@ -133,9 +454,401 @@ export function getTaskFailureGuidance(kind: EchoNotesTaskKind, error: string): 
 	};
 }
 
-export function getTaskFailureNotice(kind: EchoNotesTaskKind, error: string): string {
-	const guidance = getTaskFailureGuidance(kind, error);
+export function getTaskFailureNotice(
+	kind: EchoNotesTaskKind,
+	error: string,
+	options?: TaskGuidanceOptions
+): string {
+	const guidance = getTaskFailureGuidance(kind, error, options);
+	if (options?.task?.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && options.copyLanguage === "en") {
+		return `Transcription incomplete: ${guidance.causedBy} Next step: ${guidance.nextStep}`;
+	}
 	return `${getKindLabel(kind)}未完成：${guidance.causedBy} 已在任务中心保留“${guidance.nextStep}”和技术详情。`;
+}
+
+function buildGoogleStructuredFailureGuidance(
+	details: GoogleTranscribeErrorDetails,
+	copyLanguage: CopyLanguage,
+	hasRetryAction: boolean
+): TaskFailureGuidance {
+	const english = copyLanguage === "en";
+	const range = resolveGoogleSegmentRangeText(details);
+	const segmentLabel =
+		details.segmentIndex !== undefined && details.totalSegments !== undefined
+			? english
+				? `segment ${details.segmentIndex}/${details.totalSegments}${range ? ` (${range})` : ""}`
+				: `分段 ${details.segmentIndex}/${details.totalSegments}${range ? `（${range}）` : ""}`
+			: english
+				? "single request (1/1)"
+				: "单段请求（1/1）";
+
+	const totalSeg = details.totalSegments ?? Math.max(1, details.completedSegments);
+	const completionNote = details.completedSegments > 0
+		? english
+			? `Preserved completed segments (${details.completedSegments}/${totalSeg}).`
+			: `已保留已完成分段（${details.completedSegments}/${totalSeg}）。`
+		: english
+			? `No completed segments yet (0/${totalSeg}).`
+			: `无已完成分段（0/${totalSeg}）。`;
+
+	const retryActionEn = hasRetryAction ? "retry manually" : "return to the source note to start transcription again";
+	const retryActionZh = hasRetryAction ? "手动重试" : "回到原笔记重新发起转写";
+
+	const waitHintEn = details.retryAfterSeconds !== undefined
+		? `Wait about ${details.retryAfterSeconds}s per Retry-After, then ${retryActionEn}.`
+		: details.suggestedWaitSeconds !== undefined
+			? `Wait about ${details.suggestedWaitSeconds}s, then ${retryActionEn}.`
+			: `Wait a moment, then ${retryActionEn}.`;
+	const waitHintZh = details.retryAfterSeconds !== undefined
+		? `建议按 Retry-After 等待约 ${details.retryAfterSeconds} 秒后${retryActionZh}。`
+		: details.suggestedWaitSeconds !== undefined
+			? `建议等待约 ${details.suggestedWaitSeconds} 秒后${retryActionZh}。`
+			: `请稍等片刻后${retryActionZh}。`;
+
+	switch (details.failureKind) {
+		case "http_503": {
+			const rangeText = resolveGoogleSegmentRangeText(details);
+			const segPhraseZh =
+				details.segmentIndex !== undefined && details.totalSegments !== undefined
+					? `第 ${details.segmentIndex}/${details.totalSegments} 段${rangeText ? `（${rangeText}）` : ""}未完成`
+					: "单段音频（1/1）未完成";
+			const segPhraseEn =
+				details.segmentIndex !== undefined && details.totalSegments !== undefined
+					? `Segment ${details.segmentIndex}/${details.totalSegments}${rangeText ? ` (${rangeText})` : ""} did not finish`
+					: "Single-request audio (1/1) did not finish";
+			const retryPhraseZh = details.legacyNoRetryOption
+				? "本次未启用重试"
+				: details.retryConsentGranted
+					? `已额外重试 ${details.retryAttempts}/${details.maxRetryAttempts} 次`
+					: `本次未勾选 503 自动重试（已额外重试 0/${details.maxRetryAttempts} 次）`;
+			const retryPhraseEn = details.legacyNoRetryOption
+				? "retry was not enabled"
+				: details.retryConsentGranted
+					? `after ${details.retryAttempts}/${details.maxRetryAttempts} extra retries`
+					: `503 auto-retry off, 0/${details.maxRetryAttempts} extra retries`;
+			const progressPhraseZh = details.completedSegments > 0
+				? `已保留已完成分段（${details.completedSegments}/${totalSeg}）`
+				: `完成 0/${totalSeg} 段`;
+			const progressPhraseEn = details.completedSegments > 0
+				? `preserved completed segments (${details.completedSegments}/${totalSeg})`
+				: `0/${totalSeg} segments completed`;
+
+			const causedBy = english
+				? details.retryConsentGranted
+					? `Google transcription service temporarily unavailable (HTTP 503). ${segPhraseEn} ${retryPhraseEn}; ${progressPhraseEn}.`
+					: `Google transcription service temporarily unavailable (HTTP 503). ${segPhraseEn} (${retryPhraseEn}); ${progressPhraseEn}.`
+				: `Google 转写服务暂不可用（HTTP 503）。${segPhraseZh}，${retryPhraseZh}，${progressPhraseZh}。`;
+
+			let nextStep: string;
+			if (!hasRetryAction) {
+				if (details.retryWaitExceeded && details.retryAfterSeconds !== undefined) {
+					nextStep = english
+						? "Server wait time exceeded the automatic retry limit, and this task has no in-card retry action. Return to the source note to start transcription again after waiting, or check Technical details."
+						: "服务端要求等待时间超过自动上限，且本卡片缺少可恢复记录。请等待后回到原笔记重新发起转写，或展开技术详情核对。";
+				} else if (details.legacyNoRetryOption) {
+					nextStep = english
+						? "Retry was not enabled for this attempt, and this task has no in-card retry action. Return to the source note to start transcription again; you may optionally enable per-file HTTP 503 retry next time."
+						: "本次未启用重试，且本卡片缺少可恢复记录。请回到原笔记重新发起转写，下次确认上传时可按需开启“仅本次文件”HTTP 503 重试。";
+				} else if (!details.retryConsentGranted) {
+					nextStep = english
+						? "Per-file 503 auto-retry was off, and this task has no in-card retry action. Return to the source note to start transcription again, and optionally enable per-file HTTP 503 retry next time."
+						: "未开启本次自动重试，且本卡片缺少可恢复记录。请回到原笔记重新发起转写，下次确认上传时可按需勾选“仅本次文件”HTTP 503 重试。";
+				} else {
+					nextStep = english
+						? "Stopped at the automatic retry limit to avoid extra quota use, and this task has no in-card retry action. Return to the source note to start transcription again later, or check Technical details."
+						: "已达本次自动重试上限并停止重发，且本卡片缺少可恢复记录。请稍后回到原笔记重新发起转写，或展开技术详情核对。";
+				}
+			} else if (details.retryWaitExceeded && details.retryAfterSeconds !== undefined) {
+				nextStep = english
+					? "Server wait time exceeded the automatic retry limit, so automatic retries stopped. Retry manually after waiting or check Technical details."
+					: "服务端要求等待时间超过自动上限，已停止自动重试。请等待足够时间后再手动重试，或展开技术详情核对。";
+			} else if (details.legacyNoRetryOption) {
+				nextStep = english
+					? "Retry was not enabled for this attempt. Keep the original model selected when retrying; you may optionally enable per-file HTTP 503 retry in the confirmation dialog next time."
+					: "本次未启用重试。确认当前仍为原模型后可点击重试，下次确认上传时可按需开启“仅本次文件”HTTP 503 重试。";
+			} else if (!details.retryConsentGranted) {
+				nextStep = english
+					? "Per-file 503 auto-retry was off. You can enable it for a single file in the upload confirmation dialog next time, or expand Technical details if it keeps failing."
+					: "未开启本次自动重试。下次确认上传时可按需勾选“仅本次文件”HTTP 503 重试，持续失败时可展开技术详情核对。";
+			} else {
+				nextStep = english
+					? "Stopped at the automatic retry limit to avoid extra quota use. Retry manually later or check segment and wait details in Technical details."
+					: "已达本次自动重试上限并停止重发，避免重复占用配额。可稍后重新发起手动重试，或展开技术详情核对分段与等待建议。";
+			}
+			return { causedBy, nextStep };
+		}
+		case "http_400":
+			return {
+				causedBy: english
+					? `Google rejected the request parameters or audio payload (HTTP 400, ${segmentLabel}). ${completionNote}`
+					: `Google 拒绝了请求参数或音频内容（HTTP 400，当前${segmentLabel}）。${completionNote}`,
+				nextStep: english
+					? "Convert the audio to standard WAV/MP3/M4A and verify language/model settings before retrying."
+					: "请将音频转换为常见格式（WAV/MP3/M4A）并核对语言与模型设置后手动重试。"
+			};
+		case "http_401":
+			return {
+				causedBy: english
+					? `Google authentication failed (HTTP 401, ${segmentLabel}). ${completionNote}`
+					: `Google 身份认证失败（HTTP 401，当前${segmentLabel}）。${completionNote}`,
+				nextStep: english
+					? "Open Echo Notes settings, verify your Google AI Studio API key, and retry manually."
+					: "打开 Echo Notes 设置核对 Google AI Studio API Key 后手动重试。"
+			};
+		case "http_403":
+			return {
+				causedBy: english
+					? `Google permission check failed (HTTP 403, ${segmentLabel}). ${completionNote}`
+					: `Google 权限校验失败（HTTP 403，当前${segmentLabel}）。${completionNote}`,
+				nextStep: english
+					? "Check your Google AI Studio API key and project permissions before retrying manually."
+					: "请在 Google AI Studio 检查 API Key 与项目权限后手动重试。"
+			};
+		case "authentication_failed": {
+			const tagZh = details.httpStatus !== undefined ? `（HTTP ${details.httpStatus}）` : "";
+			const tagEn = details.httpStatus !== undefined ? ` (HTTP ${details.httpStatus})` : "";
+			return {
+				causedBy: english
+					? `Google authentication or permission check failed${tagEn} (${segmentLabel}). ${completionNote}`
+					: `Google 认证或权限校验失败${tagZh}（当前${segmentLabel}）。${completionNote}`,
+				nextStep: english
+					? "Check your Google AI Studio API key and project permissions before retrying manually."
+					: "请检查 Google AI Studio API Key 与项目权限后手动重试。"
+			};
+		}
+		case "http_413":
+			return {
+				causedBy: english
+					? `Segment audio request exceeded the payload size limit (HTTP 413, ${segmentLabel}). ${completionNote}`
+					: `单段音频请求体积超限（HTTP 413，当前${segmentLabel}）。${completionNote}`,
+				nextStep: english
+					? "Compress or convert the audio to a smaller format before retrying."
+					: "请压缩或转换音频格式后再手动重试。"
+			};
+		case "http_415":
+			return {
+				causedBy: english
+					? `Google does not support this audio media type (HTTP 415, ${segmentLabel}). ${completionNote}`
+					: `Google 不支持当前音频媒体类型（HTTP 415，当前${segmentLabel}）。${completionNote}`,
+				nextStep: english
+					? "Convert the recording to WAV, MP3, or M4A and retry manually."
+					: "请先将录音转换为 WAV、MP3 或 M4A 格式后再手动重试。"
+			};
+		case "http_429":
+			return {
+				causedBy: english
+					? `Google rate limit reached (HTTP 429, ${segmentLabel}); not retried automatically and subsequent batch uploads were stopped. ${completionNote}`
+					: `已触发 Google 请求频率限制（HTTP 429，当前${segmentLabel}）；未自动重试且已停止后续批量上传。${completionNote}`,
+				nextStep: english
+					? `${waitHintEn} Check rate limits in Google AI Studio if this repeats.`
+					: `${waitHintZh}如反复触发请前往 Google AI Studio 配额页核对频率限制。`
+			};
+		case "http_500":
+		case "http_502":
+		case "http_504": {
+			const statusCode = details.httpStatus ?? (details.failureKind === "http_500" ? 500 : details.failureKind === "http_502" ? 502 : 504);
+			const descZh = statusCode === 500 ? "服务端内部错误" : statusCode === 502 ? "网关错误" : "网关超时";
+			const descEn = statusCode === 500 ? "internal server error" : statusCode === 502 ? "bad gateway error" : "gateway timeout";
+			return {
+				causedBy: english
+					? `Google ${descEn} (HTTP ${statusCode}, ${segmentLabel}); not retried automatically. ${completionNote}`
+					: `Google ${descZh}（HTTP ${statusCode}，当前${segmentLabel}），未自动重试。${completionNote}`,
+				nextStep: english ? waitHintEn : waitHintZh
+			};
+		}
+		case "free_tier_verification_required":
+			return {
+				causedBy: english
+					? `This Google project requires Free Tier verification (FREE_TIER_VERIFICATION_REQUIRED, ${segmentLabel}); subsequent uploads stopped. ${completionNote}`
+					: `当前 Google 项目需要完成免费层验证（FREE_TIER_VERIFICATION_REQUIRED，当前${segmentLabel}），已停止后续上传。${completionNote}`,
+				nextStep: english
+					? "Complete project verification in Google AI Studio Projects, then retry manually."
+					: "请前往 Google AI Studio 项目页完成免费层验证后再手动重试。"
+			};
+		case "region_unavailable":
+			return {
+				causedBy: english
+					? `Gemini Developer API is unavailable in the current region (available in the US; not available in mainland China; ${segmentLabel}); subsequent uploads stopped. ${completionNote}`
+					: `当前区域暂不支持 Gemini Developer API（美国可用，中国大陆地区暂未开放；当前${segmentLabel}），已停止后续上传。${completionNote}`,
+				nextStep: english
+					? "Confirm regional availability or switch to another transcription service in settings."
+					: "请确认所在地区支持范围，或在设置中切换至其他可用转写服务。"
+			};
+		case "quota_exceeded":
+			return {
+				causedBy: english
+					? `Google project quota exceeded or billing risk detected (${segmentLabel}); subsequent uploads stopped. ${completionNote}`
+					: `当前 Google 项目额度不足或存在计费风险（当前${segmentLabel}），已停止后续上传。${completionNote}`,
+				nextStep: english
+					? "Check your quota and billing tier in Google AI Studio before retrying manually."
+					: "请前往 Google AI Studio 配额页核对额度与项目层级后再决定是否手动重试。"
+			};
+		case "invalid_model":
+			return {
+				causedBy: english
+					? `Selected Google model${details.model ? ` (${details.model})` : ""} is unavailable or misconfigured (${segmentLabel}). ${completionNote}`
+					: `当前选中的 Google 转写模型${details.model ? `（${details.model}）` : ""}不可用或配置异常（当前${segmentLabel}）。${completionNote}`,
+				nextStep: english
+					? "Check the selected model in Echo Notes settings and Google AI Studio service status."
+					: "请在 Echo Notes 设置核对所选模型并确认 Google AI Studio 官方服务状态后重试。"
+			};
+		case "timeout":
+			return {
+				causedBy: english
+					? `Google transcription request timed out (${segmentLabel}); not retried automatically and sent requests cannot be guaranteed cancelled. ${completionNote}`
+					: `Google 转写请求超时（当前${segmentLabel}），未自动重试；已发出的请求不保证可撤销。${completionNote}`,
+				nextStep: english
+					? "Check your network connection and retry manually later."
+					: "请检查网络连接后稍等片刻再手动重试。"
+			};
+		case "network":
+			return {
+				causedBy: english
+					? `Network error contacting Google transcription service (${segmentLabel}); not retried automatically and sent requests cannot be guaranteed cancelled. ${completionNote}`
+					: `无法连接 Google 转写服务（网络错误，当前${segmentLabel}），未自动重试；已发出的请求不保证可撤销。${completionNote}`,
+				nextStep: english
+					? "Check your network connection and retry manually."
+					: "请检查网络连接后手动重试。"
+			};
+		case "cancelled":
+			return {
+				causedBy: english
+					? `Google transcription was cancelled locally (${segmentLabel}); sent requests cannot be guaranteed cancelled. ${completionNote}`
+					: `已停止本地等待并取消 Google 转写任务（当前${segmentLabel}）；已发出的请求不保证可撤销。${completionNote}`,
+				nextStep: english
+					? "Trigger transcription manually again if you still need this recording transcribed."
+					: "如需继续，请核对后重新手动发起转写。"
+			};
+		case "audio_decode_error":
+			return {
+				causedBy: english
+					? `Audio could not be safely decoded locally to 16kHz mono WAV. ${completionNote}`
+					: `音频无法在本机安全解码为 16kHz 单声道 WAV。${completionNote}`,
+				nextStep: english
+					? "Convert the audio file to standard WAV/MP3/M4A first, then retry."
+					: "请先将录音转换为常见音频格式（WAV/MP3/M4A）后再试。"
+			};
+		case "invalid_response":
+			return {
+				causedBy: english
+					? `Google returned an empty, blocked, truncated, or malformed response (${segmentLabel}); original note preserved. ${completionNote}`
+					: `Google 返回的转写结果为空、被屏蔽、截断或结构异常（当前${segmentLabel}），已拒绝写入并保留原稿。${completionNote}`,
+				nextStep: english
+					? "Check the audio recording and retry manually if appropriate."
+					: "请核对录音内容，确认无误后可稍后手动重试。"
+			};
+		case "missing_api_key":
+			return {
+				causedBy: english
+					? "Google AI Studio API key is not configured."
+					: "未配置 Google AI Studio API Key。",
+				nextStep: english
+					? "Open Echo Notes settings, save your Google AI Studio API key, and retry."
+					: "打开 Echo Notes 设置保存 Google AI Studio API Key 后重试。"
+			};
+		case "unsupported_format":
+		case "unsupported_audio":
+			return {
+				causedBy: english
+					? "Audio file could not be read or its format is unsupported."
+					: "录音文件无法读取或音频格式不受支持。",
+				nextStep: english
+					? "Verify the file exists and convert to a supported format before retrying."
+					: "请确认录音文件存在且为受支持的音频格式后重试。"
+			};
+		case "source_changed":
+			return {
+				causedBy: english
+					? "Audio file or source note is private or changed; transcription aborted and original note preserved."
+					: "录音文件或来源笔记为私密或已变化，已中止 Google 转写并保留原稿。",
+				nextStep: english
+					? "Verify the audio link and privacy settings on the source note before triggering manually."
+					: "请核对来源笔记中的录音引用与隐私标记后重新手动发起。"
+			};
+		case "local_configuration_changed":
+			return {
+				causedBy: english
+					? "Google transcription settings, model, language, confirmation, or API key changed during execution; previous request aborted."
+					: "Google 转写配置、模型、语言、确认状态或 API Key 在执行期间发生变化，已中止旧请求。",
+				nextStep: english
+					? "Confirm your current settings and trigger transcription manually again."
+					: "请确认当前设置后重新手动发起转写。"
+			};
+		default: {
+			const statusTagEn = details.httpStatus !== undefined ? ` (HTTP ${details.httpStatus})` : "";
+			const statusTagZh = details.httpStatus !== undefined ? `（HTTP ${details.httpStatus}）` : "";
+			return {
+				causedBy: english
+					? `Google transcription service returned an error${statusTagEn} (${segmentLabel}). ${completionNote}`
+					: `Google 转写服务返回异常${statusTagZh}（当前${segmentLabel}）。${completionNote}`,
+				nextStep: english ? waitHintEn : waitHintZh
+			};
+		}
+	}
+}
+
+function formatGoogle503TopNextStep(
+	details: GoogleTranscribeErrorDetails,
+	copyLanguage: CopyLanguage,
+	hasRetryAction: boolean
+): string {
+	const english = copyLanguage === "en";
+	const waitSeconds = details.retryAfterSeconds ?? details.suggestedWaitSeconds;
+	if (!hasRetryAction) {
+		if (waitSeconds !== undefined && waitSeconds > 0) {
+			return english
+				? `Wait about ${waitSeconds}s, then re-run transcription from the source note`
+				: `约 ${waitSeconds} 秒后回到原笔记重新发起转写`;
+		}
+		return english
+			? "Return to the source note to start transcription again"
+			: "回到原笔记重新发起转写";
+	}
+	if (details.retryWaitExceeded && waitSeconds !== undefined) {
+		return english
+			? `Wait about ${waitSeconds}s, then click Retry manually`
+			: `等待约 ${waitSeconds} 秒后手动点击重试`;
+	}
+	if (waitSeconds !== undefined && waitSeconds > 0) {
+		return english
+			? `Click Retry in about ${waitSeconds}s`
+			: `约 ${waitSeconds} 秒后点击重试`;
+	}
+	return english
+		? "Wait a moment, then click Retry"
+		: "稍等片刻后点击重试";
+}
+
+function buildLegacyOrUnboundGoogleFailureGuidance(
+	task: EchoNotesTask,
+	copyLanguage: CopyLanguage,
+	hasRetryAction: boolean
+): TaskFailureGuidance {
+	const english = copyLanguage === "en";
+	const segInfo = task.totalSegments
+		? english
+			? ` (segment ${task.currentSegment ?? 0}/${task.totalSegments})`
+			: `（当前分段 ${task.currentSegment ?? 0}/${task.totalSegments}）`
+		: "";
+	const completedCount = task.completedSegments ?? 0;
+	const completionNote = completedCount > 0 && task.totalSegments
+		? english
+			? ` Preserved completed segments (${completedCount}/${task.totalSegments}).`
+			: ` 已保留已完成分段（${completedCount}/${task.totalSegments}）。`
+		: "";
+
+	return {
+		causedBy: english
+			? `Google transcription did not complete${segInfo}; no uniquely bound HTTP status record was found for this task.${completionNote}`
+			: `Google 转写未能完成${segInfo}；未找到与本任务唯一绑定的具体 HTTP 状态记录，请勿凭历史日志猜测原因。${completionNote}`,
+		nextStep: hasRetryAction
+			? english
+				? "Check your settings and click Retry manually; expand Technical details if it fails again."
+				: "请确认设置与原模型匹配后点击重试手动发起；如仍失败请展开技术详情核对。"
+			: english
+				? "This task has no in-card retry action. Check your settings and return to the source note to start transcription again."
+				: "本卡片缺少可恢复记录，请核对设置后回到原笔记重新发起转写。"
+	};
 }
 
 function getKindLabel(kind: EchoNotesTaskKind): string {

@@ -64,9 +64,384 @@ var SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS = [
 ];
 var SILICONFLOW_TRANSCRIPTION_MODELS = SILICONFLOW_TRANSCRIPTION_MODEL_OPTIONS.map((option) => option.id);
 
+// src/providers/gemini-model-catalog.ts
+var GOOGLE_TRANSCRIBE_DISPLAY_NAME = "Google AI Studio";
+var GOOGLE_TRANSCRIBE_BASE_URL = "https://generativelanguage.googleapis.com";
+var GOOGLE_TRANSCRIBE_DEFAULT_MODEL = "gemini-transcribe-1";
+var GOOGLE_TRANSCRIBE_MODEL = GOOGLE_TRANSCRIBE_DEFAULT_MODEL;
+var GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS = 15 * 60;
+var GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS = 30 * 60;
+var GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS = 15 * 60;
+var GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS = 5 * 60;
+var GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS = 6 * 60;
+
 // src/security/meetingsense-endpoint.ts
 var MEETINGSENSE_MODEL = "sensevoice-meeting";
 var MEETINGSENSE_MAX_BODY_BYTES = 512 * 1024 * 1024;
+
+// src/providers/gemini-transcribe-errors.ts
+var GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS = {
+  missing_api_key: "\u672A\u914D\u7F6E Google AI Studio API Key\uFF0C\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u4FDD\u5B58 API Key \u540E\u518D\u8BD5\u3002",
+  authentication_failed: "Google \u8BA4\u8BC1\u6216\u6743\u9650\u6821\u9A8C\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5 API Key \u4E0E\u9879\u76EE\u6743\u9650\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
+  free_tier_verification_required: "\u5F53\u524D Google \u9879\u76EE\u9700\u8981\u5B8C\u6210\u514D\u8D39\u5C42\u9A8C\u8BC1\uFF08FREE_TIER_VERIFICATION_REQUIRED\uFF09\uFF0C\u8BF7\u524D\u5F80 AI Studio \u9879\u76EE\u9875\u5B8C\u6210\u9A8C\u8BC1\u540E\u518D\u624B\u52A8\u91CD\u8BD5\u3002",
+  region_unavailable: "\u5F53\u524D\u533A\u57DF\u6682\u4E0D\u652F\u6301 Gemini Developer API\uFF08\u7F8E\u56FD\u53EF\u7528\uFF0C\u4E2D\u56FD\u5927\u9646\u5730\u533A\u6682\u672A\u5F00\u653E\uFF09\uFF0C\u5DF2\u505C\u6B62\u540E\u7EED\u4E0A\u4F20\u3002",
+  rate_limited: "\u5DF2\u89E6\u53D1 Google \u8BF7\u6C42\u9891\u7387\u9650\u5236\uFF08HTTP 429\uFF09\uFF0C\u5DF2\u505C\u6B62\u7EE7\u7EED\u4E0A\u4F20\u4E14\u4E0D\u81EA\u52A8\u91CD\u8BD5\uFF0C\u8BF7\u7A0D\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
+  quota_exceeded: "\u5F53\u524D Google \u9879\u76EE\u989D\u5EA6\u4E0D\u8DB3\u6216\u5B58\u5728\u8BA1\u8D39\u98CE\u9669\uFF0C\u5DF2\u505C\u6B62\u7EE7\u7EED\u4E0A\u4F20\uFF0C\u8BF7\u5728 AI Studio \u914D\u989D\u9875\u6838\u5BF9\u3002",
+  file_too_large: "\u5355\u6BB5\u97F3\u9891\u8BF7\u6C42\u4F53\u79EF\u8D85\u9650\uFF08HTTP 413\uFF09\uFF0C\u8BF7\u8F6C\u6362\u6216\u538B\u7F29\u97F3\u9891\u540E\u91CD\u8BD5\u3002",
+  unsupported_format: "\u97F3\u9891\u683C\u5F0F\u6216\u5A92\u4F53\u7C7B\u578B\u4E0D\u53D7 Google \u652F\u6301\uFF08HTTP 415\uFF09\uFF0C\u8BF7\u8F6C\u6362\u4E3A\u5E38\u89C1\u97F3\u9891\u683C\u5F0F\u540E\u518D\u8BD5\u3002",
+  unsupported_audio: "\u65E0\u6CD5\u8BFB\u53D6\u5F55\u97F3\u6587\u4EF6\uFF0C\u8BF7\u68C0\u67E5\u6587\u4EF6\u662F\u5426\u5B58\u5728\u53CA\u8BBF\u95EE\u6743\u9650\u3002",
+  invalid_model: "\u5F53\u524D\u9009\u4E2D\u7684 Google \u8F6C\u5199\u6A21\u578B\u4E0D\u53EF\u7528\u6216\u914D\u7F6E\u5F02\u5E38\uFF0C\u8BF7\u6838\u5BF9\u6A21\u578B\u8BBE\u7F6E\u4E0E\u5B98\u65B9\u670D\u52A1\u72B6\u6001\u540E\u91CD\u8BD5\u3002",
+  audio_decode_error: "\u97F3\u9891\u65E0\u6CD5\u5728\u672C\u673A\u5B89\u5168\u89E3\u7801\u4E3A 16kHz \u5355\u58F0\u9053 WAV\uFF0C\u8BF7\u5148\u8F6C\u6362\u4E3A\u5E38\u89C1\u97F3\u9891\u683C\u5F0F\u540E\u518D\u8BD5\u3002",
+  invalid_response: "Google \u8FD4\u56DE\u7684\u8F6C\u5199\u7ED3\u679C\u4E3A\u7A7A\u3001\u88AB\u5C4F\u853D\u3001\u622A\u65AD\u6216\u7ED3\u6784\u5F02\u5E38\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F\u3002",
+  network_error: "\u65E0\u6CD5\u8FDE\u63A5 Google \u8F6C\u5199\u670D\u52A1\u6216\u8BF7\u6C42\u8D85\u65F6\uFF1B\u5DF2\u53D1\u51FA\u7684\u8BF7\u6C42\u4E0D\u4FDD\u8BC1\u53EF\u64A4\u9500\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
+  api_error: "Google \u8F6C\u5199\u670D\u52A1\u8FD4\u56DE\u5F02\u5E38\u6216\u6682\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
+  cancelled: "\u5DF2\u505C\u6B62\u672C\u5730\u7B49\u5F85\u5E76\u53D6\u6D88 Google \u8F6C\u5199\u4EFB\u52A1\uFF1B\u5DF2\u53D1\u51FA\u7684\u8BF7\u6C42\u4E0D\u4FDD\u8BC1\u53EF\u64A4\u9500\u3002",
+  source_changed: "\u5F55\u97F3\u6587\u4EF6\u6216\u6765\u6E90\u7B14\u8BB0\u4E3A\u79C1\u5BC6\u6216\u5DF2\u53D8\u5316\uFF0C\u5DF2\u4E2D\u6B62 Google \u8F6C\u5199\u5E76\u4FDD\u7559\u539F\u7A3F\u3002",
+  local_configuration_changed: "Google \u8F6C\u5199\u914D\u7F6E\u3001\u6A21\u578B\u3001\u8BED\u8A00\u3001\u786E\u8BA4\u72B6\u6001\u6216 API Key \u5DF2\u53D8\u5316\uFF0C\u5DF2\u4E2D\u6B62\u65E7\u8BF7\u6C42\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u540E\u53D1\u8D77\u3002"
+};
+var LEGACY_064_CONTROLLED_MESSAGES = /* @__PURE__ */ new Set([
+  "\u672A\u914D\u7F6E Google API Key\uFF0C\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u4FDD\u5B58 API Key \u540E\u518D\u8BD5\u3002",
+  "\u5DF2\u89E6\u53D1 Google \u8BF7\u6C42\u9891\u7387\u9650\u5236\uFF08429\uFF09\uFF0C\u5DF2\u505C\u6B62\u7EE7\u7EED\u4E0A\u4F20\u5E76\u4FDD\u7559\u5DF2\u5B8C\u6210\u5206\u6BB5\uFF0C\u8BF7\u7A0D\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
+  "\u5F53\u524D Google \u9879\u76EE\u989D\u5EA6\u4E0D\u8DB3\u6216\u5B58\u5728\u8BA1\u8D39\u98CE\u9669\uFF0C\u5DF2\u505C\u6B62\u7EE7\u7EED\u4E0A\u4F20\u5E76\u4FDD\u7559\u5DF2\u5B8C\u6210\u5206\u6BB5\uFF0C\u8BF7\u5728 AI Studio \u914D\u989D\u9875\u6838\u5BF9\u3002",
+  "\u5355\u6BB5\u97F3\u9891\u8BF7\u6C42\u4F53\u79EF\u8D85\u9650\uFF08413\uFF09\uFF0C\u8BF7\u8F6C\u6362\u6216\u538B\u7F29\u97F3\u9891\u540E\u91CD\u8BD5\u3002",
+  "\u6A21\u578B gemini-transcribe-1 \u4E0D\u53EF\u7528\u6216\u914D\u7F6E\u5F02\u5E38\uFF0C\u8BF7\u6838\u5BF9\u5B98\u65B9\u670D\u52A1\u72B6\u6001\u540E\u91CD\u8BD5\u3002",
+  "\u65E0\u6CD5\u8FDE\u63A5 Google \u8F6C\u5199\u670D\u52A1\u6216\u8BF7\u6C42\u8D85\u65F6\uFF0C\u5DF2\u4FDD\u7559\u5DF2\u5B8C\u6210\u5206\u6BB5\uFF1B\u5DF2\u53D1\u51FA\u7684\u8BF7\u6C42\u4E0D\u4FDD\u8BC1\u53EF\u64A4\u9500\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
+  "Google \u8F6C\u5199\u670D\u52A1\u6682\u65F6\u4E0D\u53EF\u7528\u6216\u8FD4\u56DE\u5F02\u5E38\uFF0C\u5DF2\u4FDD\u7559\u5DF2\u5B8C\u6210\u5206\u6BB5\uFF0C\u8BF7\u7A0D\u540E\u624B\u52A8\u91CD\u8BD5\u3002",
+  "Google \u8F6C\u5199\u914D\u7F6E\u3001\u8BED\u8A00\u3001\u786E\u8BA4\u72B6\u6001\u6216 API Key \u5DF2\u53D8\u5316\uFF0C\u5DF2\u4E2D\u6B62\u65E7\u8BF7\u6C42\uFF0C\u8BF7\u91CD\u65B0\u6838\u5BF9\u540E\u53D1\u8D77\u3002"
+]);
+var STATIC_CONTROLLED_MESSAGES = /* @__PURE__ */ new Set([
+  ...Object.values(GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS),
+  ...LEGACY_064_CONTROLLED_MESSAGES
+]);
+var SLOT_PATTERNS = {
+  optStatusZh: "(?:\uFF08HTTP \\d{3}\uFF09)?",
+  optStatusEn: "(?: \\(HTTP \\d{3}\\))?",
+  optModelZh: "(?:\uFF08(?:gemini-transcribe-1|gemini-3\\.5-transcribe)\uFF09)?",
+  optModelEn: "(?: \\((?:gemini-transcribe-1|gemini-3\\.5-transcribe)\\))?",
+  completed: "[1-9]\\d*",
+  total: "[1-9]\\d*",
+  retryAttempts: "\\d+",
+  maxRetryAttempts: "\\d+",
+  retryAfterSeconds: "\\d+",
+  suggestedWaitSeconds: "\\d+"
+};
+function slot(name) {
+  return { slot: name };
+}
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function compileClausePattern(parts) {
+  return parts.map((part) => typeof part === "string" ? escapeRegExp(part) : SLOT_PATTERNS[part.slot]).join("");
+}
+function compilePrefixMatchers(templates, separator) {
+  const escapedSep = escapeRegExp(separator);
+  return templates.map((template) => new RegExp(`^${compileClausePattern(template)}(?:${escapedSep}|$)`));
+}
+var MAIN_CLAUSE_TEMPLATES = {
+  http_503: {
+    zh: ["Google \u8F6C\u5199\u670D\u52A1\u6682\u4E0D\u53EF\u7528\uFF08HTTP 503\uFF0C\u65E0\u6CD5\u4EC5\u51ED\u6B64\u72B6\u6001\u7801\u5224\u65AD\u5177\u4F53\u539F\u56E0\uFF09"],
+    en: ["Google transcription service temporarily unavailable (HTTP 503; cannot determine whether upstream busy or gateway issue from this status alone)"]
+  },
+  http_400: {
+    zh: ["Google \u62D2\u7EDD\u4E86\u672C\u6B21\u8BF7\u6C42\u53C2\u6570\u6216\u97F3\u9891\u5185\u5BB9\uFF08HTTP 400\uFF09"],
+    en: ["Google rejected the request parameters or audio payload (HTTP 400)"]
+  },
+  http_401: {
+    zh: ["Google \u8EAB\u4EFD\u8BA4\u8BC1\u5931\u8D25\uFF08HTTP 401\uFF09\uFF0C\u8BF7\u68C0\u67E5 API Key"],
+    en: ["Google authentication failed (HTTP 401); check your API key"]
+  },
+  http_403: {
+    zh: ["Google \u6743\u9650\u6821\u9A8C\u5931\u8D25\uFF08HTTP 403\uFF09\uFF0C\u8BF7\u68C0\u67E5 API Key \u4E0E\u9879\u76EE\u6743\u9650"],
+    en: ["Google permission check failed (HTTP 403); check your API key and project permissions"]
+  },
+  authentication_failed: {
+    zh: ["Google \u8BA4\u8BC1\u6216\u6743\u9650\u6821\u9A8C\u5931\u8D25", slot("optStatusZh"), "\uFF0C\u8BF7\u68C0\u67E5 API Key \u4E0E\u9879\u76EE\u6743\u9650"],
+    en: ["Google authentication or permission check failed", slot("optStatusEn"), "; check your API key and project permissions"]
+  },
+  http_413: {
+    zh: ["\u5355\u6BB5\u97F3\u9891\u8BF7\u6C42\u4F53\u79EF\u8D85\u9650\uFF08HTTP 413\uFF09"],
+    en: ["Segment audio request payload exceeded the size limit (HTTP 413)"]
+  },
+  http_415: {
+    zh: ["Google \u4E0D\u652F\u6301\u8BE5\u97F3\u9891\u5A92\u4F53\u7C7B\u578B\uFF08HTTP 415\uFF09"],
+    en: ["Google does not support this audio media type (HTTP 415)"]
+  },
+  http_429: {
+    zh: ["\u5DF2\u89E6\u53D1 Google \u8BF7\u6C42\u9891\u7387\u9650\u5236\uFF08HTTP 429\uFF09\uFF0C\u5DF2\u505C\u6B62\u7EE7\u7EED\u4E0A\u4F20\u4E14\u4E0D\u81EA\u52A8\u91CD\u8BD5"],
+    en: ["Google rate limit reached (HTTP 429); subsequent uploads stopped without automatic retry"]
+  },
+  http_500: {
+    zh: ["Google \u670D\u52A1\u7AEF\u5185\u90E8\u9519\u8BEF\uFF08HTTP 500\uFF09\uFF0C\u672A\u81EA\u52A8\u91CD\u8BD5"],
+    en: ["Google internal server error (HTTP 500); not retried automatically"]
+  },
+  http_502: {
+    zh: ["Google \u7F51\u5173\u9519\u8BEF\uFF08HTTP 502\uFF09\uFF0C\u672A\u81EA\u52A8\u91CD\u8BD5"],
+    en: ["Google bad gateway error (HTTP 502); not retried automatically"]
+  },
+  http_504: {
+    zh: ["Google \u7F51\u5173\u8D85\u65F6\uFF08HTTP 504\uFF09\uFF0C\u672A\u81EA\u52A8\u91CD\u8BD5"],
+    en: ["Google gateway timeout (HTTP 504); not retried automatically"]
+  },
+  http_other: {
+    zh: ["Google \u8F6C\u5199\u670D\u52A1\u8FD4\u56DE\u5F02\u5E38", slot("optStatusZh")],
+    en: ["Google transcription service returned an error", slot("optStatusEn")]
+  },
+  free_tier_verification_required: {
+    zh: ["\u5F53\u524D Google \u9879\u76EE\u9700\u8981\u5B8C\u6210\u514D\u8D39\u5C42\u9A8C\u8BC1\uFF08FREE_TIER_VERIFICATION_REQUIRED\uFF09", slot("optStatusZh"), "\uFF0C\u5DF2\u505C\u6B62\u7EE7\u7EED\u4E0A\u4F20"],
+    en: ["This Google project requires Free Tier verification (FREE_TIER_VERIFICATION_REQUIRED)", slot("optStatusEn"), "; subsequent uploads stopped"]
+  },
+  region_unavailable: {
+    zh: ["\u5F53\u524D\u533A\u57DF\u6682\u4E0D\u652F\u6301 Gemini Developer API\uFF08\u7F8E\u56FD\u53EF\u7528\uFF0C\u4E2D\u56FD\u5927\u9646\u5730\u533A\u6682\u672A\u5F00\u653E\uFF09", slot("optStatusZh"), "\uFF0C\u5DF2\u505C\u6B62\u540E\u7EED\u4E0A\u4F20"],
+    en: ["Gemini Developer API is unavailable in the current region (available in the US; not available in mainland China)", slot("optStatusEn"), "; subsequent uploads stopped"]
+  },
+  quota_exceeded: {
+    zh: ["\u5F53\u524D Google \u9879\u76EE\u989D\u5EA6\u4E0D\u8DB3\u6216\u5B58\u5728\u8BA1\u8D39\u98CE\u9669", slot("optStatusZh"), "\uFF0C\u5DF2\u505C\u6B62\u7EE7\u7EED\u4E0A\u4F20"],
+    en: ["Google project quota exceeded or billing risk detected", slot("optStatusEn"), "; subsequent uploads stopped"]
+  },
+  invalid_model: {
+    zh: ["\u5F53\u524D\u9009\u4E2D\u7684 Google \u8F6C\u5199\u6A21\u578B", slot("optModelZh"), "\u4E0D\u53EF\u7528\u6216\u914D\u7F6E\u5F02\u5E38", slot("optStatusZh")],
+    en: ["Selected Google model", slot("optModelEn"), " is unavailable or misconfigured", slot("optStatusEn")]
+  },
+  audio_decode_error: {
+    zh: ["\u97F3\u9891\u65E0\u6CD5\u5728\u672C\u673A\u5B89\u5168\u89E3\u7801\u4E3A 16kHz \u5355\u58F0\u9053 WAV"],
+    en: ["Audio could not be safely decoded locally to 16kHz mono WAV"]
+  },
+  invalid_response: {
+    zh: ["Google \u8FD4\u56DE\u7684\u8F6C\u5199\u7ED3\u679C\u4E3A\u7A7A\u3001\u88AB\u5C4F\u853D\u3001\u622A\u65AD\u6216\u7ED3\u6784\u5F02\u5E38\uFF0C\u5DF2\u62D2\u7EDD\u5199\u5165\u5E76\u4FDD\u7559\u539F\u7A3F"],
+    en: ["Google returned an empty, blocked, truncated, or malformed transcript response; original note preserved"]
+  },
+  missing_api_key: {
+    zh: ["\u672A\u914D\u7F6E Google AI Studio API Key\uFF0C\u8BF7\u5148\u5728\u8BBE\u7F6E\u4E2D\u4FDD\u5B58 API Key \u540E\u518D\u8BD5"],
+    en: ["Google AI Studio API key is not configured"]
+  },
+  unsupported_format: {
+    zh: ["\u8BF7\u9009\u62E9\u53D7\u652F\u6301\u7684\u97F3\u9891\u683C\u5F0F\u540E\u518D\u8F6C\u5199"],
+    en: ["Audio format is not supported by Google transcription"]
+  },
+  unsupported_audio: {
+    zh: ["\u65E0\u6CD5\u8BFB\u53D6\u5F55\u97F3\u6587\u4EF6\uFF0C\u8BF7\u68C0\u67E5\u6587\u4EF6\u662F\u5426\u5B58\u5728\u53CA\u8BBF\u95EE\u6743\u9650"],
+    en: ["Unable to read the audio file; check file existence and permissions"]
+  },
+  timeout: {
+    zh: ["Google \u8F6C\u5199\u8BF7\u6C42\u8D85\u65F6\uFF0C\u672A\u81EA\u52A8\u91CD\u8BD5\uFF1B\u5DF2\u53D1\u51FA\u7684\u8BF7\u6C42\u4E0D\u4FDD\u8BC1\u53EF\u64A4\u9500"],
+    en: ["Google transcription request timed out without automatic retry; sent requests cannot be guaranteed cancelled"]
+  },
+  network: {
+    zh: ["\u65E0\u6CD5\u8FDE\u63A5 Google \u8F6C\u5199\u670D\u52A1\uFF08\u7F51\u7EDC\u9519\u8BEF\uFF09\uFF0C\u672A\u81EA\u52A8\u91CD\u8BD5\uFF1B\u5DF2\u53D1\u51FA\u7684\u8BF7\u6C42\u4E0D\u4FDD\u8BC1\u53EF\u64A4\u9500"],
+    en: ["Network error while contacting Google transcription service; not retried automatically and sent requests cannot be guaranteed cancelled"]
+  },
+  cancelled: {
+    zh: ["\u5DF2\u505C\u6B62\u672C\u5730\u7B49\u5F85\u5E76\u53D6\u6D88 Google \u8F6C\u5199\u4EFB\u52A1\uFF1B\u5DF2\u53D1\u51FA\u7684\u8BF7\u6C42\u4E0D\u4FDD\u8BC1\u53EF\u64A4\u9500"],
+    en: ["Stopped local waiting and cancelled the Google transcription task; sent requests cannot be guaranteed cancelled"]
+  },
+  source_changed: {
+    zh: ["\u5F55\u97F3\u6587\u4EF6\u6216\u6765\u6E90\u7B14\u8BB0\u4E3A\u79C1\u5BC6\u6216\u5DF2\u53D8\u5316\uFF0C\u5DF2\u4E2D\u6B62 Google \u8F6C\u5199\u5E76\u4FDD\u7559\u539F\u7A3F"],
+    en: ["Audio file or source note is private or changed; Google transcription aborted and original note preserved"]
+  },
+  local_configuration_changed: {
+    zh: ["Google \u8F6C\u5199\u914D\u7F6E\u3001\u6A21\u578B\u3001\u8BED\u8A00\u3001\u786E\u8BA4\u72B6\u6001\u6216 API Key \u5DF2\u53D8\u5316\uFF0C\u5DF2\u4E2D\u6B62\u65E7\u8BF7\u6C42"],
+    en: ["Google transcription settings, model, language, confirmation, or API key changed; previous request aborted"]
+  }
+};
+var PROGRESS_CLAUSE_TEMPLATES = {
+  preserved: {
+    zh: ["\u5DF2\u4FDD\u7559\u5DF2\u5B8C\u6210\u5206\u6BB5\uFF08", slot("completed"), "/", slot("total"), "\uFF09"],
+    en: ["preserved completed segments (", slot("completed"), "/", slot("total"), ")"]
+  },
+  none: {
+    zh: ["\u65E0\u5DF2\u5B8C\u6210\u5206\u6BB5\uFF080/", slot("total"), "\uFF09"],
+    en: ["no completed segments yet (0/", slot("total"), ")"]
+  }
+};
+var RETRY_WAIT_CLAUSE_TEMPLATES = {
+  retryAfterTooLong: {
+    zh: [
+      "\u670D\u52A1\u7AEF Retry-After \u8981\u6C42\u7B49\u5F85 ",
+      slot("retryAfterSeconds"),
+      " \u79D2\uFF08\u8D85\u8FC7\u81EA\u52A8\u7B49\u5F85\u4E0A\u9650\uFF09\uFF0C\u5DF2\u505C\u6B62\u81EA\u52A8\u91CD\u8BD5\uFF08\u5DF2\u989D\u5916\u91CD\u8BD5 ",
+      slot("retryAttempts"),
+      "/",
+      slot("maxRetryAttempts"),
+      " \u6B21\uFF09\uFF0C\u8BF7\u7B49\u5F85\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "server Retry-After requested ",
+      slot("retryAfterSeconds"),
+      "s (exceeds automatic wait limit); stopped automatic retries (",
+      slot("retryAttempts"),
+      "/",
+      slot("maxRetryAttempts"),
+      " extra attempts) \u2014 please retry manually after waiting"
+    ]
+  },
+  legacyOffRetryAfter: {
+    zh: [
+      "\u672C\u6B21\u672A\u542F\u7528 503 \u81EA\u52A8\u91CD\u8BD5\uFF08\u989D\u5916\u91CD\u8BD5 0/",
+      slot("maxRetryAttempts"),
+      " \u6B21\uFF09\uFF0C\u5EFA\u8BAE\u6309 Retry-After \u7B49\u5F85\u7EA6 ",
+      slot("retryAfterSeconds"),
+      " \u79D2\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "503 automatic retry was not enabled for this attempt (extra retries 0/",
+      slot("maxRetryAttempts"),
+      "); wait about ",
+      slot("retryAfterSeconds"),
+      "s per Retry-After before retrying manually"
+    ]
+  },
+  legacyOffSuggestedWait: {
+    zh: [
+      "\u672C\u6B21\u672A\u542F\u7528 503 \u81EA\u52A8\u91CD\u8BD5\uFF08\u989D\u5916\u91CD\u8BD5 0/",
+      slot("maxRetryAttempts"),
+      " \u6B21\uFF09\uFF0C\u5EFA\u8BAE\u7B49\u5F85\u7EA6 ",
+      slot("suggestedWaitSeconds"),
+      " \u79D2\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "503 automatic retry was not enabled for this attempt (extra retries 0/",
+      slot("maxRetryAttempts"),
+      "); wait about ",
+      slot("suggestedWaitSeconds"),
+      "s before retrying manually"
+    ]
+  },
+  legacyOffDefaultWait: {
+    zh: [
+      "\u672C\u6B21\u672A\u542F\u7528 503 \u81EA\u52A8\u91CD\u8BD5\uFF08\u989D\u5916\u91CD\u8BD5 0/",
+      slot("maxRetryAttempts"),
+      " \u6B21\uFF09\uFF0C\u8BF7\u7A0D\u7B49\u7247\u523B\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "503 automatic retry was not enabled for this attempt (extra retries 0/",
+      slot("maxRetryAttempts"),
+      "); wait a moment before retrying manually"
+    ]
+  },
+  consentOffRetryAfter: {
+    zh: [
+      "\u672C\u6B21\u672A\u52FE\u9009 503 \u81EA\u52A8\u91CD\u8BD5\uFF08\u989D\u5916\u91CD\u8BD5 0/",
+      slot("maxRetryAttempts"),
+      " \u6B21\uFF09\uFF0C\u5EFA\u8BAE\u6309 Retry-After \u7B49\u5F85\u7EA6 ",
+      slot("retryAfterSeconds"),
+      " \u79D2\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "503 automatic retry was not enabled for this file (extra retries 0/",
+      slot("maxRetryAttempts"),
+      "); wait about ",
+      slot("retryAfterSeconds"),
+      "s per Retry-After before retrying manually"
+    ]
+  },
+  consentOffSuggestedWait: {
+    zh: [
+      "\u672C\u6B21\u672A\u52FE\u9009 503 \u81EA\u52A8\u91CD\u8BD5\uFF08\u989D\u5916\u91CD\u8BD5 0/",
+      slot("maxRetryAttempts"),
+      " \u6B21\uFF09\uFF0C\u5EFA\u8BAE\u7B49\u5F85\u7EA6 ",
+      slot("suggestedWaitSeconds"),
+      " \u79D2\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "503 automatic retry was not enabled for this file (extra retries 0/",
+      slot("maxRetryAttempts"),
+      "); wait about ",
+      slot("suggestedWaitSeconds"),
+      "s before retrying manually"
+    ]
+  },
+  consentOffDefaultWait: {
+    zh: [
+      "\u672C\u6B21\u672A\u52FE\u9009 503 \u81EA\u52A8\u91CD\u8BD5\uFF08\u989D\u5916\u91CD\u8BD5 0/",
+      slot("maxRetryAttempts"),
+      " \u6B21\uFF09\uFF0C\u8BF7\u7A0D\u7B49\u7247\u523B\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "503 automatic retry was not enabled for this file (extra retries 0/",
+      slot("maxRetryAttempts"),
+      "); wait a moment before retrying manually"
+    ]
+  },
+  consentOnRetryAfter: {
+    zh: [
+      "\u5DF2\u989D\u5916\u91CD\u8BD5 ",
+      slot("retryAttempts"),
+      "/",
+      slot("maxRetryAttempts"),
+      " \u6B21\u4ECD\u5931\u8D25\uFF0C\u5EFA\u8BAE\u6309 Retry-After \u7B49\u5F85\u7EA6 ",
+      slot("retryAfterSeconds"),
+      " \u79D2\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "stopped after ",
+      slot("retryAttempts"),
+      "/",
+      slot("maxRetryAttempts"),
+      " extra 503 retries; wait about ",
+      slot("retryAfterSeconds"),
+      "s per Retry-After before retrying manually"
+    ]
+  },
+  consentOnSuggestedWait: {
+    zh: [
+      "\u5DF2\u989D\u5916\u91CD\u8BD5 ",
+      slot("retryAttempts"),
+      "/",
+      slot("maxRetryAttempts"),
+      " \u6B21\u4ECD\u5931\u8D25\uFF0C\u5EFA\u8BAE\u7B49\u5F85\u7EA6 ",
+      slot("suggestedWaitSeconds"),
+      " \u79D2\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "stopped after ",
+      slot("retryAttempts"),
+      "/",
+      slot("maxRetryAttempts"),
+      " extra 503 retries; wait about ",
+      slot("suggestedWaitSeconds"),
+      "s before retrying manually"
+    ]
+  },
+  consentOnDefaultWait: {
+    zh: [
+      "\u5DF2\u989D\u5916\u91CD\u8BD5 ",
+      slot("retryAttempts"),
+      "/",
+      slot("maxRetryAttempts"),
+      " \u6B21\u4ECD\u5931\u8D25\uFF0C\u8BF7\u7A0D\u540E\u624B\u52A8\u91CD\u8BD5"
+    ],
+    en: [
+      "stopped after ",
+      slot("retryAttempts"),
+      "/",
+      slot("maxRetryAttempts"),
+      " extra 503 retries; please retry manually later"
+    ]
+  },
+  genericRetryAfter: {
+    zh: ["\u5EFA\u8BAE\u6309 Retry-After \u7B49\u5F85\u7EA6 ", slot("retryAfterSeconds"), " \u79D2\u540E\u624B\u52A8\u91CD\u8BD5"],
+    en: ["wait about ", slot("retryAfterSeconds"), "s per Retry-After before retrying manually"]
+  },
+  genericManualRetry: {
+    zh: ["\u8BF7\u6838\u5BF9\u6216\u7A0D\u540E\u624B\u52A8\u91CD\u8BD5"],
+    en: ["please retry manually later"]
+  }
+};
+var PRECOMPILED_MATCHERS = {
+  zh: {
+    main: compilePrefixMatchers(Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.zh), "\uFF1B"),
+    progress: compilePrefixMatchers(Object.values(PROGRESS_CLAUSE_TEMPLATES).map((entry) => entry.zh), "\uFF1B"),
+    retryWait: compilePrefixMatchers(Object.values(RETRY_WAIT_CLAUSE_TEMPLATES).map((entry) => entry.zh), "\uFF1B"),
+    ending: "\u3002"
+  },
+  en: {
+    main: compilePrefixMatchers(Object.values(MAIN_CLAUSE_TEMPLATES).map((entry) => entry.en), "; "),
+    progress: compilePrefixMatchers(Object.values(PROGRESS_CLAUSE_TEMPLATES).map((entry) => entry.en), "; "),
+    retryWait: compilePrefixMatchers(Object.values(RETRY_WAIT_CLAUSE_TEMPLATES).map((entry) => entry.en), "; "),
+    ending: "."
+  }
+};
 
 // src/task-center/task-center-store.ts
 var EMPTY_TASK_CENTER_STATE = {
@@ -109,11 +484,6 @@ var LOCAL_OPENAI_BASE_URL = "http://127.0.0.1:18080/v1";
 var LOCAL_OPENAI_TRANSCRIPTION_MODEL = "mlx-community/Qwen3-ASR-0.6B-8bit";
 var MOSI_TRANSCRIPTION_BASE_URL = "https://api.mosi.cn/v1";
 var MOSI_TRANSCRIPTION_MODEL = "moss-transcribe-diarize";
-var GOOGLE_TRANSCRIBE_DISPLAY_NAME = "Google Gemini Transcribe 1";
-var GOOGLE_TRANSCRIBE_BASE_URL = "https://generativelanguage.googleapis.com";
-var GOOGLE_TRANSCRIBE_MODEL = "gemini-transcribe-1";
-var GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS = 15 * 60;
-var GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS = 14 * 60;
 var ALIYUN_FILETRANS_MODEL = "qwen-audio-3.1-asr-flash-filetrans";
 var DEFAULT_ALIYUN_FILETRANS_SETTINGS = {
   diarizationEnabled: true,

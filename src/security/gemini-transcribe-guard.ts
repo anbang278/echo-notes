@@ -1,16 +1,19 @@
 import type { App, TFile } from "obsidian";
 import {
+	GOOGLE_TRANSCRIBE_BASE_URL,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+	GOOGLE_TRANSCRIBE_LANGUAGES,
+	GOOGLE_TRANSCRIBE_PROVIDER_ID,
+	isGoogleTranscribeModelId,
+	type GoogleTranscribeLanguage
+} from "../providers/gemini-model-catalog";
+import {
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
 	TranscriptionError
 } from "../providers/transcription-provider";
-import {
-	GOOGLE_TRANSCRIBE_BASE_URL,
-	GOOGLE_TRANSCRIBE_LANGUAGES,
-	GOOGLE_TRANSCRIBE_MODEL,
-	GOOGLE_TRANSCRIBE_PROVIDER_ID,
-	type CopyLanguage,
-	type EchoNotesSettings,
-	type GoogleTranscribeLanguage
+import type {
+	CopyLanguage,
+	EchoNotesSettings
 } from "../settings/settings";
 
 type OfflineConfig = EchoNotesSettings["offlineTranscription"];
@@ -29,12 +32,12 @@ export function isValidGoogleTranscribeConfig(config: Pick<OfflineConfig, "provi
 	return (
 		config.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID &&
 		config.baseUrl === GOOGLE_TRANSCRIBE_BASE_URL &&
-		config.model === GOOGLE_TRANSCRIBE_MODEL &&
+		isGoogleTranscribeModelId(config.model) &&
 		isValidGoogleTranscribeLanguage(config.language)
 	);
 }
 
-/** Google Gemini Transcribe 1 and MeetingSense always require per-file confirmation regardless of the global toggle. */
+/** Google AI Studio and MeetingSense always require per-file confirmation regardless of the global toggle. */
 export function requiresPerFileUploadConfirmation(
 	provider: string,
 	confirmBeforeTranscription: boolean
@@ -46,7 +49,7 @@ export function requiresPerFileUploadConfirmation(
 }
 
 export const GOOGLE_TRANSCRIBE_GUARD_NOTICES = {
-	unsupportedCrossProviderMode: "Google Gemini Transcribe 1 不支持跨服务恢复或双模型辅助转写，请从原笔记手动发起。",
+	unsupportedCrossProviderMode: "Google AI Studio 转写不支持跨服务恢复或双模型辅助转写，请从原笔记手动发起。",
 	pendingOrChangedInFlight: "此录音当前存在尚未确认或配置已变化的 Google 转写请求，请先完成或重新发起。",
 	sourceNoteMissingOrMoved: "来源笔记已移动或删除，未向 Google 上传音频。",
 	sourceNotePrivate: "来源笔记包含私密标记，已阻止向 Google 上传音频。",
@@ -59,21 +62,23 @@ export const GOOGLE_TRANSCRIBE_GUARD_NOTICES = {
 	vaultReferencingNotePrivate: "Vault 中引用该音频的来源笔记包含私密标记，已阻止向 Google 上传音频。",
 	sourceVerificationFailed: "来源核验未通过，未向 Google 上传音频。",
 	sourceGenericBlocked: "来源笔记为私密、已变化或无法核对，未向 Google 上传音频。",
-	invalidConfig: "Google Gemini Transcribe 1 配置无效（仅支持官方地址、gemini-transcribe-1 与 auto/zh/en），未上传音频。",
-	configChangedAfterConfirm: "Google 转写配置、语言或 API Key 已变化，已取消本次上传。",
-	guardChangedAfterConfirm: "音频文件、来源隐私、语言或 Google 凭据在确认后发生变化，已中止上传。",
-	crossProviderRetryBlocked: "原任务与当前 Google Gemini Transcribe 1 配置不匹配，已阻止跨服务重定向。请从原笔记核对后手动发起转写。"
+	invalidConfig: "Google AI Studio 转写配置无效（仅支持官方地址、gemini-transcribe-1 / gemini-3.5-transcribe 与 auto/zh/en），未上传音频。",
+	configChangedAfterConfirm: "Google 转写配置、模型、语言或 API Key 已变化，已取消本次上传。",
+	guardChangedAfterConfirm: "音频文件、来源隐私、模型、语言或 Google 凭据在确认后发生变化，已中止上传。",
+	crossProviderRetryBlocked: "原任务与当前 Google AI Studio 服务或模型配置不匹配，已阻止跨服务或跨模型静默重定向。请切回原配置后重试，或从原笔记重新发起转写。"
 } as const;
 
 export function getGoogleTranscribeAutoSkipMessage(copyLanguage: CopyLanguage = "zh"): string {
 	return copyLanguage === "en"
-		? "Google Gemini Transcribe 1 does not allow background automatic upload. Please trigger transcription manually (Transcribe selected audio, Transcribe all audio in current note, or Check & complete recordings) and confirm each file."
-		: "Google Gemini Transcribe 1 不支持后台自动上传，已跳过自动转写。请手动执行「转写选中音频」、「转写当前笔记全部音频」或「检查并补全本篇录音」，并逐个文件确认后再上传。";
+		? "Google AI Studio does not allow background automatic upload. Please trigger transcription manually (Transcribe selected audio, Transcribe all audio in current note, or Check & complete recordings) and confirm each file."
+		: "Google AI Studio 不支持后台自动上传，已跳过自动转写。请手动执行「转写选中音频」、「转写当前笔记全部音频」或「检查并补全本篇录音」，并逐个文件确认后再上传。";
 }
 
 export interface GoogleRetryGuardInput {
 	previousTaskProvider?: string;
+	previousTaskModel?: string;
 	existingTranscriptProvider?: string;
+	existingTranscriptModel?: string;
 	hasPreviousTask: boolean;
 	previousTaskCurrent: boolean;
 	currentConfig: Pick<OfflineConfig, "provider" | "baseUrl" | "model" | "language">;
@@ -81,7 +86,7 @@ export interface GoogleRetryGuardInput {
 	hasResumeLocalTask?: boolean;
 }
 
-/** Prevent cross-provider task redirection into or out of Google Gemini Transcribe 1. */
+/** Prevent cross-provider or silent cross-model task redirection into or out of Google AI Studio. */
 export function canRetryWithGoogleGuard(input: GoogleRetryGuardInput): boolean {
 	const previousIsGoogle = input.previousTaskProvider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
 	const currentIsGoogle = input.currentConfig.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
@@ -95,10 +100,26 @@ export function canRetryWithGoogleGuard(input: GoogleRetryGuardInput): boolean {
 		return false;
 	}
 	if (input.hasPreviousTask) {
-		return previousIsGoogle && input.previousTaskCurrent;
+		if (!previousIsGoogle || !input.previousTaskCurrent) {
+			return false;
+		}
+		// Legacy 0.6.4 tasks without an explicit model field strictly map to gemini-transcribe-1;
+		// never silently redirect them to gemini-3.5-transcribe.
+		const effectivePreviousModel = input.previousTaskModel?.trim() || GOOGLE_TRANSCRIBE_DEFAULT_MODEL;
+		if (effectivePreviousModel !== input.currentConfig.model) {
+			return false;
+		}
+		return true;
 	}
-	// Without an active task record, only resume an existing incomplete Google transcript.
-	return input.existingTranscriptProvider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
+	// Without an active task record, only resume an existing incomplete Google transcript for the matching model.
+	if (input.existingTranscriptProvider !== GOOGLE_TRANSCRIBE_PROVIDER_ID) {
+		return false;
+	}
+	const effectiveExistingModel = input.existingTranscriptModel?.trim() || GOOGLE_TRANSCRIBE_DEFAULT_MODEL;
+	if (effectiveExistingModel !== input.currentConfig.model) {
+		return false;
+	}
+	return true;
 }
 
 export interface GeminiApprovedAnalysisSnapshot {
@@ -141,8 +162,9 @@ export interface GeminiTranscribeRequest {
 	readonly model: string;
 	readonly language: string;
 	readonly hasApiKey: boolean;
-	markConfirmed: (approvedAnalysis?: GeminiApprovedAnalysisSnapshot) => void;
+	markConfirmed: (approvedAnalysis?: GeminiApprovedAnalysisSnapshot, allowRetryOn503?: boolean) => void;
 	isConfirmed: () => boolean;
+	isRetryOn503Allowed: () => boolean;
 	bindSignal: (signal: AbortSignal) => void;
 	isCurrentSync: () => boolean;
 	assertCurrentSync: () => void;
@@ -153,7 +175,7 @@ export interface GeminiTranscribeRequest {
 /**
  * Snapshot audio identity, validated Google config, API key, and approved analysis target before confirmation.
  * Every chunk upload, response writeback, and TranscriptService commit gate re-runs the guard so any change
- * (language, key, provider, file, privacy, cancel, or unload) stops before writing or sending.
+ * (model, language, key, provider, file, privacy, cancel, or unload) stops before writing or sending.
  */
 export function captureGeminiTranscribeRequest(input: CaptureGeminiRequestInput): GeminiTranscribeRequest {
 	const {
@@ -172,6 +194,7 @@ export function captureGeminiTranscribeRequest(input: CaptureGeminiRequestInput)
 	const language = config.language;
 	const keySnapshot = getCurrentApiKey().trim();
 	let confirmed = false;
+	let retryOn503Allowed = false;
 	let approvedAnalysis: GeminiApprovedAnalysisSnapshot | null = null;
 	let boundSignal: AbortSignal | undefined;
 
@@ -274,8 +297,9 @@ export function captureGeminiTranscribeRequest(input: CaptureGeminiRequestInput)
 		model,
 		language,
 		hasApiKey: keySnapshot.length > 0,
-		markConfirmed: (snapshot?: GeminiApprovedAnalysisSnapshot) => {
+		markConfirmed: (snapshot?: GeminiApprovedAnalysisSnapshot, allowRetryOn503 = false) => {
 			confirmed = true;
+			retryOn503Allowed = allowRetryOn503 === true;
 			approvedAnalysis = snapshot
 				? normalizeAnalysisSnapshot(snapshot)
 				: getCurrentAnalysisConfig
@@ -283,6 +307,7 @@ export function captureGeminiTranscribeRequest(input: CaptureGeminiRequestInput)
 					: null;
 		},
 		isConfirmed: () => confirmed,
+		isRetryOn503Allowed: () => confirmed && retryOn503Allowed,
 		bindSignal: (signal: AbortSignal) => {
 			boundSignal = signal;
 		},

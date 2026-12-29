@@ -1,6 +1,11 @@
 export type EchoNotesTaskKind = "transcription" | "analysis" | "memory";
 import { parseLocalTask } from "../providers/local-task-lifecycle";
-import type { LocalTranscriptionTaskResume, RemoteTranscriptionTaskResume } from "../providers/transcription-provider";
+import {
+	sanitizeGoogleTranscribeErrorDetails,
+	type GoogleTranscribeErrorDetails,
+	type LocalTranscriptionTaskResume,
+	type RemoteTranscriptionTaskResume
+} from "../providers/transcription-provider";
 
 export type EchoNotesTaskStatus = "running" | "paused" | "cancelled" | "success" | "failed" | "skipped";
 
@@ -68,8 +73,11 @@ export interface EchoNotesTask {
 	processedSeconds?: number;
 	totalSeconds?: number;
 	currentSegment?: number;
+	completedSegments?: number;
 	totalSegments?: number;
 	error?: string;
+	/** Strictly sanitized structured Google failure metadata bound to this task's session. */
+	googleFailure?: GoogleTranscribeErrorDetails;
 	traceId?: string;
 	diagnosticSessionId?: string;
 	diagnosticChainId?: string;
@@ -226,6 +234,14 @@ export function createTaskCenterState(tasks: readonly EchoNotesTask[]): TaskCent
 					persisted.error = task.error.slice(0, MAX_PERSISTED_ERROR_LENGTH);
 				} else {
 					delete persisted.error;
+				}
+				const safeGoogleFailure = task.provider === "google-transcribe"
+					? sanitizeGoogleTranscribeErrorDetails(task.googleFailure)
+					: undefined;
+				if (safeGoogleFailure) {
+					persisted.googleFailure = safeGoogleFailure;
+				} else {
+					delete persisted.googleFailure;
 				}
 				const recovery = cloneRecovery(task.recovery);
 				if (recovery) {
@@ -387,8 +403,15 @@ function parsePersistedTask(value: unknown): PersistedEchoNotesTask | null {
 	assignOptionalString(task, "error", value.error, MAX_PERSISTED_ERROR_LENGTH);
 	assignOptionalNumber(task, "bytes", value.bytes);
 	assignOptionalNumber(task, "currentSegment", value.currentSegment);
+	assignOptionalNumber(task, "completedSegments", value.completedSegments);
 	assignOptionalNumber(task, "processedSeconds", value.processedSeconds);
 	assignOptionalNumber(task, "totalSeconds", value.totalSeconds);
+	if (task.provider === "google-transcribe") {
+		const googleFailure = sanitizeGoogleTranscribeErrorDetails(value.googleFailure);
+		if (googleFailure) {
+			task.googleFailure = googleFailure;
+		}
+	}
 	if (value.resultUnknown === true) task.resultUnknown = true;
 	if (task.provider === "meetingsense") {
 		task.meetingSensePhase = readEnum(value.meetingSensePhase, ["checking", "submitting", "saving"] as const) ?? undefined;
@@ -511,7 +534,7 @@ function assignOptionalString(
 
 function assignOptionalNumber(
 	task: PersistedEchoNotesTask,
-	key: "bytes" | "currentSegment" | "totalSegments" | "completedAt" | "processedSeconds" | "totalSeconds",
+	key: "bytes" | "currentSegment" | "completedSegments" | "totalSegments" | "completedAt" | "processedSeconds" | "totalSeconds",
 	value: unknown
 ): void {
 	const parsed = readTimestamp(value);

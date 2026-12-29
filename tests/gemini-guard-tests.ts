@@ -3,8 +3,10 @@ import { test } from "node:test";
 import { unzipSync, strFromU8 } from "fflate";
 import { Platform, type RequestUrlResponse } from "obsidian";
 import {
+	MockDomElement,
 	TFile,
 	notices as guardNotices,
+	openedModals as guardOpenedModals,
 	queueResponse as queueGuardResponse,
 	requests as guardRequests,
 	resetGuardRuntime
@@ -13,12 +15,28 @@ import EchoNotesPlugin from "../src/main";
 import { AnalysisService } from "../src/analysis/analysis-service";
 import { createDiagnosticArchive } from "../src/diagnostics/diagnostic-export";
 import { sanitizeDiagnosticData, sanitizeDiagnosticText, sanitizeDiagnosticUrl } from "../src/diagnostics/diagnostic-store";
+import type { DiagnosticSession } from "../src/diagnostics/diagnostic-types";
+import {
+	GOOGLE_TRANSCRIBE_35_MODEL_ID,
+	GOOGLE_TRANSCRIBE_BASE_URL,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
+	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_PROVIDER_ID,
+	formatGoogleTranscribeModelDisplayLabel
+} from "../src/providers/gemini-model-catalog";
 import {
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
+	GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
 	TranscriptionError,
+	formatGoogleTranscribeControlledErrorMessage,
 	getGoogleTranscribeControlledErrorMessage,
+	inferGoogleFailureKindFromCode,
 	isControlledGoogleTranscribeErrorMessage,
+	sanitizeGoogleTranscribeErrorDetails,
 	shouldStopBatchOnTranscriptionError,
+	type GoogleTranscribeErrorDetails,
+	type GoogleTranscribeFailureKind,
 	type TranscriptionResult
 } from "../src/providers/transcription-provider";
 import {
@@ -33,16 +51,29 @@ import { sanitizeSensitiveText } from "../src/security/redaction";
 import { buildTranscriptionUploadPreview, getTranscriptionUploadConfirmCopy } from "../src/security/upload-preview";
 import {
 	DEFAULT_SETTINGS,
-	GOOGLE_TRANSCRIBE_BASE_URL,
-	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
-	GOOGLE_TRANSCRIBE_MODEL,
-	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	normalizeEchoNotesSettings
 } from "../src/settings/settings";
-import { readableFailure } from "../src/task-center/recording-completion";
+import { readableFailure, savedProgress } from "../src/task-center/recording-completion";
 import { scanRecordings } from "../src/task-center/recording-scan";
-import { createTaskId, markInterruptedTasks, normalizeTaskCenterState } from "../src/task-center/task-center-store";
-import { createTranscriptionCheckpointIdentity } from "../src/transcript/transcript-checkpoint";
+import {
+	formatTaskDetailsForClipboard,
+	getTaskFailureGuidance,
+	getTaskNextStep,
+	resolveGoogleTaskFailureDetails
+} from "../src/task-center/task-center-copy";
+import {
+	createTaskId,
+	markInterruptedTasks,
+	normalizeTaskCenterState,
+	type EchoNotesTask
+} from "../src/task-center/task-center-store";
+import { EchoNotesTaskCenterView } from "../src/task-center/task-center-view";
+import {
+	createLegacyGoogle064ConfigurationFingerprint,
+	createTranscriptionCheckpoint,
+	createTranscriptionCheckpointIdentity,
+	renderTranscriptionCheckpoint
+} from "../src/transcript/transcript-checkpoint";
 import { TranscriptService } from "../src/transcript/transcript-service";
 import { renderTranscriptTemplate } from "../src/transcript/transcript-template";
 import { formalBody, qualityWarnings, sealGeneratedBlock, validateResult } from "../src/transcript/transcript-validation";
@@ -127,12 +158,15 @@ function createHttpResponse(status: number, body: unknown): RequestUrlResponse {
 
 interface HarnessOptions {
 	provider?: "google-transcribe" | "siliconflow" | "aliyun-bailian";
+	model?: string;
 	confirmBeforeTranscription?: boolean;
 	apiKey?: string;
 	language?: string;
+	copyLanguage?: "zh" | "en";
 	skipExistingTranscript?: boolean;
 	analysisEnabled?: boolean;
-	confirmHandler?: (audioFile: TFile, settings: unknown) => Promise<boolean> | boolean;
+	useRealConfirmModal?: boolean;
+	confirmHandler?: (audioFile: TFile, settings: unknown) => Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean }> | boolean | { confirmed: boolean; allowGoogle503Retry?: boolean };
 }
 
 function createPluginHarness(options: HarnessOptions = {}) {
@@ -262,6 +296,7 @@ function createPluginHarness(options: HarnessOptions = {}) {
 	const provider = options.provider ?? GOOGLE_TRANSCRIBE_PROVIDER_ID;
 	const settings = normalizeEchoNotesSettings({
 		outputStrategy: "same-folder",
+		copyLanguage: options.copyLanguage ?? "zh",
 		confirmBeforeTranscription: options.confirmBeforeTranscription ?? false,
 		skipExistingTranscript: options.skipExistingTranscript ?? true,
 		analysisEnabled: options.analysisEnabled ?? false,
@@ -272,11 +307,11 @@ function createPluginHarness(options: HarnessOptions = {}) {
 				: provider === "siliconflow"
 					? "https://api.siliconflow.cn/v1"
 					: DEFAULT_SETTINGS.offlineTranscription.baseUrl,
-			model: provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
+			model: options.model ?? (provider === GOOGLE_TRANSCRIBE_PROVIDER_ID
 				? GOOGLE_TRANSCRIBE_MODEL
 				: provider === "siliconflow"
 					? "TeleAI/TeleSpeechASR"
-					: DEFAULT_SETTINGS.offlineTranscription.model,
+					: DEFAULT_SETTINGS.offlineTranscription.model),
 			language: options.language ?? "auto"
 		}
 	});
@@ -304,12 +339,15 @@ function createPluginHarness(options: HarnessOptions = {}) {
 	}
 
 	const confirmCalls: string[] = [];
-	const confirmHandler = options.confirmHandler ?? (() => true);
-	(plugin as unknown as { confirmTranscriptionUpload: (file: TFile, s: unknown) => Promise<boolean> }).confirmTranscriptionUpload =
-		async (audioFile: TFile, currentSettings: unknown) => {
+	if (!options.useRealConfirmModal) {
+		const confirmHandler = options.confirmHandler ?? (() => true);
+		(plugin as unknown as {
+			confirmTranscriptionUpload: (file: TFile, s: unknown) => Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean }>;
+		}).confirmTranscriptionUpload = async (audioFile: TFile, currentSettings: unknown) => {
 			confirmCalls.push(audioFile.path);
 			return await confirmHandler(audioFile, currentSettings);
 		};
+	}
 
 	return {
 		app,
@@ -1344,4 +1382,958 @@ test("G2/G5 (#17 竞态 2) 上传确认后中途开启 AI 分析或切换分析�
 	}).processAudioToTranscript(audioSf, undefined, {});
 	assert.ok(resSf?.transcriptFile);
 	assert.equal(resSf.analysisEligible, true);
+});
+
+test("0.6.5 验收 A：全量中英文受控错误格式化、0 已完成分段防误报、无依据绝不推断 401/403、恶意拼接严格拒绝", () => {
+	const allKinds: readonly GoogleTranscribeFailureKind[] = [
+		"http_400",
+		"http_401",
+		"http_403",
+		"http_413",
+		"http_415",
+		"http_429",
+		"http_500",
+		"http_502",
+		"http_503",
+		"http_504",
+		"http_other",
+		"authentication_failed",
+		"free_tier_verification_required",
+		"region_unavailable",
+		"quota_exceeded",
+		"invalid_model",
+		"invalid_response",
+		"audio_decode_error",
+		"missing_api_key",
+		"unsupported_format",
+		"unsupported_audio",
+		"timeout",
+		"network",
+		"cancelled",
+		"source_changed",
+		"local_configuration_changed"
+	];
+
+	const statusForKind = (kind: GoogleTranscribeFailureKind): number | undefined => {
+		const match = /^http_(\d{3})$/.exec(kind);
+		if (match) return Number(match[1]);
+		if (kind === "http_other") return 520;
+		return undefined;
+	};
+
+	for (const kind of allKinds) {
+		const detailsZero: GoogleTranscribeErrorDetails = {
+			failureKind: kind,
+			httpStatus: statusForKind(kind),
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			segmentIndex: 1,
+			totalSegments: 4,
+			segmentStartSeconds: 0,
+			segmentEndSeconds: 300,
+			completedSegments: 0,
+			retryAttempts: 0,
+			maxRetryAttempts: GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
+			retryConsentGranted: false,
+			...(kind === "http_503" ? { suggestedWaitSeconds: 10 } : {})
+		};
+		const zh = formatGoogleTranscribeControlledErrorMessage("api_error", detailsZero, "zh");
+		const en = formatGoogleTranscribeControlledErrorMessage("api_error", detailsZero, "en");
+		assert.equal(isControlledGoogleTranscribeErrorMessage(zh), true, `zh must be controlled for ${kind}: ${zh}`);
+		assert.equal(isControlledGoogleTranscribeErrorMessage(en), true, `en must be controlled for ${kind}: ${en}`);
+		assert.doesNotMatch(zh, /保留已完成/, `zh completedSegments=0 must never claim preserved for ${kind}: ${zh}`);
+		assert.doesNotMatch(en, /preserved completed/i, `en completedSegments=0 must never claim preserved for ${kind}: ${en}`);
+
+		// With completedSegments > 0, preserved completed segments IS reported.
+		const detailsPartial: GoogleTranscribeErrorDetails = {
+			...detailsZero,
+			segmentIndex: 3,
+			completedSegments: 2
+		};
+		const zhPartial = formatGoogleTranscribeControlledErrorMessage("api_error", detailsPartial, "zh");
+		const enPartial = formatGoogleTranscribeControlledErrorMessage("api_error", detailsPartial, "en");
+		assert.equal(isControlledGoogleTranscribeErrorMessage(zhPartial), true, `zh partial controlled for ${kind}`);
+		assert.equal(isControlledGoogleTranscribeErrorMessage(enPartial), true, `en partial controlled for ${kind}`);
+		assert.match(zhPartial, /已保留已完成分段（2\/4）/);
+		assert.match(enPartial, /preserved completed segments \(2\/4\)/);
+	}
+
+	// Never invent HTTP 401/403 when authentication_failed lacks status evidence.
+	assert.equal(inferGoogleFailureKindFromCode("authentication_failed"), "authentication_failed");
+	assert.equal(inferGoogleFailureKindFromCode("authentication_failed", 401), "http_401");
+	assert.equal(inferGoogleFailureKindFromCode("authentication_failed", 403), "http_403");
+	assert.equal(inferGoogleFailureKindFromCode("api_error"), "http_other");
+	const authNoStatusZh = formatGoogleTranscribeControlledErrorMessage("authentication_failed", {
+		failureKind: inferGoogleFailureKindFromCode("authentication_failed"),
+		completedSegments: 0,
+		retryAttempts: 0,
+		maxRetryAttempts: 2,
+		retryConsentGranted: false
+	}, "zh");
+	assert.doesNotMatch(authNoStatusZh, /401|403/);
+	assert.equal(isControlledGoogleTranscribeErrorMessage(authNoStatusZh), true);
+
+	// Sanitizer drops unknown/injected models and invalid session IDs.
+	const sanitized = sanitizeGoogleTranscribeErrorDetails({
+		failureKind: "http_503",
+		httpStatus: 503,
+		model: "gemini-evil-injected",
+		diagnosticSessionId: "../../secret/path",
+		completedSegments: 0,
+		retryAttempts: 0,
+		maxRetryAttempts: 2,
+		retryConsentGranted: false
+	});
+	assert.equal(sanitized?.model, undefined);
+	assert.equal(sanitized?.diagnosticSessionId, undefined);
+
+	// Malicious appended raw text / secrets / forged 0-completed preserved claim MUST be rejected.
+	const valid503Zh = formatGoogleTranscribeControlledErrorMessage("api_error", {
+		failureKind: "http_503",
+		httpStatus: 503,
+		segmentIndex: 1,
+		totalSegments: 2,
+		segmentStartSeconds: 0,
+		segmentEndSeconds: 300,
+		completedSegments: 0,
+		retryAttempts: 0,
+		maxRetryAttempts: 2,
+		retryConsentGranted: false,
+		suggestedWaitSeconds: 10
+	}, "zh");
+	const valid503En = formatGoogleTranscribeControlledErrorMessage("api_error", {
+		failureKind: "http_503",
+		httpStatus: 503,
+		segmentIndex: 1,
+		totalSegments: 2,
+		segmentStartSeconds: 0,
+		segmentEndSeconds: 300,
+		completedSegments: 0,
+		retryAttempts: 0,
+		maxRetryAttempts: 2,
+		retryConsentGranted: false,
+		suggestedWaitSeconds: 10
+	}, "en");
+	const maliciousInputs = [
+		`${valid503Zh} raw-body-secret-AIzaSyLeak12345678901234`,
+		`${valid503Zh.slice(0, -1)}；raw-body-leak。`,
+		`${valid503En} leaked-transcript-text`,
+		`${valid503En.slice(0, -1)}; raw-response-leak.`,
+		"分段 1/2（00:00-05:00）转写失败：Google 转写服务暂不可用（HTTP 503，无法仅凭此状态码判断具体原因）；已保留已完成分段（0/2）。",
+		"分段 1/2（00:00-05:00）转写失败：HTTP 503 secret-body",
+		".",
+		"。"
+	];
+	for (const payload of maliciousInputs) {
+		assert.equal(isControlledGoogleTranscribeErrorMessage(payload), false, `must reject malicious payload: ${payload}`);
+	}
+	assert.doesNotMatch(readableFailure("HTTP 403 Google raw secret-token-abc"), /secret-token-abc/);
+});
+
+test("0.6.5 验收 B：上传确认复用与原生 503 重试 checkbox（默认关、双模型展示、不持久化、不影响他厂）", async () => {
+	// 1. Preview copy: Google AI Studio (no duplicate "(Google)"), both models with exact price prefixes, accurate 15/30 min official vs plugin ≤15 min conservative limit.
+	for (const modelId of [GOOGLE_TRANSCRIBE_DEFAULT_MODEL, GOOGLE_TRANSCRIBE_35_MODEL_ID] as const) {
+		const zhPreview = buildTranscriptionUploadPreview(
+			{
+				provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+				baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+				model: modelId,
+				language: "auto",
+				copyLanguage: "zh",
+				analysisEnabled: false,
+				analysisProvider: "openai-official",
+				analysisBaseUrl: "https://api.openai.com/v1",
+				analysisModel: "gpt-5.4-mini"
+			},
+			{ name: "meeting.wav", path: "Audio/meeting.wav", stat: { size: 4096 } }
+		);
+		const zhServiceRow = zhPreview.rows.find((row) => row.label === "转写服务商");
+		const zhModelRow = zhPreview.rows.find((row) => row.label === "转写模型");
+		assert.equal(zhServiceRow?.value, "Google AI Studio");
+		assert.doesNotMatch(zhServiceRow?.value ?? "", /\(Google\)|（Google）/);
+		assert.ok(zhModelRow?.value.includes(formatGoogleTranscribeModelDisplayLabel(modelId, "zh")));
+		assert.ok(zhModelRow?.value.includes(modelId));
+		const zhBlob = JSON.stringify(zhPreview);
+		assert.match(zhBlob, /15 分钟/);
+		assert.match(zhBlob, /30 分钟/);
+		assert.match(zhBlob, /保守/);
+
+		const enPreview = buildTranscriptionUploadPreview(
+			{
+				provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+				baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+				model: modelId,
+				language: "en",
+				copyLanguage: "en",
+				analysisEnabled: false,
+				analysisProvider: "openai-official",
+				analysisBaseUrl: "https://api.openai.com/v1",
+				analysisModel: "gpt-5.4-mini"
+			},
+			{ name: "meeting.wav", path: "Audio/meeting.wav", stat: { size: 4096 } }
+		);
+		const enServiceRow = enPreview.rows.find((row) => row.label === "Transcription service");
+		const enModelRow = enPreview.rows.find((row) => row.label === "Model");
+		assert.equal(enServiceRow?.value, "Google AI Studio");
+		assert.doesNotMatch(enServiceRow?.value ?? "", /\(Google\)/);
+		assert.ok(enModelRow?.value.includes(formatGoogleTranscribeModelDisplayLabel(modelId, "en")));
+		assert.ok(enModelRow?.value.includes(modelId));
+		const enBlob = JSON.stringify(enPreview);
+		assert.match(enBlob, /15 minutes/);
+		assert.match(enBlob, /30 minutes/);
+		assert.doesNotMatch(enBlob, /[\u4e00-\u9fff]/);
+	}
+
+	// Non-Google providers must NOT have retryOn503Option.
+	for (const other of ["siliconflow", "aliyun-bailian", "meetingsense", "local-openai-compatible"]) {
+		assert.equal(getTranscriptionUploadConfirmCopy(other, "zh").retryOn503Option, undefined, other);
+		assert.equal(getTranscriptionUploadConfirmCopy(other, "en").retryOn503Option, undefined, other);
+	}
+
+	// Google confirm dialog copy includes clear 503 per-file retry option in zh & en.
+	const zhCopy = getTranscriptionUploadConfirmCopy(GOOGLE_TRANSCRIBE_PROVIDER_ID, "zh");
+	const enCopy = getTranscriptionUploadConfirmCopy(GOOGLE_TRANSCRIBE_PROVIDER_ID, "en");
+	assert.ok(zhCopy.retryOn503Option);
+	assert.match(zhCopy.retryOn503Option.label, /503[\s\S]*2 次/);
+	assert.match(zhCopy.retryOn503Option.description, /默认关闭[\s\S]*不保存[\s\S]*配额[\s\S]*付费/);
+	assert.ok(enCopy.retryOn503Option);
+	assert.match(enCopy.retryOn503Option.label, /503[\s\S]*2/);
+	assert.match(enCopy.retryOn503Option.description, /Off by default[\s\S]*never saved[\s\S]*quota[\s\S]*paid/i);
+	assert.doesNotMatch(JSON.stringify(enCopy.retryOn503Option), /[\u4e00-\u9fff]/);
+
+	// 2. Real TranscriptionUploadConfirmModal DOM test: default unchecked, checked applies ONLY to current file, never persisted, reset for next file.
+	const h = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+		useRealConfirmModal: true
+	});
+	const audio1 = h.addAudio("audio/modal-1.wav");
+	const audio2 = h.addAudio("audio/modal-2.wav");
+
+	const confirmUpload = (h.plugin as unknown as {
+		confirmTranscriptionUpload(file: TFile, settings: unknown): Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean }>;
+	}).confirmTranscriptionUpload.bind(h.plugin);
+
+	// First file: verify default unchecked -> toggle ON -> confirm.
+	const firstPromise = confirmUpload(audio1, h.plugin.settings);
+	const modal1 = guardOpenedModals.at(-1);
+	assert.ok(modal1, "first upload confirm modal must open");
+	const checkbox1 = modal1.contentEl.findFirst(
+		(el) => el.tagName === "input" && el.getAttribute("data-google-503-retry-checkbox") === "true"
+	);
+	assert.ok(checkbox1, "native 503 retry checkbox must be rendered for Google");
+	assert.equal(checkbox1.type, "checkbox");
+	assert.equal(checkbox1.checked, false, "503 retry checkbox MUST default to unchecked");
+	checkbox1.click();
+	assert.equal(checkbox1.checked, true);
+	const confirmBtn1 = modal1.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === zhCopy.confirmLabel);
+	assert.ok(confirmBtn1);
+	confirmBtn1.click();
+	const decision1 = await firstPromise;
+	assert.deepEqual(decision1, { confirmed: true, allowGoogle503Retry: true });
+
+	// Settings and persisted data MUST NOT store the per-file checkbox state.
+	assert.doesNotMatch(JSON.stringify(h.plugin.settings), /allowGoogle503Retry|retryOn503/i);
+	assert.doesNotMatch(JSON.stringify(h.getPersistedData() ?? {}), /allowGoogle503Retry|retryOn503/i);
+
+	// Second file: opens with checkbox reset to unchecked; cancel returns { confirmed: false, allowGoogle503Retry: false }.
+	const secondPromise = confirmUpload(audio2, h.plugin.settings);
+	const modal2 = guardOpenedModals.at(-1);
+	assert.ok(modal2 && modal2 !== modal1);
+	const checkbox2 = modal2.contentEl.findFirst(
+		(el) => el.tagName === "input" && el.getAttribute("data-google-503-retry-checkbox") === "true"
+	);
+	assert.ok(checkbox2);
+	assert.equal(checkbox2.checked, false, "second file modal MUST reset checkbox to unchecked");
+	checkbox2.click();
+	const cancelBtn2 = modal2.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === zhCopy.cancelLabel);
+	assert.ok(cancelBtn2);
+	cancelBtn2.click();
+	const decision2 = await secondPromise;
+	assert.deepEqual(decision2, { confirmed: false, allowGoogle503Retry: false });
+
+	// Non-Google provider modal does NOT render 503 checkbox.
+	const hSf = createPluginHarness({ provider: "siliconflow", confirmBeforeTranscription: true, useRealConfirmModal: true });
+	const audioSf = hSf.addAudio("audio/modal-sf.wav");
+	const sfPromise = (hSf.plugin as unknown as {
+		confirmTranscriptionUpload(file: TFile, settings: unknown): Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean }>;
+	}).confirmTranscriptionUpload(audioSf, hSf.plugin.settings);
+	const sfModal = guardOpenedModals.at(-1);
+	assert.ok(sfModal);
+	assert.equal(
+		sfModal.contentEl.findFirst((el) => el.getAttribute("data-google-503-retry-checkbox") === "true"),
+		undefined,
+		"non-Google confirm modal must not render Google 503 checkbox"
+	);
+	sfModal.contentEl.findFirst((el) => el.tagName === "button" && el.textContent === "确认上传")?.click();
+	assert.equal(await sfPromise, true);
+});
+
+test("0.6.5 验收 C：任务中心精细状态码分类、双语 503 任务卡、0.6.4 旧失败唯一绑定归因与零误报零泄露", async () => {
+	// 1. 503 failure task with completedSegments=0 (matching real desensitized 1213.637s sample).
+	const details503Zero: GoogleTranscribeErrorDetails = {
+		failureKind: "http_503",
+		httpStatus: 503,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		audioDurationSeconds: 1213.637,
+		segmentDurationSeconds: 300,
+		segmentStartSeconds: 0,
+		segmentEndSeconds: 300,
+		segmentIndex: 1,
+		totalSegments: 4,
+		completedSegments: 0,
+		retryAttempts: 0,
+		maxRetryAttempts: 2,
+		retryConsentGranted: false,
+		retryAfterSeconds: 15,
+		diagnosticSessionId: "session-503-bound-1"
+	};
+	const task503: EchoNotesTask = {
+		id: createTaskId("transcription", "audio/long-sample.m4a"),
+		kind: "transcription",
+		title: "long-sample.m4a",
+		status: "failed",
+		stage: "转写失败",
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		targetPath: "audio/long-sample.m4a",
+		currentSegment: 1,
+		totalSegments: 4,
+		completedSegments: 0,
+		totalSeconds: 1213.637,
+		error: formatGoogleTranscribeControlledErrorMessage("api_error", details503Zero, "zh"),
+		googleFailure: details503Zero,
+		diagnosticSessionId: "session-503-bound-1",
+		retry: { label: "重试转写", run: () => undefined },
+		createdAt: 1000,
+		updatedAt: 2000,
+		completedAt: 2000
+	};
+
+	// savedProgress must NOT falsely report "已完成 1/4 段" when completedSegments === 0!
+	const progressText = savedProgress(task503);
+	assert.doesNotMatch(progressText, /已完成 1\/4/);
+
+	// Zh & En guidance & next step & clipboard (top next step must be concise & NOT duplicate red-box advice).
+	for (const lang of ["zh", "en"] as const) {
+		const guidance = getTaskFailureGuidance("transcription", task503.error!, {
+			task: task503,
+			copyLanguage: lang
+		});
+		const nextStep = getTaskNextStep(task503, { copyLanguage: lang });
+		assert.notEqual(nextStep, guidance.nextStep, `top next step must not duplicate red-box advice (${lang})`);
+		assert.match(guidance.causedBy, /503/);
+		assert.match(guidance.causedBy, /1\/4/);
+		assert.match(guidance.causedBy, /00:00-05:00/);
+		assert.match(guidance.causedBy, /0\/2/);
+		assert.match(guidance.causedBy, /0\/4/);
+		assert.doesNotMatch(guidance.causedBy, /保留已完成|preserved completed/i);
+		assert.doesNotMatch(guidance.nextStep, /保留已完成|preserved completed/i);
+		assert.match(nextStep, lang === "zh" ? /15[\s\S]*点击重试/ : /Click Retry[\s\S]*15s/);
+		// Must NOT blame payload size, region, quota, or API key for 503.
+		assert.doesNotMatch(guidance.causedBy, /地区|中国大陆|额度不足|API Key 无效|体积超限|region|quota|API key/i);
+		if (lang === "en") {
+			assert.doesNotMatch(`${guidance.causedBy} ${guidance.nextStep} ${nextStep}`, /[\u4e00-\u9fff]/);
+		}
+
+		// When task has NO recovery/retry action, MUST NOT tell user to click a non-existent Retry button;
+		// guide returning to the source note instead.
+		const taskNoRetry: EchoNotesTask = { ...task503, retry: undefined, recovery: undefined };
+		const noRetryTop = getTaskNextStep(taskNoRetry, { copyLanguage: lang });
+		const noRetryGuidance = getTaskFailureGuidance("transcription", taskNoRetry.error!, {
+			task: taskNoRetry,
+			copyLanguage: lang
+		});
+		assert.notEqual(noRetryTop, noRetryGuidance.nextStep);
+		if (lang === "zh") {
+			assert.match(noRetryTop, /回到原笔记重新发起转写/);
+			assert.doesNotMatch(noRetryTop, /点击重试/);
+			assert.match(noRetryGuidance.nextStep, /回到原笔记重新发起转写/);
+			assert.doesNotMatch(noRetryGuidance.nextStep, /点击重试/);
+		} else {
+			assert.match(noRetryTop, /source note/i);
+			assert.doesNotMatch(noRetryTop, /click Retry/i);
+			assert.match(noRetryGuidance.nextStep, /source note/i);
+			assert.doesNotMatch(noRetryGuidance.nextStep, /click Retry/i);
+			assert.doesNotMatch(`${noRetryTop} ${noRetryGuidance.nextStep}`, /[\u4e00-\u9fff]/);
+		}
+	}
+
+	// Render EchoNotesTaskCenterView DOM in zh and en and check card contents.
+	for (const lang of ["zh", "en"] as const) {
+		const hView = createPluginHarness({ provider: GOOGLE_TRANSCRIBE_PROVIDER_ID, copyLanguage: lang });
+		(hView.plugin as unknown as { taskCenter: { upsertTask(t: EchoNotesTask): void } }).taskCenter.upsertTask(task503);
+		const view = new EchoNotesTaskCenterView({} as never, hView.plugin);
+		(view as unknown as { contentEl: MockDomElement }).contentEl = new MockDomElement("div");
+		(view as unknown as { render(): void }).render();
+		const cardText = (view as unknown as { contentEl: MockDomElement }).contentEl.getAllText();
+		assert.match(cardText, /503/);
+		assert.match(cardText, /1\/4/);
+		assert.match(cardText, /0\/2/);
+		assert.match(cardText, /Retry-After/);
+		assert.doesNotMatch(cardText, /保留已完成|preserved completed/i);
+	}
+
+	// Retry-After too long -> explicit manual retry hint in top action & red-box advice, full Retry-After in technical details.
+	const taskTooLong: EchoNotesTask = {
+		...task503,
+		googleFailure: {
+			...details503Zero,
+			retryConsentGranted: true,
+			retryAttempts: 1,
+			retryAfterSeconds: 120,
+			retryWaitExceeded: true
+		}
+	};
+	const tooLongTopZh = getTaskNextStep(taskTooLong, { copyLanguage: "zh" });
+	const tooLongZh = getTaskFailureGuidance("transcription", taskTooLong.error!, { task: taskTooLong, copyLanguage: "zh" });
+	assert.notEqual(tooLongTopZh, tooLongZh.nextStep);
+	assert.match(tooLongTopZh, /120[\s\S]*手动/);
+	assert.match(tooLongZh.nextStep, /超过自动上限[\s\S]*停止自动重试/);
+	assert.match(tooLongZh.causedBy, /1\/2/);
+	const clipTooLong = formatTaskDetailsForClipboard(taskTooLong);
+	assert.match(clipTooLong, /Retry-After 120/);
+	assert.match(clipTooLong, /上游繁忙还是网关/);
+
+	// Distinct classification across 400/401/403/413/415/429/500/502/504/timeout/network/cancelled/free_tier/region/quota.
+	const distinctCases: Array<{ kind: GoogleTranscribeFailureKind; status?: number; zhPattern: RegExp; enPattern: RegExp }> = [
+		{ kind: "http_400", status: 400, zhPattern: /HTTP 400/, enPattern: /HTTP 400/ },
+		{ kind: "http_401", status: 401, zhPattern: /HTTP 401/, enPattern: /HTTP 401/ },
+		{ kind: "http_403", status: 403, zhPattern: /HTTP 403/, enPattern: /HTTP 403/ },
+		{ kind: "http_413", status: 413, zhPattern: /HTTP 413/, enPattern: /HTTP 413/ },
+		{ kind: "http_415", status: 415, zhPattern: /HTTP 415/, enPattern: /HTTP 415/ },
+		{ kind: "http_429", status: 429, zhPattern: /HTTP 429/, enPattern: /HTTP 429/ },
+		{ kind: "http_500", status: 500, zhPattern: /HTTP 500/, enPattern: /HTTP 500/ },
+		{ kind: "http_502", status: 502, zhPattern: /HTTP 502/, enPattern: /HTTP 502/ },
+		{ kind: "http_504", status: 504, zhPattern: /HTTP 504/, enPattern: /HTTP 504/ },
+		{ kind: "timeout", zhPattern: /超时/, enPattern: /timed out/i },
+		{ kind: "network", zhPattern: /网络/, enPattern: /network/i },
+		{ kind: "cancelled", zhPattern: /取消/, enPattern: /cancelled/i },
+		{ kind: "free_tier_verification_required", status: 403, zhPattern: /FREE_TIER_VERIFICATION_REQUIRED/, enPattern: /FREE_TIER_VERIFICATION_REQUIRED/ },
+		{ kind: "region_unavailable", status: 400, zhPattern: /中国大陆地区暂未开放/, enPattern: /mainland China/i },
+		{ kind: "quota_exceeded", status: 429, zhPattern: /额度|计费/, enPattern: /quota|billing/i }
+	];
+	for (const c of distinctCases) {
+		const d: GoogleTranscribeErrorDetails = {
+			failureKind: c.kind,
+			httpStatus: c.status,
+			completedSegments: 0,
+			retryAttempts: 0,
+			maxRetryAttempts: 2,
+			retryConsentGranted: false
+		};
+		const t: EchoNotesTask = {
+			...task503,
+			googleFailure: d,
+			error: formatGoogleTranscribeControlledErrorMessage("api_error", d, "zh")
+		};
+		const gZh = getTaskFailureGuidance("transcription", t.error!, { task: t, copyLanguage: "zh" });
+		const gEn = getTaskFailureGuidance("transcription", t.error!, { task: t, copyLanguage: "en" });
+		assert.match(gZh.causedBy, c.zhPattern, `zh cause mismatch for ${c.kind}`);
+		assert.match(gEn.causedBy, c.enPattern, `en cause mismatch for ${c.kind}`);
+		assert.doesNotMatch(gZh.causedBy, /保留已完成/);
+		assert.doesNotMatch(gEn.causedBy, /preserved completed/i);
+	}
+
+	// Clipboard export carries sanitized structured info and never leaks key/raw.
+	const clip = formatTaskDetailsForClipboard(task503);
+	assert.match(clip, /HTTP 503/);
+	assert.doesNotMatch(clip, /AIza|x-goog-api-key/);
+
+	// 2. Pure synthetic 0.6.4 legacy failed task coverage + strict unique bound HTTP 503 attribution.
+	const legacy064Task: EchoNotesTask = {
+		id: createTaskId("transcription", "audio/legacy-064.m4a"),
+		kind: "transcription",
+		title: "legacy-064.m4a",
+		status: "failed",
+		stage: "转写失败",
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		targetPath: "audio/legacy-064.m4a",
+		currentSegment: 1,
+		totalSegments: 2,
+		totalSeconds: 1213.637,
+		diagnosticSessionId: "session-064-unique",
+		// Legacy 0.6.4 error string had NO "503" and falsely claimed "已保留已完成分段"
+		error: "分段 1/2（00:00-14:08）转写失败：Google 转写服务暂时不可用或返回异常，已保留已完成分段，请稍后手动重试。",
+		retry: { label: "重试转写", run: () => undefined },
+		createdAt: 1000,
+		updatedAt: 31000,
+		completedAt: 31000
+	};
+	const boundSession503: DiagnosticSession = {
+		id: "session-064-unique",
+		chainId: "chain-064",
+		kind: "transcription",
+		status: "failed",
+		startedAt: 1000,
+		updatedAt: 31000,
+		completedAt: 31000,
+		events: [
+			{
+				id: "e1",
+				timestamp: 1001,
+				category: "configuration",
+				name: "google-transcribe-configuration",
+				data: { model: "gemini-transcribe-1", durationSeconds: 1213.637 }
+			},
+			{
+				id: "e2",
+				timestamp: 1002,
+				category: "progress",
+				name: "google-transcribe-segment-started",
+				data: { segmentIndex: 1, totalSegments: 2, startSeconds: 0, endSeconds: 848.6 }
+			},
+			{
+				id: "e3",
+				timestamp: 30605,
+				category: "result",
+				name: "google-transcribe-request-failed",
+				data: { code: "api_error", httpStatus: 503 }
+			}
+		]
+	};
+	const unrelatedSession503: DiagnosticSession = {
+		...boundSession503,
+		id: "session-other-task-503"
+	};
+
+	// (a) Uniquely bound diagnostic session -> resolves 503 with completedSegments=0 (correcting 0.6.4 false positive),
+	// and describes legacy 0.6.4 objectively ("本次未启用重试" / "was not enabled", NOT "未勾选" / "not checked").
+	const resolvedBound = resolveGoogleTaskFailureDetails(legacy064Task, boundSession503);
+	assert.equal(resolvedBound?.failureKind, "http_503");
+	assert.equal(resolvedBound?.httpStatus, 503);
+	assert.equal(resolvedBound?.completedSegments, 0);
+	assert.equal(resolvedBound?.legacyNoRetryOption, true);
+	assert.equal(resolvedBound?.segmentIndex, 1);
+	assert.equal(resolvedBound?.totalSegments, 2);
+	const boundGuidance = getTaskFailureGuidance("transcription", legacy064Task.error!, {
+		task: legacy064Task,
+		boundDiagnosticSession: boundSession503,
+		copyLanguage: "zh"
+	});
+	const boundTopZh = getTaskNextStep(legacy064Task, {
+		boundDiagnosticSession: boundSession503,
+		copyLanguage: "zh"
+	});
+	assert.notEqual(boundTopZh, boundGuidance.nextStep);
+	assert.match(boundTopZh, /点击重试/);
+	assert.match(boundGuidance.causedBy, /HTTP 503/);
+	assert.match(boundGuidance.causedBy, /第 1\/2 段（00:00-14:09）/);
+	assert.match(boundGuidance.causedBy, /本次未启用重试/);
+	assert.match(boundGuidance.causedBy, /完成 0\/2 段/);
+	assert.match(boundGuidance.nextStep, /本次未启用重试/);
+	assert.doesNotMatch(boundGuidance.nextStep, /本次未勾选/);
+	assert.doesNotMatch(boundGuidance.causedBy, /保留已完成/);
+	const boundGuidanceEn = getTaskFailureGuidance("transcription", legacy064Task.error!, {
+		task: legacy064Task,
+		boundDiagnosticSession: boundSession503,
+		copyLanguage: "en"
+	});
+	assert.match(boundGuidanceEn.causedBy, /Segment 1\/2 \(00:00-14:09\)/);
+	assert.match(boundGuidanceEn.causedBy, /retry was not enabled/i);
+	assert.match(boundGuidanceEn.nextStep, /Retry was not enabled/i);
+	assert.doesNotMatch(boundGuidanceEn.nextStep, /was not checked/);
+
+	// Legacy 0.6.4 card WITHOUT recovery/retry: guides returning to source note, never "点击重试" / "click Retry".
+	const legacyNoRetry: EchoNotesTask = { ...legacy064Task, retry: undefined, recovery: undefined };
+	assert.match(getTaskNextStep(legacyNoRetry, { boundDiagnosticSession: boundSession503, copyLanguage: "zh" }), /回到原笔记重新发起转写/);
+	assert.doesNotMatch(getTaskNextStep(legacyNoRetry, { boundDiagnosticSession: boundSession503, copyLanguage: "zh" }), /点击重试/);
+	assert.match(
+		getTaskFailureGuidance("transcription", legacyNoRetry.error!, { task: legacyNoRetry, boundDiagnosticSession: boundSession503, copyLanguage: "zh" }).nextStep,
+		/回到原笔记重新发起转写/
+	);
+	assert.doesNotMatch(
+		getTaskFailureGuidance("transcription", legacyNoRetry.error!, { task: legacyNoRetry, boundDiagnosticSession: boundSession503, copyLanguage: "zh" }).nextStep,
+		/点击重试/
+	);
+	assert.match(getTaskNextStep(legacyNoRetry, { boundDiagnosticSession: boundSession503, copyLanguage: "en" }), /source note/i);
+	assert.doesNotMatch(getTaskNextStep(legacyNoRetry, { boundDiagnosticSession: boundSession503, copyLanguage: "en" }), /click Retry/i);
+	assert.match(
+		getTaskFailureGuidance("transcription", legacyNoRetry.error!, { task: legacyNoRetry, boundDiagnosticSession: unrelatedSession503, copyLanguage: "zh" }).nextStep,
+		/回到原笔记重新发起转写/
+	);
+
+	// Strict uniqueness & zero-overhead lookup: duplicate session IDs return undefined; cards with googleFailure or non-failed status skip lookup.
+	const hLookup = createPluginHarness({ provider: GOOGLE_TRANSCRIBE_PROVIDER_ID });
+	const diagStore = (hLookup.plugin as unknown as { diagnostics: { state: { sessions: DiagnosticSession[] } } }).diagnostics;
+	diagStore.state.sessions = [boundSession503];
+	assert.equal(hLookup.plugin.getDiagnosticSessionById("session-064-unique")?.id, "session-064-unique");
+	diagStore.state.sessions = [boundSession503, { ...boundSession503 }];
+	assert.equal(hLookup.plugin.getDiagnosticSessionById("session-064-unique"), undefined, "duplicate session IDs must not be trusted");
+
+	let lookupCalls = 0;
+	hLookup.plugin.getDiagnosticSessionById = (id) => {
+		lookupCalls += 1;
+		return id === "session-064-unique" ? boundSession503 : undefined;
+	};
+	(hLookup.plugin as unknown as { taskCenter: { upsertTask(t: EchoNotesTask): void } }).taskCenter.upsertTask(task503);
+	(hLookup.plugin as unknown as { taskCenter: { upsertTask(t: EchoNotesTask): void } }).taskCenter.upsertTask({
+		...legacy064Task,
+		id: createTaskId("transcription", "audio/running-google.wav"),
+		status: "running",
+		error: undefined
+	});
+	const viewLookup = new EchoNotesTaskCenterView({} as never, hLookup.plugin);
+	(viewLookup as unknown as { contentEl: MockDomElement }).contentEl = new MockDomElement("div");
+	(viewLookup as unknown as { render(): void }).render();
+	assert.equal(lookupCalls, 0, "cards with googleFailure or running status must not query diagnostic store");
+
+	// (b) Unrelated session or missing session -> MUST NOT guess/infer HTTP 503!
+	assert.equal(resolveGoogleTaskFailureDetails(legacy064Task, unrelatedSession503), undefined);
+	assert.equal(resolveGoogleTaskFailureDetails({ ...legacy064Task, diagnosticSessionId: undefined }, boundSession503), undefined);
+	const unboundGuidance = getTaskFailureGuidance("transcription", legacy064Task.error!, {
+		task: legacy064Task,
+		boundDiagnosticSession: unrelatedSession503,
+		copyLanguage: "zh"
+	});
+	assert.doesNotMatch(unboundGuidance.causedBy, /503/);
+	assert.doesNotMatch(unboundGuidance.nextStep, /503/);
+	assert.doesNotMatch(unboundGuidance.causedBy, /保留已完成/);
+
+	// (c) 0.6.4 failed task with gemini-transcribe-1 (or undefined legacy model) can ONLY be retried under gemini-transcribe-1,
+	// NEVER silently switched to gemini-3.5-transcribe!
+	assert.equal(canRetryWithGoogleGuard({
+		previousTaskProvider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		previousTaskModel: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		hasPreviousTask: true,
+		previousTaskCurrent: true,
+		currentConfig: {
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			language: "auto"
+		}
+	}), true);
+	assert.equal(canRetryWithGoogleGuard({
+		previousTaskProvider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		previousTaskModel: undefined,
+		hasPreviousTask: true,
+		previousTaskCurrent: true,
+		currentConfig: {
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+			model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+			language: "auto"
+		}
+	}), true, "legacy 0.6.4 task with missing model defaults to gemini-transcribe-1");
+	assert.equal(canRetryWithGoogleGuard({
+		previousTaskProvider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		previousTaskModel: undefined,
+		hasPreviousTask: true,
+		previousTaskCurrent: true,
+		currentConfig: {
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			language: "auto"
+		}
+	}), false, "legacy 0.6.4 task with undefined model MUST NOT silently switch to gemini-3.5-transcribe");
+	assert.equal(canRetryWithGoogleGuard({
+		previousTaskProvider: undefined,
+		existingTranscriptProvider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		existingTranscriptModel: undefined,
+		hasPreviousTask: false,
+		previousTaskCurrent: false,
+		currentConfig: {
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			language: "auto"
+		}
+	}), false, "legacy 0.6.4 transcript with undefined model MUST NOT silently switch to gemini-3.5-transcribe");
+	assert.equal(canRetryWithGoogleGuard({
+		previousTaskProvider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		previousTaskModel: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		hasPreviousTask: true,
+		previousTaskCurrent: true,
+		currentConfig: {
+			provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+			language: "auto"
+		}
+	}), false);
+
+	// Persisting & normalizing TaskCenterState keeps sanitized googleFailure and drops invalid values.
+	const persisted = normalizeTaskCenterState({
+		schemaVersion: 2,
+		tasks: [
+			{
+				...task503,
+				googleFailure: {
+					...details503Zero,
+					model: "evil-injected-model" as never
+				}
+			}
+		]
+	});
+	assert.equal(persisted.tasks.length, 1);
+	assert.equal(persisted.tasks[0].googleFailure?.httpStatus, 503);
+	assert.equal(persisted.tasks[0].googleFailure?.model, undefined);
+});
+
+test("0.6.5 验收 D：双模型切换独立性、确认后切模型中止、0.6.4 旧 840s 断点仅同模型可读且绝不跨模型复用", async () => {
+	// 1. Both models pass config validation; unknown/injected rejected.
+	assert.equal(isValidGoogleTranscribeConfig({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		language: "auto"
+	}), true);
+	assert.equal(isValidGoogleTranscribeConfig({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+		model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
+		language: "zh"
+	}), true);
+	assert.equal(isValidGoogleTranscribeConfig({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+		model: "gemini-3.5-transcribe/../other",
+		language: "auto"
+	}), false);
+
+	// 2. Switching model after confirmation MUST abort immediately (0 POST).
+	const hSwitchAfterConfirm = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		confirmHandler: () => {
+			hSwitchAfterConfirm.plugin.settings.offlineTranscription.model = GOOGLE_TRANSCRIBE_35_MODEL_ID;
+			return { confirmed: true, allowGoogle503Retry: true };
+		}
+	});
+	const swAudio = hSwitchAfterConfirm.addAudio("audio/switch-model.wav");
+	const swRes = await (hSwitchAfterConfirm.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(swAudio, undefined, {});
+	assert.equal(swRes, null);
+	assert.equal(hSwitchAfterConfirm.bridge.requests.length, 0);
+
+	// 3. gemini-3.5-transcribe routes to its exact official endpoint and writes frontmatter model: gemini-3.5-transcribe.
+	const h35 = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_35_MODEL_ID
+	});
+	const a35 = h35.addAudio("audio/model-35.wav");
+	h35.bridge.queueResponse(createGoogleSuccessResponse("这是 3.5 模型转写结果。"));
+	const res35 = await (h35.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(a35, undefined, {});
+	assert.ok(res35?.transcriptFile);
+	assert.equal(
+		h35.bridge.requests[0].url,
+		`${GOOGLE_TRANSCRIBE_BASE_URL}/v1beta/models/${GOOGLE_TRANSCRIBE_35_MODEL_ID}:generateContent`
+	);
+	assert.match(h35.textFiles.get(res35.transcriptFile.path) ?? "", /model: "gemini-3\.5-transcribe"/);
+
+	// 4. Independent checkpoint fingerprints across models + 0.6.4 legacy 840s prefix ONLY readable for same gemini-transcribe-1, NEVER for gemini-3.5-transcribe.
+	const audioLong = h35.addAudio("audio/long-checkpoint.wav", 10);
+	const cfg1 = {
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		language: "auto"
+	};
+	const cfg35 = {
+		...cfg1,
+		model: GOOGLE_TRANSCRIBE_35_MODEL_ID
+	};
+	const id1 = createTranscriptionCheckpointIdentity(audioLong, cfg1);
+	const id35 = createTranscriptionCheckpointIdentity(audioLong, cfg35);
+	assert.notEqual(id1.configurationFingerprint, id35.configurationFingerprint);
+
+	const legacyFp1 = createLegacyGoogle064ConfigurationFingerprint(cfg1);
+	const legacyFp35 = createLegacyGoogle064ConfigurationFingerprint(cfg35);
+	assert.ok(legacyFp1, "0.6.4 legacy fingerprint exists for gemini-transcribe-1");
+	assert.equal(legacyFp35, null, "0.6.4 legacy fingerprint MUST NOT exist for gemini-3.5-transcribe");
+	assert.notEqual(legacyFp1, id1.configurationFingerprint, "new 300/360 segmentation fingerprint differs from 0.6.4");
+
+	// Seed a synthetic 0.6.4 checkpoint with 0..840s completed prefix for gemini-transcribe-1.
+	const legacyIdentity = { ...id1, configurationFingerprint: legacyFp1 };
+	const legacyCheckpoint = renderTranscriptionCheckpoint(
+		createTranscriptionCheckpoint(legacyIdentity, [
+			{
+				index: 1,
+				total: 2,
+				startSeconds: 0,
+				endSeconds: 840,
+				text: "0.6.4 第一段已成功前缀。",
+				utterances: [{ speakerId: "spk:0", text: "0.6.4 第一段已成功前缀。", startSeconds: 0, endSeconds: 10 }]
+			}
+		])
+	);
+	h35.addMarkdown("audio/long-checkpoint.transcript.md", `${legacyCheckpoint}\n`);
+	const svc = new TranscriptService(h35.app as never, h35.plugin.settings);
+	// Same model (gemini-transcribe-1) with legacy fingerprint opt-in recovers the valid continuous prefix.
+	const resumedSameModel = await svc.getResumableTranscriptionSegments(audioLong, id1, [legacyFp1]);
+	assert.equal(resumedSameModel.length, 1);
+	assert.equal(resumedSameModel[0].endSeconds, 840);
+	// Switched model (gemini-3.5-transcribe) NEVER reuses gemini-transcribe-1's checkpoint even if legacy fingerprints passed.
+	const resumedCrossModel = await svc.getResumableTranscriptionSegments(audioLong, id35, [legacyFp1]);
+	assert.deepEqual(resumedCrossModel, []);
+});
+
+test("0.6.5 验收 E：真实脱敏 1213.6s 首段 503 合成样本走真实工厂主流程（未勾选直败、勾选退避恢复、持续 503 中止、取消、429 停批）", async () => {
+	// 1. Unchecked 503 retry -> single POST fails immediately, task card shows HTTP 503, 0/2 retries, no false preserved completed.
+	const hNoRetry = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		confirmHandler: () => ({ confirmed: true, allowGoogle503Retry: false })
+	});
+	const a1 = hNoRetry.addAudio("audio/sample-503-noretry.wav", 12);
+	const n1 = hNoRetry.addMarkdown("notes/sample-503-noretry.md", "![[audio/sample-503-noretry.wav]]");
+	hNoRetry.bridge.queueResponse({
+		status: 503,
+		headers: { "retry-after": "8", "x-request-id": "req-503-noretry" },
+		arrayBuffer: new ArrayBuffer(0),
+		json: { error: { code: 503, status: "UNAVAILABLE", message: "The service is currently unavailable. raw-secret-xyz" } },
+		text: '{"error":{"code":503,"status":"UNAVAILABLE","message":"raw-secret-xyz"}}'
+	});
+	const resNoRetry = await (hNoRetry.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(a1, n1, { audioLinkPath: "audio/sample-503-noretry.wav" });
+	assert.equal(hNoRetry.bridge.requests.length, 1, "unchecked 503 must NOT retry");
+	const taskNoRetry = hNoRetry.plugin.getTaskCenterTasks().find((t) => t.targetPath === a1.path);
+	assert.equal(taskNoRetry?.status, "failed");
+	assert.equal(taskNoRetry?.googleFailure?.httpStatus, 503);
+	assert.equal(taskNoRetry?.googleFailure?.completedSegments, 0);
+	assert.equal(taskNoRetry?.googleFailure?.retryAttempts, 0);
+	assert.equal(taskNoRetry?.googleFailure?.retryConsentGranted, false);
+	assert.equal(taskNoRetry?.googleFailure?.diagnosticSessionId, taskNoRetry?.diagnosticSessionId);
+	assert.match(taskNoRetry?.error ?? "", /HTTP 503/);
+	assert.doesNotMatch(taskNoRetry?.error ?? "", /保留已完成|raw-secret-xyz/);
+	assert.ok(resNoRetry === null || typeof resNoRetry === "object");
+
+	// 2. Checked 503 retry -> 503 then 200 succeeds via real factory, writes transcript & backlink, never persists retry flag.
+	const hRetryOk = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		confirmHandler: () => ({ confirmed: true, allowGoogle503Retry: true })
+	});
+	const a2 = hRetryOk.addAudio("audio/sample-503-recover.wav", 12);
+	const n2 = hRetryOk.addMarkdown("notes/sample-503-recover.md", "![[audio/sample-503-recover.wav]]");
+	hRetryOk.bridge.queueResponse({
+		status: 503,
+		headers: { "retry-after": "0" },
+		arrayBuffer: new ArrayBuffer(0),
+		json: { error: { code: 503, status: "UNAVAILABLE", message: "transient" } },
+		text: '{"error":{"code":503}}'
+	});
+	hRetryOk.bridge.queueResponse(createGoogleSuccessResponse("503 重试恢复后的正式正文。"));
+	const resRecover = await (hRetryOk.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<{ transcriptFile: TFile } | null>;
+	}).processAudioToTranscript(a2, n2, { audioLinkPath: "audio/sample-503-recover.wav" });
+	assert.ok(resRecover?.transcriptFile, "503 retry should recover on 200");
+	assert.equal(hRetryOk.bridge.requests.length, 2, "1 initial + 1 retry");
+	assert.match(hRetryOk.textFiles.get(resRecover.transcriptFile.path) ?? "", /503 重试恢复后的正式正文。/);
+	assert.equal(hRetryOk.plugin.getTaskCenterTasks().find((t) => t.targetPath === a2.path)?.status, "success");
+	assert.doesNotMatch(JSON.stringify(hRetryOk.plugin.settings), /allowGoogle503Retry|retryOn503/i);
+
+	// 3. Persistent 503 with retry checked -> max 2 extra retries (3 total POSTs) then fails cleanly with 2/2 recorded.
+	const hRetryExhausted = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		confirmHandler: () => ({ confirmed: true, allowGoogle503Retry: true })
+	});
+	const a3 = hRetryExhausted.addAudio("audio/sample-503-exhausted.wav", 12);
+	for (let attempt = 0; attempt < 4; attempt += 1) {
+		hRetryExhausted.bridge.queueResponse({
+			status: 503,
+			headers: { "retry-after": "0" },
+			arrayBuffer: new ArrayBuffer(0),
+			json: { error: { code: 503, status: "UNAVAILABLE", message: "still unavailable" } },
+			text: '{"error":{"code":503}}'
+		});
+	}
+	await (hRetryExhausted.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(a3, undefined, {});
+	assert.equal(hRetryExhausted.bridge.requests.length, 3, "1 initial + max 2 extra retries");
+	const taskExhausted = hRetryExhausted.plugin.getTaskCenterTasks().find((t) => t.targetPath === a3.path);
+	assert.equal(taskExhausted?.status, "failed");
+	assert.equal(taskExhausted?.googleFailure?.httpStatus, 503);
+	assert.equal(taskExhausted?.googleFailure?.retryAttempts, 2);
+	assert.equal(taskExhausted?.googleFailure?.completedSegments, 0);
+	assert.match(taskExhausted?.error ?? "", /2\/2/);
+	assert.doesNotMatch(taskExhausted?.error ?? "", /保留已完成/);
+
+	// 4. Retry-After too long -> stops immediately without waiting and reports manual guidance.
+	const hRetryAfterLong = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		confirmHandler: () => ({ confirmed: true, allowGoogle503Retry: true })
+	});
+	const aLongWait = hRetryAfterLong.addAudio("audio/sample-503-longwait.wav", 12);
+	hRetryAfterLong.bridge.queueResponse({
+		status: 503,
+		headers: { "retry-after": "180" },
+		arrayBuffer: new ArrayBuffer(0),
+		json: { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } },
+		text: '{"error":{"code":503}}'
+	});
+	await (hRetryAfterLong.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(aLongWait, undefined, {});
+	assert.equal(hRetryAfterLong.bridge.requests.length, 1, "excessive Retry-After must stop immediately");
+	const taskLongWait = hRetryAfterLong.plugin.getTaskCenterTasks().find((t) => t.targetPath === aLongWait.path);
+	assert.equal(taskLongWait?.googleFailure?.retryWaitExceeded, true);
+	assert.equal(taskLongWait?.googleFailure?.retryAfterSeconds, 180);
+	assert.match(taskLongWait?.error ?? "", /Retry-After[\s\S]*180/);
+
+	// 5. Cancel while waiting/in-flight -> stops immediately, task status=cancelled, preserves existing transcript.
+	const hCancel = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		skipExistingTranscript: false,
+		confirmHandler: () => ({ confirmed: true, allowGoogle503Retry: true })
+	});
+	const aCancel = hCancel.addAudio("audio/sample-503-cancel.wav", 12);
+	const svcCancel = new TranscriptService(hCancel.app as never, hCancel.plugin.settings);
+	await svcCancel.writeSuccessTranscript(aCancel, undefined, {
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		text: "取消前受保护的旧安全稿。"
+	});
+	const protectedBeforeCancel = hCancel.textFiles.get("audio/sample-503-cancel.transcript.md")!;
+	const taskIdCancel = createTaskId("transcription", aCancel.path);
+	hCancel.bridge.queueResponse(() => {
+		// Return 503 with 5s Retry-After, then cancel shortly after entering backoff.
+		setTimeout(() => hCancel.plugin.cancelGoogleTranscribeTask(taskIdCancel), 20);
+		return {
+			status: 503,
+			headers: { "retry-after": "5" },
+			arrayBuffer: new ArrayBuffer(0),
+			json: { error: { code: 503, status: "UNAVAILABLE", message: "busy" } },
+			text: '{"error":{"code":503}}'
+		};
+	});
+	const resCancel = await (hCancel.plugin as unknown as {
+		processAudioToTranscript(a: TFile, n?: TFile, o?: Record<string, unknown>): Promise<unknown>;
+	}).processAudioToTranscript(aCancel, undefined, { forceTranscription: true });
+	assert.equal(resCancel, null);
+	assert.equal(hCancel.bridge.requests.length, 1, "cancelled during 503 backoff must NOT send retry");
+	assert.equal(hCancel.plugin.getTaskCenterTasks().find((t) => t.id === taskIdCancel)?.status, "cancelled");
+	assert.equal(hCancel.textFiles.get("audio/sample-503-cancel.transcript.md"), protectedBeforeCancel);
+
+	// 6. 429 MUST NEVER retry even when 503 retry consent is checked, AND stops subsequent batch files!
+	const h429Batch = createPluginHarness({
+		provider: GOOGLE_TRANSCRIBE_PROVIDER_ID,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+		confirmHandler: () => ({ confirmed: true, allowGoogle503Retry: true })
+	});
+	const b1 = h429Batch.addAudio("audio/batch-429-1.wav", 6);
+	const b2 = h429Batch.addAudio("audio/batch-429-2.wav", 6);
+	const bNote = h429Batch.addMarkdown("notes/batch-429.md", `![[${b1.path}]]\n![[${b2.path}]]\n`);
+	h429Batch.bridge.queueResponse({
+		status: 429,
+		headers: { "retry-after": "1" },
+		arrayBuffer: new ArrayBuffer(0),
+		json: { error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "rate limit" } },
+		text: '{"error":{"code":429}}'
+	});
+	await (h429Batch.plugin as unknown as {
+		handleTranscribeAllAudioInCurrentNote(e: unknown, v: unknown): Promise<string>;
+	}).handleTranscribeAllAudioInCurrentNote({ getValue: () => h429Batch.textFiles.get(bNote.path)! }, { file: bNote });
+	assert.equal(h429Batch.confirmCalls.length, 1, "batch must stop after 429 on 1st file");
+	assert.equal(h429Batch.bridge.requests.length, 1, "429 must NEVER retry even with 503 retry checked");
 });

@@ -6,7 +6,10 @@ import { isEligibleLocalMlxEndpoint, normalizeLoopbackOrigin } from "./providers
 import { LocalRecordingQueue, readableFailure, savedProgress, planCompletion, type RunMode } from "./task-center/recording-completion";
 import { readAudioDurationSeconds } from "./audio/bounded-duration";
 import { createSiliconFlowBilling, describeSiliconFlowCost, SiliconFlowBillingError } from "./providers/siliconflow-billing-modal";
-import { createTranscriptionConfigurationFingerprint } from "./transcript/transcript-checkpoint";
+import {
+	createLegacyGoogle064ConfigurationFingerprint,
+	createTranscriptionConfigurationFingerprint
+} from "./transcript/transcript-checkpoint";
 import { readTranscriptFields, readTranscriptSourceReferences } from "./transcript/transcript-source-metadata";
 import { MeetingWorkspaceService } from "./workspace/meeting-workspace-service";
 import { ECHO_NOTES_MEETING_VIEW_TYPE, MeetingWorkspaceView } from "./workspace/meeting-workspace-view";
@@ -198,11 +201,16 @@ import { formatLocalProgress, mergeLocalCheckpoint, LOCAL_TRANSCRIPT_SAVE_STAGE 
 import { diagnoseTranscriptionProviderSettings } from "./providers/provider-diagnostics";
 import {
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
+	GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
+	formatGoogleTranscribeControlledErrorMessage,
 	getGoogleTranscribeControlledErrorMessage,
+	inferGoogleFailureKindFromCode,
 	isControlledGoogleTranscribeErrorMessage,
+	sanitizeGoogleTranscribeErrorDetails,
 	shouldStopBatchOnTranscriptionError,
 	shouldWriteFailedTranscript,
 	TranscriptionError,
+	type GoogleTranscribeErrorDetails,
 	type TranscriptionResult,
 	type StreamingTranscriptionState,
 	type TranscriptionEnhancementSnapshot,
@@ -234,6 +242,7 @@ import {
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	cloneHotkey,
 	isAliyunFiletransModel,
+	isGoogleTranscribeModelId,
 	formatHotkey,
 	getSelectedTranscriptionConfig,
 	groupAnalysisTemplatesByCategory,
@@ -751,6 +760,27 @@ export default class EchoNotesPlugin extends Plugin {
 		return this.taskCenter.getTasks();
 	}
 
+	/**
+	 * Strictly look up a uniquely bound diagnostic session by exact ID without cloning the full store.
+	 * Returns undefined if 0 or >1 sessions share the ID, preventing ambiguous or cross-task attribution.
+	 */
+	getDiagnosticSessionById(sessionId: string | undefined): DiagnosticSession | undefined {
+		if (!sessionId) {
+			return undefined;
+		}
+		let matched: DiagnosticSession | undefined;
+		for (const session of this.diagnostics.state.sessions) {
+			if (session.id !== sessionId) {
+				continue;
+			}
+			if (matched) {
+				return undefined;
+			}
+			matched = session;
+		}
+		return matched;
+	}
+
 	subscribeTaskCenter(listener: () => void): () => void {
 		return this.taskCenter.subscribe(listener);
 	}
@@ -985,6 +1015,8 @@ export default class EchoNotesPlugin extends Plugin {
 				attempt: progress.attempt,
 				maxAttempts: progress.maxAttempts,
 				delayMs: progress.delayMs,
+				httpStatus: progress.httpStatus,
+				retryAfterSeconds: progress.retryAfterSeconds,
 				segmentIndex: progress.segment?.index,
 				segmentTotal: progress.segment?.total
 			});
@@ -4893,13 +4925,19 @@ export default class EchoNotesPlugin extends Plugin {
 				baseUrl: confirmSettings.analysisBaseUrl,
 				model: confirmSettings.analysisModel
 			};
-			const confirmed = await this.confirmTranscriptionUpload(audioFile, confirmSettings);
+			const rawDecision = await this.confirmTranscriptionUpload(audioFile, confirmSettings);
+			const confirmed = typeof rawDecision === "boolean" ? rawDecision : rawDecision.confirmed;
 			if (!confirmed) {
 				this.diagnostics.complete(diagnostic.id, "skipped", { reason: "user-cancelled-upload" });
 				new Notice(`已取消转写：${audioFile.name}`);
 				return null;
 			}
-			gemini?.markConfirmed(confirmedAnalysisSnapshot);
+			const allowGoogle503Retry =
+				Boolean(gemini) &&
+				typeof rawDecision === "object" &&
+				rawDecision !== null &&
+				rawDecision.allowGoogle503Retry === true;
+			gemini?.markConfirmed(confirmedAnalysisSnapshot, allowGoogle503Retry);
 		}
 
 		if (!isCurrentAttempt() || !this.matchesOfflineConfiguration(transcriptionConfig)
@@ -4936,8 +4974,10 @@ export default class EchoNotesPlugin extends Plugin {
 			outputPath: undefined,
 			bytes: audioFile.stat.size,
 			currentSegment: undefined,
+			completedSegments: undefined,
 			totalSegments: undefined,
 			error: undefined,
+			googleFailure: undefined,
 			traceId: undefined,
 			diagnosticSessionId: diagnostic.id,
 			diagnosticChainId: diagnostic.chainId,
@@ -5058,9 +5098,13 @@ export default class EchoNotesPlugin extends Plugin {
 			localAsrLease = await this.acquireLocalAsrLifecycleLease(transcriptionConfig, transcriptionController.signal, (stage) => {
 				this.taskCenter.updateTask(transcriptionTaskId, { stage });
 			});
+			const legacyGoogleFingerprint = gemini
+				? createLegacyGoogle064ConfigurationFingerprint(transcriptionConfig)
+				: null;
 			completedSegments = meeting ? [] : await transcriptService.getResumableTranscriptionSegments(
 				audioFile,
-				checkpointIdentity
+				checkpointIdentity,
+				legacyGoogleFingerprint ? [legacyGoogleFingerprint] : undefined
 			);
 			const initialTranscriptFile = meeting ? existingTranscript : (options.resumeLocalTask || partial) && existingTranscript
 				? existingTranscript
@@ -5202,6 +5246,7 @@ export default class EchoNotesPlugin extends Plugin {
 							: `长音频分段已开始，共 ${progress.totalSegments} 段`,
 						outputPath: transcriptFile.path,
 						currentSegment: completedSegments.length,
+						completedSegments: completedSegments.length,
 						totalSegments: progress.totalSegments
 					});
 					updateLongAudioNotice(
@@ -5216,6 +5261,7 @@ export default class EchoNotesPlugin extends Plugin {
 					this.taskCenter.updateTask(transcriptionTaskId, {
 						stage: `正在转写分段 ${progress.segment.index}/${progress.segment.total}`,
 						currentSegment: progress.segment.index,
+						completedSegments: completedSegments.length,
 						totalSegments: progress.segment.total
 					});
 					updateLongAudioNotice(
@@ -5231,13 +5277,18 @@ export default class EchoNotesPlugin extends Plugin {
 					const targetText = progress.segment
 						? `分段 ${progress.segment.index}/${progress.segment.total}`
 						: "整段音频";
+					const waitSeconds = Math.max(0, Math.round(progress.delayMs / 1000));
+					const stageText = gemini
+						? `${targetText}${rangeText} 收到 ${progress.httpStatus ? `HTTP ${progress.httpStatus} ` : ""}服务暂不可用${progress.retryAfterSeconds !== undefined ? `（Retry-After ${progress.retryAfterSeconds}s）` : ""}，${waitSeconds} 秒后额外重试 ${progress.attempt}/${progress.maxAttempts}`
+						: `${targetText}${rangeText} 服务端失败，${waitSeconds} 秒后重试 ${progress.attempt}/${progress.maxAttempts}`;
 					this.taskCenter.updateTask(transcriptionTaskId, {
-						stage: `${targetText}${rangeText} 服务端失败，${Math.round(progress.delayMs / 1000)} 秒后重试 ${progress.attempt}/${progress.maxAttempts}`,
+						stage: stageText,
 						currentSegment: progress.segment?.index,
+						completedSegments: completedSegments.length,
 						totalSegments: progress.segment?.total
 					});
 					updateLongAudioNotice(
-						`长音频处理中：${targetText}${rangeText}失败，${Math.round(progress.delayMs / 1000)} 秒后重试 ${progress.attempt}/${progress.maxAttempts} · ${audioFile.name}`
+						`长音频处理中：${stageText} · ${audioFile.name}`
 					);
 					return;
 				}
@@ -5279,6 +5330,7 @@ export default class EchoNotesPlugin extends Plugin {
 					processedSeconds: progress.segment.endSeconds,
 					stage: `已保存分段 ${progress.segment.index}/${progress.segment.total}`,
 					currentSegment: progress.segment.index,
+					completedSegments: completedSegments.length,
 					totalSegments: progress.segment.total
 				});
 				updateLongAudioNotice(
@@ -5303,6 +5355,7 @@ export default class EchoNotesPlugin extends Plugin {
 				...billing.input("primary"),
 				assertMeetingSenseCurrent: meeting?.assertCurrent,
 				assertGeminiCurrent: gemini?.assertCurrent,
+				allowGoogle503Retry: gemini ? gemini.isRetryOn503Allowed() : undefined,
 				beforeMeetingSenseUpload: meeting ? async () => {
 					meeting.assertCurrent();
 					transcriptionController.signal.throwIfAborted();
@@ -5462,8 +5515,10 @@ export default class EchoNotesPlugin extends Plugin {
 				outputPath: transcriptFile.path,
 				traceId: result.traceId,
 				currentSegment: result.localTask?.completedSegments ?? result.segments?.length,
+				completedSegments: result.localTask?.completedSegments ?? result.segments?.length,
 				totalSegments: result.localTask?.totalSegments ?? result.segments?.length,
 				error: auxiliaryFailure ?? result.qualityWarnings?.join("；"),
+				googleFailure: undefined,
 				completedAt: Date.now()
 			});
 			if (!auxiliaryComplete) this.taskCenter.updateTask(transcriptionTaskId, {
@@ -5593,12 +5648,43 @@ export default class EchoNotesPlugin extends Plugin {
 				return null;
 			}
 			const stopBatch = shouldStopBatchOnTranscriptionError(transcriptionConfig.provider, error);
+			const currentTaskBeforeFail = this.taskCenter.getTask(transcriptionTaskId);
+			let boundGoogleFailure: GoogleTranscribeErrorDetails | undefined;
+			if (gemini) {
+				const rawDetails = error instanceof TranscriptionError ? error.googleDetails : undefined;
+				const inferredCode = error instanceof TranscriptionError ? error.code : "api_error";
+				const inferredStatus = error instanceof TranscriptionError ? error.httpStatus : undefined;
+				const modelFromConfig = isGoogleTranscribeModelId(transcriptionConfig.model)
+					? transcriptionConfig.model
+					: undefined;
+				boundGoogleFailure = sanitizeGoogleTranscribeErrorDetails({
+					...(rawDetails ?? {
+						failureKind: inferGoogleFailureKindFromCode(inferredCode, inferredStatus),
+						httpStatus: inferredStatus,
+						retryAttempts: 0,
+						maxRetryAttempts: GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
+						retryConsentGranted: gemini.isRetryOn503Allowed()
+					}),
+					model: rawDetails?.model ?? modelFromConfig,
+					audioDurationSeconds: rawDetails?.audioDurationSeconds ?? currentTaskBeforeFail?.totalSeconds,
+					segmentIndex: rawDetails?.segmentIndex ?? currentTaskBeforeFail?.currentSegment,
+					totalSegments: rawDetails?.totalSegments ?? currentTaskBeforeFail?.totalSegments,
+					completedSegments: completedSegments.length,
+					diagnosticSessionId: diagnostic.id
+				});
+			}
 			const message = gemini
-				? error instanceof TranscriptionError && isControlledGoogleTranscribeErrorMessage(error.message)
-					? error.message
-					: error instanceof TranscriptionError
-						? getGoogleTranscribeControlledErrorMessage(error.code)
-						: getGoogleTranscribeControlledErrorMessage("api_error")
+				? boundGoogleFailure
+					? formatGoogleTranscribeControlledErrorMessage(
+						error instanceof TranscriptionError ? error.code : "api_error",
+						boundGoogleFailure,
+						"zh"
+					)
+					: error instanceof TranscriptionError && isControlledGoogleTranscribeErrorMessage(error.message)
+						? error.message
+						: error instanceof TranscriptionError
+							? getGoogleTranscribeControlledErrorMessage(error.code)
+							: getGoogleTranscribeControlledErrorMessage("api_error")
 				: readableFailure(getErrorMessage(error));
 			if (gemini && stopBatch && options.modelUpgrade && !options.modelUpgrade.stopBatchReason) {
 				options.modelUpgrade.stopBatchReason = message;
@@ -5617,10 +5703,35 @@ export default class EchoNotesPlugin extends Plugin {
 					this.unloading ||
 					transcriptionController.signal.aborted ||
 					(error instanceof TranscriptionError && error.code === "cancelled");
+				const terminalFailure = boundGoogleFailure
+					? sanitizeGoogleTranscribeErrorDetails({
+						...boundGoogleFailure,
+						failureKind: cancelled
+							? "cancelled"
+							: error instanceof TranscriptionError && error.code === "source_changed"
+								? "source_changed"
+								: "local_configuration_changed",
+						httpStatus: undefined,
+						retryAfterSeconds: undefined,
+						retryWaitExceeded: undefined,
+						suggestedWaitSeconds: undefined,
+						completedSegments: completedSegments.length,
+						diagnosticSessionId: diagnostic.id
+					})
+					: undefined;
+				const terminalMessage = terminalFailure
+					? formatGoogleTranscribeControlledErrorMessage(
+						cancelled ? "cancelled" : error instanceof TranscriptionError ? error.code : "local_configuration_changed",
+						terminalFailure,
+						"zh"
+					)
+					: message;
 				this.taskCenter.updateTask(transcriptionTaskId, {
 					status: cancelled ? "cancelled" : "failed",
 					stage: cancelled ? "已取消 Google 转写" : "配置或来源已变化，已中止 Google 转写",
-					error: message,
+					error: terminalMessage,
+					googleFailure: terminalFailure,
+					completedSegments: completedSegments.length,
 					traceId,
 					completedAt: Date.now()
 				});
@@ -5629,15 +5740,16 @@ export default class EchoNotesPlugin extends Plugin {
 					traceId
 				});
 				if (!this.unloading) {
-					new Notice(message);
+					new Notice(terminalMessage);
 				}
 				await releaseLocalAsrLease("safe-terminal");
 				return null;
 			}
-			this.taskCenter.updateTask(transcriptionTaskId, {
+			const failedTask = this.taskCenter.updateTask(transcriptionTaskId, {
 				status: error instanceof SiliconFlowBillingError ? "paused" : "failed",
 				stage: error instanceof SiliconFlowBillingError ? "费用待确认" : "转写失败",
 				error: message,
+				...(gemini ? { googleFailure: boundGoogleFailure, completedSegments: completedSegments.length } : {}),
 				traceId,
 				completedAt: Date.now()
 			});
@@ -5647,7 +5759,10 @@ export default class EchoNotesPlugin extends Plugin {
 				errorCategory: error instanceof TranscriptionError ? error.code : classifyDiagnosticError(error)
 			});
 			await this.markGettingStartedFailure("transcription", audioFile.path, transcriptionTaskId);
-			new Notice(getTaskFailureNotice("transcription", message));
+			new Notice(getTaskFailureNotice("transcription", message, gemini
+				? { task: failedTask ?? undefined, copyLanguage: this.settings.copyLanguage }
+				: undefined
+			));
 			this.log("转写失败", error);
 			await releaseLocalAsrLease("safe-terminal");
 
@@ -5733,12 +5848,14 @@ export default class EchoNotesPlugin extends Plugin {
 		}
 		if (previousTask?.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID || config.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID) {
 			const existingTranscriptFile = this.transcriptService.getTranscriptFile(audioFile);
-			const existingTranscriptProvider = existingTranscriptFile
-				? readTranscriptFields(await this.app.vault.read(existingTranscriptFile))?.provider
+			const existingTranscriptFields = existingTranscriptFile
+				? readTranscriptFields(await this.app.vault.read(existingTranscriptFile))
 				: undefined;
 			const allowed = canRetryWithGoogleGuard({
 				previousTaskProvider: previousTask?.provider,
-				existingTranscriptProvider,
+				previousTaskModel: previousTask?.model,
+				existingTranscriptProvider: existingTranscriptFields?.provider,
+				existingTranscriptModel: existingTranscriptFields?.model,
 				hasPreviousTask: Boolean(previousTask),
 				previousTaskCurrent: Boolean(previousTask && this.taskCenter.getTask(previousTask.id) === previousTask),
 				currentConfig: config,
@@ -7132,13 +7249,23 @@ export default class EchoNotesPlugin extends Plugin {
 		}
 	}
 
-	private async confirmTranscriptionUpload(audioFile: TFile, settings: EchoNotesSettings): Promise<boolean> {
-		if (this.unloading) return false;
+	private async confirmTranscriptionUpload(
+		audioFile: TFile,
+		settings: EchoNotesSettings
+	): Promise<boolean | { confirmed: boolean; allowGoogle503Retry?: boolean }> {
+		const isGoogle = settings.offlineTranscription.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID;
+		if (this.unloading) {
+			return isGoogle ? { confirmed: false, allowGoogle503Retry: false } : false;
+		}
 		const modals = (this.activeUploadConfirmModals ??= new Set());
 		return new Promise((resolve) => {
-			const modal = new TranscriptionUploadConfirmModal(this.app, settings, audioFile, (confirmed) => {
+			const modal = new TranscriptionUploadConfirmModal(this.app, settings, audioFile, (decision) => {
 				modals.delete(modal);
-				resolve(this.unloading ? false : confirmed);
+				if (this.unloading) {
+					resolve(isGoogle ? { confirmed: false, allowGoogle503Retry: false } : false);
+					return;
+				}
+				resolve(isGoogle ? decision : decision.confirmed);
 			});
 			modals.add(modal);
 			modal.open();
@@ -7475,13 +7602,24 @@ class SiliconFlowModelUpgradeModal extends Modal {
 	}
 }
 
+interface UploadConfirmationDecision {
+	confirmed: boolean;
+	allowGoogle503Retry: boolean;
+}
+
 class TranscriptionUploadConfirmModal extends Modal {
 	private settings: EchoNotesSettings;
 	private audioFile: UploadPreviewAudioFile;
-	private onResolved: (confirmed: boolean) => void;
+	private onResolved: (decision: UploadConfirmationDecision) => void;
 	private resolved = false;
+	private retryOn503Checkbox: HTMLInputElement | null = null;
 
-	constructor(app: App, settings: EchoNotesSettings, audioFile: UploadPreviewAudioFile, onResolved: (confirmed: boolean) => void) {
+	constructor(
+		app: App,
+		settings: EchoNotesSettings,
+		audioFile: UploadPreviewAudioFile,
+		onResolved: (decision: UploadConfirmationDecision) => void
+	) {
 		super(app);
 		this.settings = settings;
 		this.audioFile = audioFile;
@@ -7492,10 +7630,9 @@ class TranscriptionUploadConfirmModal extends Modal {
 		const { contentEl } = this;
 		contentEl.empty();
 		contentEl.addClass("echo-notes-upload-confirm-modal");
-		const dialogCopy = getTranscriptionUploadConfirmCopy(
-			this.settings.offlineTranscription.provider,
-			this.settings.copyLanguage
-		);
+		this.retryOn503Checkbox = null;
+		const provider = this.settings.offlineTranscription.provider;
+		const dialogCopy = getTranscriptionUploadConfirmCopy(provider, this.settings.copyLanguage);
 		this.titleEl.setText(dialogCopy.title);
 
 		contentEl.createEl("p", {
@@ -7530,6 +7667,28 @@ class TranscriptionUploadConfirmModal extends Modal {
 			}
 		}
 
+		if (provider === GOOGLE_TRANSCRIBE_PROVIDER_ID && dialogCopy.retryOn503Option) {
+			const retryOptionEl = contentEl.createDiv({ cls: "echo-notes-upload-confirm-retry-option" });
+			const retryLabelEl = retryOptionEl.createEl("label", { cls: "echo-notes-upload-confirm-retry-label" });
+			const checkbox = retryLabelEl.createEl("input", {
+				type: "checkbox",
+				cls: "echo-notes-upload-confirm-retry-checkbox",
+				attr: { "data-google-503-retry-checkbox": "true" }
+			});
+			// Always default off and never persist to settings or subsequent files.
+			checkbox.checked = false;
+			this.retryOn503Checkbox = checkbox;
+			const retryTextEl = retryLabelEl.createDiv({ cls: "echo-notes-upload-confirm-retry-text" });
+			retryTextEl.createDiv({
+				cls: "echo-notes-upload-confirm-retry-title",
+				text: dialogCopy.retryOn503Option.label
+			});
+			retryTextEl.createDiv({
+				cls: "echo-notes-upload-confirm-retry-desc",
+				text: dialogCopy.retryOn503Option.description
+			});
+		}
+
 		new Setting(contentEl)
 			.addButton((button) =>
 				button
@@ -7549,10 +7708,11 @@ class TranscriptionUploadConfirmModal extends Modal {
 	}
 
 	onClose(): void {
+		this.retryOn503Checkbox = null;
 		this.contentEl.empty();
 		if (!this.resolved) {
 			this.resolved = true;
-			this.onResolved(false);
+			this.onResolved({ confirmed: false, allowGoogle503Retry: false });
 		}
 	}
 
@@ -7561,8 +7721,12 @@ class TranscriptionUploadConfirmModal extends Modal {
 			return;
 		}
 
+		const allowGoogle503Retry =
+			confirmed &&
+			this.settings.offlineTranscription.provider === GOOGLE_TRANSCRIBE_PROVIDER_ID &&
+			this.retryOn503Checkbox?.checked === true;
 		this.resolved = true;
-		this.onResolved(confirmed);
+		this.onResolved({ confirmed, allowGoogle503Retry });
 		this.close();
 	}
 }

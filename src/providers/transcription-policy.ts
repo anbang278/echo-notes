@@ -4,7 +4,7 @@ import {
 	GOOGLE_TRANSCRIBE_MAX_DIRECT_BINARY_BYTES,
 	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
-	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_MODELS,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS
 } from "./gemini-transcribe-protocol";
@@ -125,10 +125,10 @@ const EXACT_MODEL_POLICIES: ProviderTranscriptionPolicy[] = [
 		...MOSI_POLICY,
 		model: "moss-transcribe-diarize"
 	},
-	{
+	...GOOGLE_TRANSCRIBE_MODELS.map((model) => ({
 		...GOOGLE_TRANSCRIBE_POLICY,
-		model: GOOGLE_TRANSCRIBE_MODEL
-	}
+		model
+	}))
 ];
 
 const PROVIDER_POLICIES: Partial<Record<OfflineTranscriptionProviderId, ProviderTranscriptionPolicy>> = {

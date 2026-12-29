@@ -1,21 +1,45 @@
-import { splitWavAudioSegment, type WavAudioSegment } from "../audio/audio-segmenter";
+import {
+	createAudioSegmentRanges,
+	splitWavAudioSegment,
+	WAV_SEGMENT_MIME_TYPE,
+	type WavAudioSegment
+} from "../audio/audio-segmenter";
 import { sanitizeSensitiveText } from "../security/redaction";
 import {
+	buildGoogleTranscribeApiPath,
+	buildGoogleTranscribeEndpoint,
+	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_MODEL_ID,
+	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_BASE_URL,
+	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL_ID,
 	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
 	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MAX_SPEAKERS,
 	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_MODEL_IDS,
+	GOOGLE_TRANSCRIBE_MODELS,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
-	type GoogleTranscribeLanguage
-} from "../settings/settings";
+	isGoogleTranscribeModel,
+	isGoogleTranscribeModelId,
+	type GoogleTranscribeLanguage,
+	type GoogleTranscribeModelId
+} from "./gemini-model-catalog";
 import {
+	formatGoogleTranscribeControlledErrorMessage,
 	getGoogleTranscribeControlledErrorMessage,
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
+	GOOGLE_TRANSCRIBE_MAX_503_RETRIES,
 	TranscriptionError,
+	type GoogleTranscribeErrorDetails,
+	type GoogleTranscribeFailureKind,
 	type TranscriptionErrorCode,
 	type TranscriptionSegment,
 	type TranscriptionUtterance,
@@ -23,33 +47,54 @@ import {
 } from "./transcription-provider";
 
 export {
+	buildGoogleTranscribeApiPath,
+	buildGoogleTranscribeEndpoint,
+	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_MODEL_ID,
+	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_BASE_URL,
+	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_CONTROLLED_ERRORS,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL_ID,
 	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
 	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MAX_SPEAKERS,
 	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_MODEL_IDS,
+	GOOGLE_TRANSCRIBE_MODELS,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
-	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS
+	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+	isGoogleTranscribeModel,
+	isGoogleTranscribeModelId,
+	type GoogleTranscribeModelId
 };
 
-export const GOOGLE_TRANSCRIBE_API_PATH = `/v1beta/models/${GOOGLE_TRANSCRIBE_MODEL}:generateContent`;
-export const GOOGLE_TRANSCRIBE_ENDPOINT = `${GOOGLE_TRANSCRIBE_BASE_URL}${GOOGLE_TRANSCRIBE_API_PATH}`;
+export const GOOGLE_TRANSCRIBE_API_PATH = buildGoogleTranscribeApiPath(GOOGLE_TRANSCRIBE_DEFAULT_MODEL);
+export const GOOGLE_TRANSCRIBE_ENDPOINT = buildGoogleTranscribeEndpoint(GOOGLE_TRANSCRIBE_DEFAULT_MODEL);
 
 /** 纯 Base64 膨胀率为 4/3，用于策略层预判是否必须走本地解码重编码。 */
 export const GOOGLE_TRANSCRIBE_MAX_DIRECT_BINARY_BYTES = 74_999_000;
 export const GOOGLE_TRANSCRIBE_DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
+/** 受控 HTTP 503 退避重试常量：仅在本次确认同意下生效，默认关闭。 */
+export const GOOGLE_TRANSCRIBE_503_MAX_RETRIES = GOOGLE_TRANSCRIBE_MAX_503_RETRIES;
+export const GOOGLE_TRANSCRIBE_503_RETRY_BASE_DELAYS_MS = [2_000, 5_000] as const;
+export const GOOGLE_TRANSCRIBE_503_MAX_RETRY_WAIT_MS = 30_000;
+
 const MAX_FORCED_SPLIT_DEPTH = 16;
+const MAX_RETRY_AFTER_SECONDS = 86_400 * 365;
 const SEGMENT_CONTINUITY_TOLERANCE_SECONDS = 0.001;
 const SPEAKER_LABEL_PATTERN = /^spk:([0-7])$/;
 const DURATION_SECONDS_PATTERN = /^\d+(?:\.\d+)?s$/;
 const SAFE_TRACE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /**
- * Google Gemini Transcribe 1 可确认直传的音频格式映射。
+ * Google AI Studio 可确认直传的音频格式映射。
  * 专路径将 m4a 映射为 audio/m4a，避免全局改动 audio-detector.ts 影响其他 Provider。
  * mp4 / mpeg / mpga 等不确定容器走本地解码为 16kHz mono WAV。
  */
@@ -92,6 +137,7 @@ export interface GeminiGenerateContentRequestBody {
 }
 
 export interface GeminiBuiltRequest {
+	model: GoogleTranscribeModelId;
 	url: string;
 	headers: Record<string, string>;
 	body: string;
@@ -110,27 +156,94 @@ export interface ParseGeminiResponseOptions {
 	segmentDurationSeconds?: number;
 	traceId?: string;
 	apiKey?: string;
+	errorDetails?: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>;
 }
 
 export interface EnforceGeminiChunkLimitsOptions {
 	language: GoogleTranscribeLanguage;
 	maxSegmentSeconds?: number;
 	maxRequestJsonBytes?: number;
+	expectedStartSeconds?: number;
 	splitSegment?: (segment: WavAudioSegment) => WavAudioSegment[];
+	errorDetails?: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>;
+}
+
+export interface RebaseGeminiChunksOptions {
+	language: GoogleTranscribeLanguage;
+	targetSegmentSeconds?: number;
+	minSegmentSeconds?: number;
+	maxSegmentSeconds?: number;
+	maxRequestJsonBytes?: number;
+	splitSegment?: (segment: WavAudioSegment) => WavAudioSegment[];
+	errorDetails?: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>;
+}
+
+export interface ParsedRetryAfter {
+	delayMs: number;
+	seconds: number;
+}
+
+export interface ComputeGemini503RetryDelayOptions {
+	attemptIndex: number;
+	baseDelaysMs?: readonly number[];
+	retryAfterMs?: number;
+	maxWaitMs?: number;
+	random?: () => number;
+}
+
+export interface ComputedGemini503RetryDelay {
+	shouldAbortDueToLongWait: boolean;
+	delayMs: number;
+	suggestedWaitSeconds: number;
+}
+
+export function createGoogleErrorDetails(
+	failureKind: GoogleTranscribeFailureKind,
+	overrides: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> = {}
+): GoogleTranscribeErrorDetails {
+	return {
+		failureKind,
+		completedSegments: overrides.completedSegments ?? 0,
+		retryAttempts: overrides.retryAttempts ?? 0,
+		maxRetryAttempts: overrides.maxRetryAttempts ?? GOOGLE_TRANSCRIBE_503_MAX_RETRIES,
+		retryConsentGranted: overrides.retryConsentGranted === true,
+		...(overrides.httpStatus !== undefined ? { httpStatus: overrides.httpStatus } : {}),
+		...(overrides.model && isGoogleTranscribeModelId(overrides.model) ? { model: overrides.model } : {}),
+		...(overrides.audioDurationSeconds !== undefined ? { audioDurationSeconds: overrides.audioDurationSeconds } : {}),
+		...(overrides.segmentDurationSeconds !== undefined ? { segmentDurationSeconds: overrides.segmentDurationSeconds } : {}),
+		...(overrides.segmentStartSeconds !== undefined ? { segmentStartSeconds: overrides.segmentStartSeconds } : {}),
+		...(overrides.segmentEndSeconds !== undefined ? { segmentEndSeconds: overrides.segmentEndSeconds } : {}),
+		...(overrides.segmentRangeText !== undefined ? { segmentRangeText: overrides.segmentRangeText } : {}),
+		...(overrides.segmentIndex !== undefined ? { segmentIndex: overrides.segmentIndex } : {}),
+		...(overrides.totalSegments !== undefined ? { totalSegments: overrides.totalSegments } : {}),
+		...(overrides.retryAfterSeconds !== undefined ? { retryAfterSeconds: overrides.retryAfterSeconds } : {}),
+		...(overrides.retryWaitExceeded === true ? { retryWaitExceeded: true } : {}),
+		...(overrides.suggestedWaitSeconds !== undefined ? { suggestedWaitSeconds: overrides.suggestedWaitSeconds } : {}),
+		...(overrides.diagnosticSessionId !== undefined ? { diagnosticSessionId: overrides.diagnosticSessionId } : {})
+	};
 }
 
 export function createControlledGoogleError(
 	code: TranscriptionErrorCode,
 	traceId?: string,
 	httpStatus?: number,
-	stopBatch?: boolean
+	stopBatch?: boolean,
+	googleDetails?: GoogleTranscribeErrorDetails
 ): TranscriptionError {
+	const message = googleDetails
+		? formatGoogleTranscribeControlledErrorMessage(code, googleDetails)
+		: getGoogleTranscribeControlledErrorMessage(code);
 	return new TranscriptionError(
 		code,
-		getGoogleTranscribeControlledErrorMessage(code),
+		message,
 		traceId,
 		httpStatus,
-		stopBatch ? { stopBatch: true } : undefined
+		stopBatch || googleDetails
+			? {
+				...(stopBatch ? { stopBatch: true } : {}),
+				...(googleDetails ? { googleDetails } : {})
+			}
+			: undefined
 	);
 }
 
@@ -138,11 +251,27 @@ export function isGoogleTranscribeBaseUrl(value: string): boolean {
 	return value.trim().replace(/\/+$/, "") === GOOGLE_TRANSCRIBE_BASE_URL;
 }
 
-export function isGoogleTranscribeModel(value: string): boolean {
-	return value.trim() === GOOGLE_TRANSCRIBE_MODEL;
+/** 严格白名单解析模型 ID：仅允许 gemini-transcribe-1 与 gemini-3.5-transcribe，拒绝空白包裹/大小写/注入且绝不回显非法值。 */
+export function resolveGoogleTranscribeModel(
+	value: string | undefined,
+	detailsContext: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind" | "model">> = {}
+): GoogleTranscribeModelId {
+	if (typeof value === "string" && isGoogleTranscribeModelId(value)) {
+		return value;
+	}
+	throw createControlledGoogleError(
+		"invalid_model",
+		undefined,
+		undefined,
+		false,
+		createGoogleErrorDetails("invalid_model", detailsContext)
+	);
 }
 
-export function resolveGoogleTranscribeLanguage(language: string | undefined): GoogleTranscribeLanguage {
+export function resolveGoogleTranscribeLanguage(
+	language: string | undefined,
+	detailsContext: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> = {}
+): GoogleTranscribeLanguage {
 	if (language === undefined || language.trim() === "") {
 		return "auto";
 	}
@@ -150,14 +279,29 @@ export function resolveGoogleTranscribeLanguage(language: string | undefined): G
 	if (normalized === "auto" || normalized === "zh" || normalized === "en") {
 		return normalized;
 	}
-	throw createControlledGoogleError("invalid_model");
+	throw createControlledGoogleError(
+		"invalid_model",
+		undefined,
+		undefined,
+		false,
+		createGoogleErrorDetails("invalid_model", detailsContext)
+	);
 }
 
 /** 仅拒绝空值与控制字符，不做任何密钥前缀白名单拦截。 */
-export function validateGoogleApiKey(rawKey: string): string {
+export function validateGoogleApiKey(
+	rawKey: string,
+	detailsContext: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> = {}
+): string {
 	const key = rawKey.trim();
 	if (!key || /[\r\n\0]/.test(key)) {
-		throw createControlledGoogleError("missing_api_key");
+		throw createControlledGoogleError(
+			"missing_api_key",
+			undefined,
+			undefined,
+			false,
+			createGoogleErrorDetails("missing_api_key", detailsContext)
+		);
 	}
 	return key;
 }
@@ -229,21 +373,33 @@ export function encodeArrayBufferToBase64(buffer: ArrayBuffer): string {
 }
 
 export function buildGeminiGenerateContentRequest(input: {
+	model?: string;
 	apiKey: string;
 	audioBuffer: ArrayBuffer;
 	mimeType: string;
 	language: GoogleTranscribeLanguage;
 	maxRequestJsonBytes?: number;
+	errorDetails?: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>;
 }): GeminiBuiltRequest {
-	const apiKey = validateGoogleApiKey(input.apiKey);
-	const limit = input.maxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES;
+	const selectedModel = resolveGoogleTranscribeModel(input.model ?? GOOGLE_TRANSCRIBE_DEFAULT_MODEL, input.errorDetails);
+	const apiKey = validateGoogleApiKey(input.apiKey, { ...input.errorDetails, model: selectedModel });
+	const limit = Math.min(
+		input.maxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
+		GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES
+	);
 	const estimatedBytes = estimateGeminiRequestJsonBytes(
 		input.audioBuffer.byteLength,
 		input.mimeType,
 		input.language
 	);
 	if (estimatedBytes >= limit) {
-		throw createControlledGoogleError("file_too_large", undefined, 413);
+		throw createControlledGoogleError(
+			"file_too_large",
+			undefined,
+			413,
+			false,
+			createGoogleErrorDetails("http_413", { ...input.errorDetails, model: selectedModel, httpStatus: 413 })
+		);
 	}
 
 	const payload: GeminiGenerateContentRequestBody = {
@@ -266,11 +422,18 @@ export function buildGeminiGenerateContentRequest(input: {
 	const body = JSON.stringify(payload);
 	const bodyBytes = new TextEncoder().encode(body).byteLength;
 	if (bodyBytes >= limit) {
-		throw createControlledGoogleError("file_too_large", undefined, 413);
+		throw createControlledGoogleError(
+			"file_too_large",
+			undefined,
+			413,
+			false,
+			createGoogleErrorDetails("http_413", { ...input.errorDetails, model: selectedModel, httpStatus: 413 })
+		);
 	}
 
 	return {
-		url: GOOGLE_TRANSCRIBE_ENDPOINT,
+		model: selectedModel,
+		url: buildGoogleTranscribeEndpoint(selectedModel),
 		headers: {
 			"x-goog-api-key": apiKey,
 			"Content-Type": "application/json"
@@ -281,19 +444,137 @@ export function buildGeminiGenerateContentRequest(input: {
 }
 
 /**
- * 强制校验并二次切分所有 WAV 分段（尤其是尾段合并或静音浮动产生的最后一段），
- * 确保任意分段都不超过 900 秒硬限且 JSON 请求严格低于 100 MB。
+ * 解析 HTTP Retry-After 响应头（支持非负整数秒数与标准 HTTP-date）。
+ * 绝不回显原始头字符串，非法或超界值返回 undefined。
+ */
+export function parseRetryAfterHeader(
+	headers: Record<string, string> | undefined,
+	nowMs = Date.now()
+): ParsedRetryAfter | undefined {
+	if (!headers) {
+		return undefined;
+	}
+	const key = Object.keys(headers).find((header) => header.toLowerCase() === "retry-after");
+	if (!key) {
+		return undefined;
+	}
+	const raw = headers[key];
+	if (typeof raw !== "string") {
+		return undefined;
+	}
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.length > 128) {
+		return undefined;
+	}
+
+	if (/^\d+$/.test(trimmed)) {
+		const seconds = Number(trimmed);
+		if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > MAX_RETRY_AFTER_SECONDS) {
+			return undefined;
+		}
+		return { delayMs: seconds * 1000, seconds };
+	}
+
+	// 拒绝数字/符号开头的非标准字符串，防止 V8 Date.parse 将 "-5" 等误解析为日期。
+	if (/^[+-]?\d/.test(trimmed) || !/[A-Za-z]{3}/.test(trimmed)) {
+		return undefined;
+	}
+
+	const parsedMs = Date.parse(trimmed);
+	if (!Number.isFinite(parsedMs)) {
+		return undefined;
+	}
+	const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+	const delayMs = Math.max(0, parsedMs - safeNowMs);
+	const seconds = Math.ceil(delayMs / 1000);
+	if (!Number.isFinite(delayMs) || seconds > MAX_RETRY_AFTER_SECONDS) {
+		return undefined;
+	}
+	return { delayMs, seconds };
+}
+
+/** 计算带抖动的 HTTP 503 退避等待时间，尊重 Retry-After 并在要求等待过长时转手动重试。 */
+export function computeGemini503RetryDelay(
+	options: ComputeGemini503RetryDelayOptions
+): ComputedGemini503RetryDelay {
+	const baseDelaysMs = options.baseDelaysMs ?? GOOGLE_TRANSCRIBE_503_RETRY_BASE_DELAYS_MS;
+	const maxWaitMs = options.maxWaitMs ?? GOOGLE_TRANSCRIBE_503_MAX_RETRY_WAIT_MS;
+	const randomUnit = clampUnitRandom(options.random ? options.random() : Math.random());
+
+	if (
+		options.retryAfterMs !== undefined &&
+		Number.isFinite(options.retryAfterMs) &&
+		options.retryAfterMs > maxWaitMs
+	) {
+		return {
+			shouldAbortDueToLongWait: true,
+			delayMs: 0,
+			suggestedWaitSeconds: Math.max(1, Math.ceil(options.retryAfterMs / 1000))
+		};
+	}
+
+	const base =
+		baseDelaysMs[options.attemptIndex] ??
+		baseDelaysMs[baseDelaysMs.length - 1] ??
+		5_000;
+	const jitteredBase = Math.max(1, Math.round(base * (0.75 + randomUnit * 0.5)));
+
+	let delayMs: number;
+	if (options.retryAfterMs !== undefined && Number.isFinite(options.retryAfterMs) && options.retryAfterMs > 0) {
+		delayMs =
+			options.retryAfterMs > jitteredBase
+				? Math.min(maxWaitMs, Math.round(options.retryAfterMs + randomUnit * 500))
+				: Math.min(maxWaitMs, jitteredBase);
+	} else {
+		delayMs = Math.min(maxWaitMs, jitteredBase);
+	}
+
+	return {
+		shouldAbortDueToLongWait: false,
+		delayMs,
+		suggestedWaitSeconds: Math.max(1, Math.ceil(delayMs / 1000))
+	};
+}
+
+/** 仅允许对明确 HTTP 503 服务暂不可用执行受控重试，排除 429/认证/额度/验证/地区/其他 5xx 等所有场景。 */
+export function isRetryableGemini503Failure(status: number, error: TranscriptionError): boolean {
+	return (
+		status === 503 &&
+		error.httpStatus === 503 &&
+		error.code === "api_error" &&
+		error.stopBatch !== true &&
+		error.googleDetails?.failureKind === "http_503"
+	);
+}
+
+/**
+ * 强制校验并二次切分所有本地 WAV 分段（显式覆盖尾段合并或静音浮动产生的最后一段），
+ * 默认执行本地切段硬上限 360 秒且单段内联 JSON 严格低于 16 MB，同时永不突破官方 900s / 100 MB 硬限。
  */
 export function enforceGeminiChunkLimits(
 	chunks: WavAudioSegment[],
 	options: EnforceGeminiChunkLimitsOptions
 ): WavAudioSegment[] {
+	const errorDetails = options.errorDetails ?? {};
 	if (chunks.length === 0) {
-		throw createControlledGoogleError("audio_decode_error");
+		throw createControlledGoogleError(
+			"audio_decode_error",
+			undefined,
+			undefined,
+			false,
+			createGoogleErrorDetails("audio_decode_error", errorDetails)
+		);
 	}
 
-	const maxSegmentSeconds = options.maxSegmentSeconds ?? GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS;
-	const maxRequestJsonBytes = options.maxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES;
+	const maxSegmentSeconds = Math.min(
+		options.maxSegmentSeconds ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+		GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS
+	);
+	const maxRequestJsonBytes = Math.min(
+		options.maxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+		GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES
+	);
+	const expectedStartBase = options.expectedStartSeconds ?? 0;
 	const splitSegment = options.splitSegment ?? splitWavAudioSegment;
 
 	const queue: Array<{ chunk: WavAudioSegment; depth: number }> = chunks.map((chunk) => ({
@@ -326,7 +607,13 @@ export function enforceGeminiChunkLimits(
 		) {
 			chunk.audioBuffer = new ArrayBuffer(0);
 			releaseQueueBuffers();
-			throw createControlledGoogleError("audio_decode_error");
+			throw createControlledGoogleError(
+				"audio_decode_error",
+				undefined,
+				undefined,
+				false,
+				createGoogleErrorDetails("audio_decode_error", errorDetails)
+			);
 		}
 
 		const estimatedJsonBytes = estimateGeminiRequestJsonBytes(
@@ -345,7 +632,13 @@ export function enforceGeminiChunkLimits(
 		if (depth >= MAX_FORCED_SPLIT_DEPTH) {
 			chunk.audioBuffer = new ArrayBuffer(0);
 			releaseQueueBuffers();
-			throw createControlledGoogleError("file_too_large", undefined, 413);
+			throw createControlledGoogleError(
+				"file_too_large",
+				undefined,
+				413,
+				false,
+				createGoogleErrorDetails("http_413", { ...errorDetails, httpStatus: 413 })
+			);
 		}
 
 		let replacementChunks: WavAudioSegment[];
@@ -354,7 +647,13 @@ export function enforceGeminiChunkLimits(
 		} catch {
 			chunk.audioBuffer = new ArrayBuffer(0);
 			releaseQueueBuffers();
-			throw createControlledGoogleError("file_too_large", undefined, 413);
+			throw createControlledGoogleError(
+				"file_too_large",
+				undefined,
+				413,
+				false,
+				createGoogleErrorDetails("http_413", { ...errorDetails, httpStatus: 413 })
+			);
 		}
 		chunk.audioBuffer = new ArrayBuffer(0);
 
@@ -363,7 +662,13 @@ export function enforceGeminiChunkLimits(
 				replacement.audioBuffer = new ArrayBuffer(0);
 			}
 			releaseQueueBuffers();
-			throw createControlledGoogleError("file_too_large", undefined, 413);
+			throw createControlledGoogleError(
+				"file_too_large",
+				undefined,
+				413,
+				false,
+				createGoogleErrorDetails("http_413", { ...errorDetails, httpStatus: 413 })
+			);
 		}
 
 		for (let index = replacementChunks.length - 1; index >= 0; index -= 1) {
@@ -372,7 +677,7 @@ export function enforceGeminiChunkLimits(
 	}
 
 	// 最终连续性与硬限复核（显式覆盖包括最后一段在内的所有分段）；原位编号避免保留重复 chunk 对象的 audioBuffer 引用。
-	let expectedStart = 0;
+	let expectedStart = expectedStartBase;
 	for (let index = 0; index < verified.length; index += 1) {
 		const chunk = verified[index];
 		chunk.index = index + 1;
@@ -392,12 +697,221 @@ export function enforceGeminiChunkLimits(
 			for (const item of verified) {
 				item.audioBuffer = new ArrayBuffer(0);
 			}
-			throw createControlledGoogleError("file_too_large", undefined, 413);
+			throw createControlledGoogleError(
+				"file_too_large",
+				undefined,
+				413,
+				false,
+				createGoogleErrorDetails("http_413", { ...errorDetails, httpStatus: 413 })
+			);
 		}
 		expectedStart = chunk.endSeconds;
 	}
 
 	return verified;
+}
+
+/**
+ * 衔接断点前缀与新分段计划：
+ * 1. 边界完全匹配时直接返回原分段（由管道跳过已完成段）；
+ * 2. 同音频同模型 0.6.4 旧 840s 合法连续前缀接入 300s/360s 新策略时，保留有效成功前缀并从前缀终点起按新策略精准重切尾部 16kHz mono PCM；
+ * 3. 断点不连续、越界或无法安全对齐 PCM 时明确拒绝并释放缓存，严禁静默错位拼接或遗漏段落。
+ */
+export function rebaseGeminiChunksAfterResumePrefix(
+	preparedChunks: WavAudioSegment[],
+	rawResumeSegments: readonly TranscriptionSegment[] | undefined,
+	options: RebaseGeminiChunksOptions
+): WavAudioSegment[] {
+	if (!rawResumeSegments || rawResumeSegments.length === 0) {
+		return preparedChunks;
+	}
+
+	const errorDetails = options.errorDetails ?? {};
+	const releaseChunks = (chunks: readonly WavAudioSegment[]): void => {
+		for (const chunk of chunks) {
+			chunk.audioBuffer = new ArrayBuffer(0);
+		}
+	};
+	const buildUnsafeResumeError = (): TranscriptionError => {
+		releaseChunks(preparedChunks);
+		return createControlledGoogleError(
+			"local_configuration_changed",
+			undefined,
+			undefined,
+			false,
+			createGoogleErrorDetails("local_configuration_changed", errorDetails)
+		);
+	};
+
+	if (preparedChunks.length === 0) {
+		throw buildUnsafeResumeError();
+	}
+
+	let expectedStart = 0;
+	for (const chunk of preparedChunks) {
+		if (
+			!Number.isFinite(chunk.startSeconds) ||
+			!Number.isFinite(chunk.endSeconds) ||
+			chunk.endSeconds <= chunk.startSeconds ||
+			Math.abs(chunk.startSeconds - expectedStart) > SEGMENT_CONTINUITY_TOLERANCE_SECONDS
+		) {
+			throw buildUnsafeResumeError();
+		}
+		expectedStart = chunk.endSeconds;
+	}
+	const totalDuration = expectedStart;
+
+	const validPrefix = sanitizeGeminiResumeSegments(rawResumeSegments);
+	if (validPrefix.length !== rawResumeSegments.length) {
+		throw buildUnsafeResumeError();
+	}
+
+	// Case 1: 现有分段前缀边界与断点逐段精确匹配，沿用常规跳过续传。
+	if (validPrefix.length <= preparedChunks.length) {
+		const exactMatch = validPrefix.every(
+			(segment, index) =>
+				Math.abs(preparedChunks[index].startSeconds - segment.startSeconds) <= SEGMENT_CONTINUITY_TOLERANCE_SECONDS &&
+				Math.abs(preparedChunks[index].endSeconds - segment.endSeconds) <= SEGMENT_CONTINUITY_TOLERANCE_SECONDS
+		);
+		if (exactMatch) {
+			return preparedChunks;
+		}
+	}
+
+	// Case 2: 跨策略（如 0.6.4 840s -> 300s/360s）安全保留有效前缀并从前缀终点精准截取剩余 PCM 重切尾段。
+	const resumeEnd = validPrefix[validPrefix.length - 1].endSeconds;
+	if (
+		!Number.isFinite(resumeEnd) ||
+		resumeEnd <= SEGMENT_CONTINUITY_TOLERANCE_SECONDS ||
+		resumeEnd >= totalDuration - SEGMENT_CONTINUITY_TOLERANCE_SECONDS
+	) {
+		throw buildUnsafeResumeError();
+	}
+
+	let sampleRate = 0;
+	let totalTailBytes = 0;
+	const tailPcmSlices: Uint8Array[] = [];
+
+	for (const chunk of preparedChunks) {
+		if (chunk.endSeconds <= resumeEnd + SEGMENT_CONTINUITY_TOLERANCE_SECONDS) {
+			chunk.audioBuffer = new ArrayBuffer(0);
+			continue;
+		}
+
+		const wav = tryReadPcm16MonoWav(chunk.audioBuffer);
+		chunk.audioBuffer = new ArrayBuffer(0);
+		if (!wav || wav.sampleCount <= 0) {
+			throw buildUnsafeResumeError();
+		}
+		if (sampleRate === 0) {
+			sampleRate = wav.sampleRate;
+		} else if (wav.sampleRate !== sampleRate) {
+			throw buildUnsafeResumeError();
+		}
+
+		const logicalDuration = chunk.endSeconds - chunk.startSeconds;
+		const pcmDuration = wav.sampleCount / wav.sampleRate;
+		const maxAllowedDrift = Math.max(0.1, logicalDuration * 0.02);
+		if (Math.abs(pcmDuration - logicalDuration) > maxAllowedDrift) {
+			throw buildUnsafeResumeError();
+		}
+
+		const localClipStart = Math.max(0, resumeEnd - chunk.startSeconds);
+		const startSample = Math.min(wav.sampleCount, Math.round(localClipStart * wav.sampleRate));
+		if (startSample < wav.sampleCount) {
+			const slice = wav.pcmBytes.subarray(startSample * 2);
+			tailPcmSlices.push(slice);
+			totalTailBytes += slice.byteLength;
+		}
+	}
+
+	const totalTailSamples = Math.floor(totalTailBytes / 2);
+	if (sampleRate <= 0 || totalTailSamples < 2) {
+		throw buildUnsafeResumeError();
+	}
+
+	const mergedTailPcm = new Uint8Array(totalTailSamples * 2);
+	let byteOffset = 0;
+	for (const slice of tailPcmSlices) {
+		const copyLength = Math.min(slice.byteLength, mergedTailPcm.byteLength - byteOffset);
+		mergedTailPcm.set(slice.subarray(0, copyLength), byteOffset);
+		byteOffset += copyLength;
+	}
+
+	const remainingDuration = totalDuration - resumeEnd;
+	const relativeRanges = createAudioSegmentRanges(remainingDuration, {
+		targetSegmentSeconds: options.targetSegmentSeconds ?? GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+		minSegmentSeconds: options.minSegmentSeconds ?? GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS
+	});
+	if (relativeRanges.length === 0) {
+		throw buildUnsafeResumeError();
+	}
+
+	const rawTailChunks: WavAudioSegment[] = [];
+	let sampleCursor = 0;
+	for (let i = 0; i < relativeRanges.length; i += 1) {
+		const range = relativeRanges[i];
+		const isLast = i === relativeRanges.length - 1;
+		const nextSampleCursor = isLast
+			? totalTailSamples
+			: Math.min(
+				totalTailSamples - 1,
+				Math.max(sampleCursor + 1, Math.round((range.endSeconds / remainingDuration) * totalTailSamples))
+			);
+		const segmentPcm = mergedTailPcm.subarray(sampleCursor * 2, nextSampleCursor * 2);
+		const segStart = i === 0 ? resumeEnd : rawTailChunks[i - 1].endSeconds;
+		const segEnd = isLast ? totalDuration : roundSeconds(resumeEnd + range.endSeconds);
+		rawTailChunks.push({
+			index: i + 1,
+			total: relativeRanges.length,
+			startSeconds: segStart,
+			endSeconds: segEnd,
+			audioBuffer: encodePcm16MonoWav(segmentPcm, sampleRate),
+			mimeType: WAV_SEGMENT_MIME_TYPE
+		});
+		sampleCursor = nextSampleCursor;
+	}
+
+	const verifiedTailChunks = enforceGeminiChunkLimits(rawTailChunks, {
+		language: options.language,
+		maxSegmentSeconds: options.maxSegmentSeconds ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+		maxRequestJsonBytes: options.maxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+		expectedStartSeconds: resumeEnd,
+		splitSegment: options.splitSegment,
+		errorDetails
+	});
+
+	const placeholderPrefixChunks: WavAudioSegment[] = validPrefix.map((segment, index) => ({
+		index: index + 1,
+		total: validPrefix.length + verifiedTailChunks.length,
+		startSeconds: segment.startSeconds,
+		endSeconds: segment.endSeconds,
+		audioBuffer: new ArrayBuffer(0),
+		mimeType: WAV_SEGMENT_MIME_TYPE
+	}));
+
+	const combined = [...placeholderPrefixChunks, ...verifiedTailChunks];
+	const finalTotal = combined.length;
+	let cursor = 0;
+	for (let index = 0; index < finalTotal; index += 1) {
+		const item = combined[index];
+		item.index = index + 1;
+		item.total = finalTotal;
+		if (
+			Math.abs(item.startSeconds - cursor) > SEGMENT_CONTINUITY_TOLERANCE_SECONDS ||
+			item.endSeconds <= item.startSeconds
+		) {
+			releaseChunks(combined);
+			throw buildUnsafeResumeError();
+		}
+		cursor = item.endSeconds;
+	}
+	if (Math.abs(cursor - totalDuration) > SEGMENT_CONTINUITY_TOLERANCE_SECONDS) {
+		releaseChunks(combined);
+		throw buildUnsafeResumeError();
+	}
+
+	return combined;
 }
 
 /** 校验并裁剪断点前缀：仅保留从 0 开始连续、每段 <= 900s 且段内时间合法的前缀（兼容混合标签 speakerId: ""）。 */
@@ -458,13 +972,22 @@ export function parseGeminiGenerateContentResponse(
 	data: unknown,
 	options: ParseGeminiResponseOptions = {}
 ): GeminiParsedSegmentResult {
+	const buildInvalidResponseError = (traceId?: string): TranscriptionError =>
+		createControlledGoogleError(
+			"invalid_response",
+			traceId,
+			undefined,
+			false,
+			createGoogleErrorDetails("invalid_response", options.errorDetails)
+		);
+
 	const offsetSeconds = options.segmentOffsetSeconds ?? 0;
 	if (!Number.isFinite(offsetSeconds) || offsetSeconds < 0) {
-		throw createControlledGoogleError("invalid_response", options.traceId);
+		throw buildInvalidResponseError(options.traceId);
 	}
 
 	if (!isRecord(data) || data.error != null) {
-		throw createControlledGoogleError("invalid_response", options.traceId);
+		throw buildInvalidResponseError(options.traceId);
 	}
 
 	const responseTraceId = sanitizeTraceId(
@@ -475,21 +998,21 @@ export function parseGeminiGenerateContentResponse(
 	if (isRecord(data.promptFeedback)) {
 		const blockReason = data.promptFeedback.blockReason;
 		if (typeof blockReason === "string" && blockReason.trim() && blockReason !== "BLOCK_REASON_UNSPECIFIED") {
-			throw createControlledGoogleError("invalid_response", responseTraceId);
+			throw buildInvalidResponseError(responseTraceId);
 		}
 	}
 
 	if (!Array.isArray(data.candidates) || data.candidates.length !== 1) {
-		throw createControlledGoogleError("invalid_response", responseTraceId);
+		throw buildInvalidResponseError(responseTraceId);
 	}
 
 	const candidate: unknown = data.candidates[0];
 	if (!isRecord(candidate) || candidate.finishReason !== "STOP") {
-		throw createControlledGoogleError("invalid_response", responseTraceId);
+		throw buildInvalidResponseError(responseTraceId);
 	}
 
 	if (!isRecord(candidate.content) || !Array.isArray(candidate.content.parts) || candidate.content.parts.length === 0) {
-		throw createControlledGoogleError("invalid_response", responseTraceId);
+		throw buildInvalidResponseError(responseTraceId);
 	}
 
 	const hardLocalLimit = GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS + durationTolerance(GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS);
@@ -515,19 +1038,19 @@ export function parseGeminiGenerateContentResponse(
 
 	for (const part of candidate.content.parts) {
 		if (!isRecord(part)) {
-			throw createControlledGoogleError("invalid_response", responseTraceId);
+			throw buildInvalidResponseError(responseTraceId);
 		}
 
 		const audioTranscription = part.audioTranscription;
 		if (audioTranscription !== undefined && !isRecord(audioTranscription)) {
-			throw createControlledGoogleError("invalid_response", responseTraceId);
+			throw buildInvalidResponseError(responseTraceId);
 		}
 
 		if (audioTranscription?.text !== undefined && typeof audioTranscription.text !== "string") {
-			throw createControlledGoogleError("invalid_response", responseTraceId);
+			throw buildInvalidResponseError(responseTraceId);
 		}
 		if (part.text !== undefined && typeof part.text !== "string") {
-			throw createControlledGoogleError("invalid_response", responseTraceId);
+			throw buildInvalidResponseError(responseTraceId);
 		}
 
 		// 逐 part 仅取 audioTranscription.text 或回落同 part.text 一次，严禁双取重复。
@@ -539,7 +1062,7 @@ export function parseGeminiGenerateContentResponse(
 				: rawPartText ?? rawAtText ?? "";
 
 		if (chosenText.includes("\0")) {
-			throw createControlledGoogleError("invalid_response", responseTraceId);
+			throw buildInvalidResponseError(responseTraceId);
 		}
 
 		// 校验该 part 内的 words 与时间戳（即使文本为空，非法时间戳也必须拒绝）。
@@ -550,22 +1073,22 @@ export function parseGeminiGenerateContentResponse(
 
 		if (audioTranscription && audioTranscription.words !== undefined) {
 			if (!Array.isArray(audioTranscription.words)) {
-				throw createControlledGoogleError("invalid_response", responseTraceId);
+				throw buildInvalidResponseError(responseTraceId);
 			}
 
 			const wordsList: TranscriptionWord[] = [];
 			for (const wordEntry of audioTranscription.words) {
 				if (!isRecord(wordEntry)) {
-					throw createControlledGoogleError("invalid_response", responseTraceId);
+					throw buildInvalidResponseError(responseTraceId);
 				}
 				if (wordEntry.word !== undefined && typeof wordEntry.word !== "string") {
-					throw createControlledGoogleError("invalid_response", responseTraceId);
+					throw buildInvalidResponseError(responseTraceId);
 				}
 
 				const hasStart = wordEntry.startOffset !== undefined;
 				const hasEnd = wordEntry.endOffset !== undefined;
 				if (hasStart !== hasEnd) {
-					throw createControlledGoogleError("invalid_response", responseTraceId);
+					throw buildInvalidResponseError(responseTraceId);
 				}
 
 				let wordStartGlobal: number | undefined;
@@ -581,7 +1104,7 @@ export function parseGeminiGenerateContentResponse(
 						startLocal > localLimit ||
 						endLocal > localLimit
 					) {
-						throw createControlledGoogleError("invalid_response", responseTraceId);
+						throw buildInvalidResponseError(responseTraceId);
 					}
 					lastWordStart = startLocal;
 					partStartLocal = partStartLocal === undefined ? startLocal : Math.min(partStartLocal, startLocal);
@@ -604,7 +1127,7 @@ export function parseGeminiGenerateContentResponse(
 
 			if (partStartLocal !== undefined && partEndLocal !== undefined) {
 				if (partStartLocal < lastPartStart || partEndLocal < partStartLocal || partEndLocal > localLimit) {
-					throw createControlledGoogleError("invalid_response", responseTraceId);
+					throw buildInvalidResponseError(responseTraceId);
 				}
 				lastPartStart = partStartLocal;
 				missingTimestamp = false;
@@ -647,7 +1170,7 @@ export function parseGeminiGenerateContentResponse(
 	}
 
 	if (extractedParts.length === 0) {
-		throw createControlledGoogleError("invalid_response", responseTraceId);
+		throw buildInvalidResponseError(responseTraceId);
 	}
 
 	const fullText = extractedParts.reduce(
@@ -655,7 +1178,7 @@ export function parseGeminiGenerateContentResponse(
 		""
 	);
 	if (!fullText.trim()) {
-		throw createControlledGoogleError("invalid_response", responseTraceId);
+		throw buildInvalidResponseError(responseTraceId);
 	}
 
 	const qualityWarnings: string[] = [];
@@ -720,58 +1243,145 @@ export function parseGeminiGenerateContentResponse(
 }
 
 /**
- * 将 Google HTTP 非 2xx 响应分类为共享受控错误常量。
+ * 将 Google HTTP 非 2xx 响应精确分类为受控结构化错误。
  * 原始响应文本仅在内存用于模式匹配分类，绝不拼入异常消息或诊断日志。
  */
 export function classifyGoogleTranscribeHttpError(
 	status: number,
 	data: unknown,
 	rawText: string,
-	traceId?: string
+	traceId?: string,
+	detailsContext: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind" | "httpStatus">> = {}
 ): TranscriptionError {
 	const signal = extractGoogleErrorClassificationSignals(data, rawText);
+	const withStatus = { ...detailsContext, httpStatus: status };
 
 	if (isFreeTierVerificationRequired(signal)) {
-		return createControlledGoogleError("free_tier_verification_required", traceId, status, true);
+		return createControlledGoogleError(
+			"free_tier_verification_required",
+			traceId,
+			status,
+			true,
+			createGoogleErrorDetails("free_tier_verification_required", withStatus)
+		);
 	}
 
 	if (isRegionUnavailable(status, signal)) {
-		return createControlledGoogleError("region_unavailable", traceId, status, true);
+		return createControlledGoogleError(
+			"region_unavailable",
+			traceId,
+			status,
+			true,
+			createGoogleErrorDetails("region_unavailable", withStatus)
+		);
 	}
 
 	if (isQuotaOrBillingExhausted(status, signal)) {
-		return createControlledGoogleError("quota_exceeded", traceId, status, true);
+		return createControlledGoogleError(
+			"quota_exceeded",
+			traceId,
+			status,
+			true,
+			createGoogleErrorDetails("quota_exceeded", withStatus)
+		);
 	}
 
 	if (status === 429 || signal.statuses.has("RESOURCE_EXHAUSTED")) {
-		return createControlledGoogleError("rate_limited", traceId, status, true);
+		return createControlledGoogleError(
+			"rate_limited",
+			traceId,
+			status,
+			true,
+			createGoogleErrorDetails("http_429", withStatus)
+		);
+	}
+
+	if (status === 415) {
+		return createControlledGoogleError(
+			"unsupported_format",
+			traceId,
+			status,
+			false,
+			createGoogleErrorDetails("http_415", withStatus)
+		);
 	}
 
 	if (status === 413 || isPayloadTooLarge(signal)) {
-		return createControlledGoogleError("file_too_large", traceId, status);
+		return createControlledGoogleError(
+			"file_too_large",
+			traceId,
+			status,
+			false,
+			createGoogleErrorDetails("http_413", withStatus)
+		);
 	}
 
 	if (status === 404 || isInvalidModel(signal)) {
-		return createControlledGoogleError("invalid_model", traceId, status);
+		return createControlledGoogleError(
+			"invalid_model",
+			traceId,
+			status,
+			false,
+			createGoogleErrorDetails("invalid_model", withStatus)
+		);
 	}
 
 	if (status === 401 || status === 403 || isAuthenticationOrPermissionError(signal)) {
-		return createControlledGoogleError("authentication_failed", traceId, status);
+		const authFailureKind: GoogleTranscribeFailureKind =
+			status === 401 ? "http_401" : status === 403 ? "http_403" : "authentication_failed";
+		return createControlledGoogleError(
+			"authentication_failed",
+			traceId,
+			status,
+			false,
+			createGoogleErrorDetails(authFailureKind, withStatus)
+		);
 	}
 
-	return createControlledGoogleError("api_error", traceId, status);
+	const httpFailureKind = mapHttpStatusToFailureKind(status);
+	return createControlledGoogleError(
+		"api_error",
+		traceId,
+		status,
+		false,
+		createGoogleErrorDetails(httpFailureKind, withStatus)
+	);
 }
 
-export function createGoogleNetworkError(): TranscriptionError {
-	return createControlledGoogleError("network_error");
+export function createGoogleNetworkError(
+	detailsContext: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> = {}
+): TranscriptionError {
+	return createControlledGoogleError(
+		"network_error",
+		undefined,
+		undefined,
+		false,
+		createGoogleErrorDetails("network", detailsContext)
+	);
 }
 
-export function createGoogleTimeoutError(): TranscriptionError {
-	return createControlledGoogleError("network_error");
+export function createGoogleTimeoutError(
+	detailsContext: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> = {}
+): TranscriptionError {
+	return createControlledGoogleError(
+		"network_error",
+		undefined,
+		undefined,
+		false,
+		createGoogleErrorDetails("timeout", detailsContext)
+	);
 }
 
-export function createGoogleCancelledError(): TranscriptionError {
-	return createControlledGoogleError("cancelled");
+export function createGoogleCancelledError(
+	detailsContext: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> = {}
+): TranscriptionError {
+	return createControlledGoogleError(
+		"cancelled",
+		undefined,
+		undefined,
+		false,
+		createGoogleErrorDetails("cancelled", detailsContext)
+	);
 }
 
 export function sanitizeTraceId(raw: string | undefined, apiKey?: string): string | undefined {
@@ -813,12 +1423,128 @@ export function readGoogleResponseTraceId(
 	return undefined;
 }
 
+function mapHttpStatusToFailureKind(status: number): GoogleTranscribeFailureKind {
+	switch (status) {
+		case 400:
+			return "http_400";
+		case 401:
+			return "http_401";
+		case 403:
+			return "http_403";
+		case 413:
+			return "http_413";
+		case 415:
+			return "http_415";
+		case 429:
+			return "http_429";
+		case 500:
+			return "http_500";
+		case 502:
+			return "http_502";
+		case 503:
+			return "http_503";
+		case 504:
+			return "http_504";
+		default:
+			return "http_other";
+	}
+}
+
+function clampUnitRandom(value: number): number {
+	if (!Number.isFinite(value)) {
+		return 0.5;
+	}
+	return Math.min(1, Math.max(0, value));
+}
+
 function durationTolerance(seconds: number): number {
 	return Math.max(1, seconds * 0.001);
 }
 
 function roundSeconds(seconds: number): number {
 	return Math.round(seconds * 1000) / 1000;
+}
+
+function tryReadPcm16MonoWav(buffer: ArrayBuffer): {
+	sampleRate: number;
+	sampleCount: number;
+	pcmBytes: Uint8Array;
+} | null {
+	if (buffer.byteLength < 44) {
+		return null;
+	}
+	const view = new DataView(buffer);
+	if (readAscii(view, 0, 4) !== "RIFF" || readAscii(view, 8, 4) !== "WAVE") {
+		return null;
+	}
+
+	let offset = 12;
+	let sampleRate = 0;
+	let channels = 0;
+	let bitsPerSample = 0;
+	let audioFormat = 0;
+	let pcmBytes: Uint8Array | undefined;
+
+	while (offset + 8 <= buffer.byteLength) {
+		const chunkId = readAscii(view, offset, 4);
+		const chunkSize = view.getUint32(offset + 4, true);
+		const dataOffset = offset + 8;
+		if (dataOffset + chunkSize > buffer.byteLength) {
+			return null;
+		}
+		if (chunkId === "fmt " && chunkSize >= 16) {
+			audioFormat = view.getUint16(dataOffset, true);
+			channels = view.getUint16(dataOffset + 2, true);
+			sampleRate = view.getUint32(dataOffset + 4, true);
+			bitsPerSample = view.getUint16(dataOffset + 14, true);
+		} else if (chunkId === "data") {
+			pcmBytes = new Uint8Array(buffer.slice(dataOffset, dataOffset + chunkSize));
+		}
+		offset = dataOffset + chunkSize + (chunkSize % 2);
+	}
+
+	if (audioFormat !== 1 || channels !== 1 || bitsPerSample !== 16 || sampleRate <= 0 || !pcmBytes) {
+		return null;
+	}
+	return {
+		sampleRate,
+		sampleCount: Math.floor(pcmBytes.byteLength / 2),
+		pcmBytes
+	};
+}
+
+function encodePcm16MonoWav(pcmBytes: Uint8Array, sampleRate: number): ArrayBuffer {
+	const buffer = new ArrayBuffer(44 + pcmBytes.byteLength);
+	const view = new DataView(buffer);
+	writeAscii(view, 0, "RIFF");
+	view.setUint32(4, 36 + pcmBytes.byteLength, true);
+	writeAscii(view, 8, "WAVE");
+	writeAscii(view, 12, "fmt ");
+	view.setUint32(16, 16, true);
+	view.setUint16(20, 1, true);
+	view.setUint16(22, 1, true);
+	view.setUint32(24, sampleRate, true);
+	view.setUint32(28, sampleRate * 2, true);
+	view.setUint16(32, 2, true);
+	view.setUint16(34, 16, true);
+	writeAscii(view, 36, "data");
+	view.setUint32(40, pcmBytes.byteLength, true);
+	new Uint8Array(buffer, 44).set(pcmBytes);
+	return buffer;
+}
+
+function readAscii(view: DataView, offset: number, length: number): string {
+	let result = "";
+	for (let i = 0; i < length; i += 1) {
+		result += String.fromCharCode(view.getUint8(offset + i));
+	}
+	return result;
+}
+
+function writeAscii(view: DataView, offset: number, value: string): void {
+	for (let i = 0; i < value.length; i += 1) {
+		view.setUint8(offset + i, value.charCodeAt(i));
+	}
 }
 
 function areSegmentUtterancesValid(

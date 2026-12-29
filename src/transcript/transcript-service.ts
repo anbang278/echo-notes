@@ -227,14 +227,33 @@ export class TranscriptService {
 		}
 	}
 
-	async getResumableTranscriptionSegments(audioFile: TFile, identity: TranscriptionCheckpointIdentity): Promise<TranscriptionSegment[]> {
+	async getResumableTranscriptionSegments(
+		audioFile: TFile,
+		identity: TranscriptionCheckpointIdentity,
+		legacyConfigurationFingerprints?: readonly string[]
+	): Promise<TranscriptionSegment[]> {
 		const file = this.getTranscriptFile(audioFile);
 		const path = file?.path ?? this.getTranscriptPath(audioFile);
-		for (const draft of (await this.journal.list(path,["draft"])).entries) {
-			const segments = readResumableTranscriptionSegments(draft.content,identity);
+		const drafts = (await this.journal.list(path, ["draft"])).entries;
+		for (const draft of drafts) {
+			const segments = readResumableTranscriptionSegments(draft.content, identity);
 			if (segments.length) return segments;
 		}
-		return file ? readResumableTranscriptionSegments(await this.app.vault.read(file), identity) : [];
+		const mainContent = file ? await this.app.vault.read(file) : null;
+		if (mainContent !== null) {
+			const segments = readResumableTranscriptionSegments(mainContent, identity);
+			if (segments.length) return segments;
+		}
+		if (legacyConfigurationFingerprints && legacyConfigurationFingerprints.length > 0) {
+			for (const draft of drafts) {
+				const segments = readResumableTranscriptionSegments(draft.content, identity, legacyConfigurationFingerprints);
+				if (segments.length) return segments;
+			}
+			if (mainContent !== null) {
+				return readResumableTranscriptionSegments(mainContent, identity, legacyConfigurationFingerprints);
+			}
+		}
+		return [];
 	}
 
 	async getAuxiliarySegments(audioFile: TFile, sessionId: string, identity: TranscriptionCheckpointIdentity): Promise<TranscriptionSegment[]> {

@@ -4394,6 +4394,8 @@ async function verifyGoogleTranscribeSettings(page) {
 		const plugin = window.app.plugins.plugins[id];
 		return {
 			settings: JSON.stringify(plugin.settings),
+			tasks: JSON.stringify(plugin.taskCenter.getTasks()),
+			diagnostics: JSON.stringify(plugin.diagnostics.getState()),
 			navigation: {
 				activeSettingsStage: plugin.settingTab.activeSettingsStage,
 				activeTranscriptionSettingsSection: plugin.settingTab.activeTranscriptionSettingsSection,
@@ -4414,6 +4416,14 @@ async function verifyGoogleTranscribeSettings(page) {
 			undefined,
 			{ timeout: 15_000 }
 		);
+	};
+	const clearHoverTooltips = async () => {
+		await page.mouse.move(2, 2);
+		await page.waitForFunction(
+			() => document.querySelectorAll(".tooltip").length === 0,
+			undefined,
+			{ timeout: 5_000 }
+		).catch(() => undefined);
 	};
 	try {
 		await page.evaluate(async (id) => {
@@ -4441,20 +4451,62 @@ async function verifyGoogleTranscribeSettings(page) {
 		await lmModelInput.fill("lm/before-google-switch");
 		const providerSelect = (await getActiveSetting(page, "服务商")).locator('select:not([aria-hidden="true"])');
 		assert(
-			(await providerSelect.locator('option[value="google-transcribe"]').textContent()) === "Google Gemini Transcribe 1",
-			"服务商下拉中缺少 Google Gemini Transcribe 1"
+			(await providerSelect.locator('option[value="google-transcribe"]').textContent()) === "Google AI Studio",
+			"服务商下拉中缺少 Google AI Studio"
 		);
 		await providerSelect.focus();
 		await selectSettingOption(page, "服务商", "google-transcribe");
 
 		const notice = getActivePanel(page).locator('[data-google-transcribe-notice="true"]');
 		await notice.waitFor({ state: "visible" });
-		const zhProviderDesc = await (await getActiveSetting(page, "服务商")).locator(".setting-item-description").textContent();
+		const providerSettingEl = await getActiveSetting(page, "服务商");
+		const modelSettingEl = await getActiveSetting(page, "转写模型");
+		const isAdjacentToProvider = await providerSettingEl.evaluate(
+			(providerEl, modelEl) => providerEl.nextElementSibling === modelEl,
+			await modelSettingEl.elementHandle()
+		);
+		assert(isAdjacentToProvider, "Google AI Studio 下「转写模型」行应紧挨在「服务商」行下方");
+
+		const zhProviderDesc = await providerSettingEl.locator(".setting-item-description").textContent();
 		assert(
 			zhProviderDesc.includes("手动逐文件转写已有录音，每次外发前必须确认。") &&
 			!zhProviderDesc.includes("中国大陆") && !zhProviderDesc.includes("美国可用"),
 			`Google 中文服务商摘要不应重复地区原话：${zhProviderDesc}`
 		);
+
+		// 验证 Google 原生双模型下拉：无自定义项、全角价格前缀直连无空格、简短一句描述、切换保存生效。
+		const modelSelect = modelSettingEl.locator('select[data-google-model-select="true"]');
+		await modelSelect.waitFor({ state: "visible" });
+		assert(!(await modelSelect.isDisabled()), "Google 转写模型应为可选原生下拉");
+		assert((await modelSettingEl.locator("input").count()) === 0, "Google 转写模型不应提供自定义模型输入框");
+		const zhModelOptions = await modelSelect.locator("option").evaluateAll((options) =>
+			options.map((opt) => ({ value: opt.value, text: opt.textContent?.trim() }))
+		);
+		assert(
+			JSON.stringify(zhModelOptions) === JSON.stringify([
+				{ value: "gemini-transcribe-1", text: "【有免费额度】Gemini Transcribe 1" },
+				{ value: "gemini-3.5-transcribe", text: "【有免费额度】Gemini 3.5 Transcribe" }
+			]),
+			`Google 中文模型下拉枚举或价格前缀不匹配：${JSON.stringify(zhModelOptions)}`
+		);
+		assert((await modelSelect.inputValue()) === "gemini-transcribe-1", "Google 默认选中模型必须为 gemini-transcribe-1");
+		const zhModelV1Desc = (await modelSettingEl.locator(".setting-item-description").textContent()).trim();
+		assert(
+			zhModelV1Desc === "gemini-transcribe-1 · 默认，支持逐字转写、词级时间戳和说话人分离。",
+			`gemini-transcribe-1 中文模型描述不匹配：${zhModelV1Desc}`
+		);
+
+		await modelSelect.selectOption("gemini-3.5-transcribe");
+		await page.waitForFunction(
+			(id) => window.app.plugins.plugins[id].settings.offlineTranscription.model === "gemini-3.5-transcribe",
+			PLUGIN_ID
+		);
+		const zhModelV35Desc = (await modelSettingEl.locator(".setting-item-description").textContent()).trim();
+		assert(
+			zhModelV35Desc === "gemini-3.5-transcribe · 上一代文件转写模型，支持同样的时间戳和说话人分离。",
+			`gemini-3.5-transcribe 中文模型描述不匹配：${zhModelV35Desc}`
+		);
+
 		const zhFirstNoticeItem = (await notice.locator("li").first().textContent()).trim();
 		assert(zhFirstNoticeItem === "美国可用，中国大陆地区暂未开放。", `Google 中文说明框第一条应为紧凑地区原话：${zhFirstNoticeItem}`);
 		const zhServicePanelText = await getActivePanel(page).locator('.echo-notes-settings-section-panel:not([hidden])').textContent();
@@ -4464,15 +4516,16 @@ async function verifyGoogleTranscribeSettings(page) {
 		);
 		const zhNoticeText = await notice.textContent();
 		for (const expected of [
+			"Google AI Studio 使用说明",
 			"美国可用，中国大陆地区暂未开放。",
 			"Free Tier",
 			"建议使用专用 Free Tier API Key",
 			"人工审阅",
-			"15 分钟",
-			"8 位发言人"
+			"两款模型均支持最多 8 位说话人。超过 15 分钟或时长未知时，按约 5 分钟分段上传，每段最长 6 分钟，编号仅在段内有效。"
 		]) {
 			assert(zhNoticeText.includes(expected), `Google 中文说明缺少关键文案：${expected}`);
 		}
+		assert(!/保证免费|一定免费|永不收费/.test(zhNoticeText), `Google 中文说明不应包含保障性免费承诺：${zhNoticeText}`);
 		const portalLinks = await notice.locator("a").evaluateAll((anchors) =>
 			anchors.map((a) => ({ href: a.getAttribute("href"), rel: a.getAttribute("rel") ?? "" }))
 		);
@@ -4494,7 +4547,7 @@ async function verifyGoogleTranscribeSettings(page) {
 		assert((await apiKeyInput.inputValue()) === "", "Google API Key 不得复用 LM Studio 或旧 google-gemini 密钥");
 		await apiKeyInput.focus();
 		await apiKeyInput.fill("aq.isolated_google_key_123");
-		// 不等待防抖直接切换，校验防串写与独立保存。
+		// 不等待防抖直接切换，校验防串写、独立保存以及切回后保留所选 gemini-3.5-transcribe。
 		await selectSettingOption(page, "服务商", "lm-studio");
 		assert((await getSettingTextValue(page, "转写模型")) === "lm/before-google-switch", "切入 Google 前未刷新 LM Studio 模型草稿");
 		const afterSwitchState = await page.evaluate(async (id) => {
@@ -4520,8 +4573,10 @@ async function verifyGoogleTranscribeSettings(page) {
 			(await (await getActiveSetting(page, "API Key")).locator('input[type="password"]').inputValue()) === "aq.isolated_google_key_123",
 			"切回 Google 后未恢复独立密钥"
 		);
-		const modelInput = (await getActiveSetting(page, "转写模型")).locator("input");
-		assert((await modelInput.isDisabled()) && (await modelInput.inputValue()) === "gemini-transcribe-1", "Google 模型必须固定只读");
+		assert(
+			(await getActivePanel(page).locator('select[data-google-model-select="true"]').inputValue()) === "gemini-3.5-transcribe",
+			"切回 Google 后未恢复之前选中的 gemini-3.5-transcribe"
+		);
 
 		const advanced = getActivePanel(page).locator('.echo-notes-settings-section-panel:not([hidden]) .echo-notes-settings-advanced').first();
 		if ((await advanced.getAttribute("open")) === null) {
@@ -4541,12 +4596,16 @@ async function verifyGoogleTranscribeSettings(page) {
 		await (await getActiveSetting(page, "默认转写语言")).locator('select:not([aria-hidden="true"])').selectOption("en");
 		await page.waitForFunction((id) => window.app.plugins.plugins[id].settings.offlineTranscription.language === "en", PLUGIN_ID);
 
-		// 重载设置验证语言回读与固定字段保持。
+		// 重载设置验证选中模型与语言回读。
 		await page.evaluate(async (id) => {
 			const plugin = window.app.plugins.plugins[id];
 			await plugin.loadSettings();
 			plugin.settingTab.showDestination("transcription-service");
 		}, PLUGIN_ID);
+		assert(
+			(await getActivePanel(page).locator('select[data-google-model-select="true"]').inputValue()) === "gemini-3.5-transcribe",
+			"重载后 Google 选中模型未正确回读"
+		);
 		const reloadedAdvanced = getActivePanel(page).locator('.echo-notes-settings-section-panel:not([hidden]) .echo-notes-settings-advanced').first();
 		await reloadedAdvanced.locator("summary").click();
 		assert(
@@ -4554,7 +4613,7 @@ async function verifyGoogleTranscribeSettings(page) {
 			"重载后 Google 语言未正确回读"
 		);
 
-		// 清空密钥验证与本地无网自检验证。
+		// 清空密钥验证与本地无网自检验证（覆盖 gemini-3.5-transcribe）。
 		const keyInputAfterReload = (await getActiveSetting(page, "API Key")).locator('input[type="password"]');
 		await keyInputAfterReload.fill("");
 		await keyInputAfterReload.blur();
@@ -4581,7 +4640,12 @@ async function verifyGoogleTranscribeSettings(page) {
 			await diagModal.waitFor({ state: "visible" });
 			const diagText = await diagModal.textContent();
 			assert(
-				diagText.includes("未发现阻塞性问题") && diagText.includes("美国可用，中国大陆地区暂未开放") && diagText.includes("不联网"),
+				diagText.includes("Google AI Studio") &&
+				diagText.includes("未发现阻塞性问题") &&
+				diagText.includes("美国可用，中国大陆地区暂未开放") &&
+				diagText.includes("30 分钟") &&
+				diagText.includes("16 MB") &&
+				diagText.includes("不联网"),
 				`Google 本地自检文案不完整：${diagText}`
 			);
 			await page.keyboard.press("Escape");
@@ -4595,10 +4659,13 @@ async function verifyGoogleTranscribeSettings(page) {
 			});
 		}
 
-		// 验证「能力增强」：固定开启说话人分离、可配置说话人标签样式、无多余开关、融合转写不支持。
+		// 验证「能力增强」：服务卡展示 Google AI Studio 与选中模型，固定开启说话人分离，融合转写不支持。
 		await getActivePanel(page).getByRole("tab", { name: "能力增强", exact: true }).click();
 		const serviceContextText = await getActivePanel(page).locator(".echo-notes-transcription-context").textContent();
-		assert(serviceContextText.includes("Google Gemini Transcribe 1") && serviceContextText.includes("gemini-transcribe-1"), "能力增强服务卡未显示 Google 信息");
+		assert(
+			serviceContextText.includes("Google AI Studio") && serviceContextText.includes("gemini-3.5-transcribe"),
+			`能力增强服务卡未显示 Google AI Studio 与当前选中模型：${serviceContextText}`
+		);
 		assert((await getActivePanel(page).locator('[data-capability-tab]').count()) === 5, "Google 能力卡应为 5 项");
 		await getActivePanel(page).locator('[data-capability-tab="speaker"]').click();
 		const speakerPanel = getActivePanel(page).locator('.echo-notes-settings-capability-panel:not([hidden])');
@@ -4640,10 +4707,10 @@ async function verifyGoogleTranscribeSettings(page) {
 			`切走 Google 后原确认与自动化设置未恢复：${JSON.stringify({ restoredConfirm, restoredLinkAuto, restoredFileAuto })}`
 		);
 
-		// 切回 Google，校验中文设置页全宽/768/554/375 × 深浅主题布局并留存可查截图。
+		// 切回 Google，校验中英文设置页（两款模型选中态 × 1280/768/554/375 × 深浅主题）并留存可查截图。
 		await getActivePanel(page).getByRole("tab", { name: "转写服务", exact: true }).click();
 		await selectSettingOption(page, "服务商", "google-transcribe");
-		const captureGoogleSettingsLayout = async (langTag, viewportList, themeList) => {
+		const captureGoogleSettingsLayout = async (langTag, modelTag, viewportList, themeList) => {
 			const adv = getActivePanel(page).locator('.echo-notes-settings-section-panel:not([hidden]) .echo-notes-settings-advanced').first();
 			if ((await adv.getAttribute("open")) === null) {
 				await adv.locator("summary").click();
@@ -4656,29 +4723,37 @@ async function verifyGoogleTranscribeSettings(page) {
 						.echo-notes-settings-shell { width: 596px !important; max-width: none !important; }
 					` }) : null;
 					try {
+						await clearHoverTooltips();
 						await waitForNoticesToClear();
 						const metrics = await getActivePanel(page).evaluate((panel) => {
 							const noticeEl = panel.querySelector('[data-google-transcribe-notice="true"]');
+							const selectEl = panel.querySelector('select[data-google-model-select="true"]');
 							return {
 								panelWidth: panel.getBoundingClientRect().width,
 								panelOverflow: panel.scrollWidth - panel.clientWidth,
 								documentOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+								modelSelectVisible: Boolean(selectEl && selectEl.getBoundingClientRect().height > 0),
+								modelSelectValue: selectEl?.value ?? "",
 								noticeVisible: Boolean(noticeEl && noticeEl.getBoundingClientRect().height > 0),
 								noticeOverflow: noticeEl ? noticeEl.scrollWidth - noticeEl.clientWidth : Number.POSITIVE_INFINITY,
-								activeToastCount: document.querySelectorAll(".notice").length
+								activeToastCount: document.querySelectorAll(".notice").length,
+								activeTooltipCount: document.querySelectorAll(".tooltip").length
 							};
 						});
 						assert(
 							metrics.panelOverflow <= 1 && metrics.documentOverflow <= 1 &&
-							metrics.noticeVisible && metrics.noticeOverflow <= 1 && metrics.activeToastCount === 0,
-							`Google 设置页溢出或存在通知遮挡 ${langTag}/${viewport.name}/${theme}：${JSON.stringify(metrics)}`
+							metrics.modelSelectVisible &&
+							metrics.noticeVisible && metrics.noticeOverflow <= 1 &&
+							metrics.activeToastCount === 0 && metrics.activeTooltipCount === 0,
+							`Google 设置页溢出或存在通知/悬浮提示遮挡 ${langTag}/${modelTag}/${viewport.name}/${theme}：${JSON.stringify(metrics)}`
 						);
 						if (viewport.panelWidth) assert(Math.abs(metrics.panelWidth - viewport.panelWidth) <= 1, "554px 夹具宽度不匹配");
-						const fileName = `google-transcribe-settings-${langTag}-${viewport.name}-${theme}.png`;
+						const suffix = modelTag ? `${modelTag}-` : "";
+						const fileName = `google-transcribe-settings-${suffix}${langTag}-${viewport.name}-${theme}.png`;
 						const absPath = path.join(OUTPUT_DIR, fileName);
 						await getActivePanel(page).locator('.echo-notes-settings-section-panel:not([hidden])').screenshot({ path: absPath });
-						screenshots.push({ kind: `settings-${langTag}`, viewport: viewport.name, theme, fileName, absPath });
-						layouts.push({ lang: langTag, viewport: viewport.name, theme, fileName, metrics });
+						screenshots.push({ kind: `settings-${suffix}${langTag}`, viewport: viewport.name, theme, fileName, absPath });
+						layouts.push({ lang: langTag, modelTag: modelTag || "v1", viewport: viewport.name, theme, fileName, metrics });
 					} finally {
 						if (fixture) await fixture.evaluate((element) => element.remove());
 					}
@@ -4687,9 +4762,22 @@ async function verifyGoogleTranscribeSettings(page) {
 		};
 
 		const fullViewports = [...VIEWPORTS, { ...VIEWPORTS[0], name: "desktop-panel-554", panelWidth: 554 }];
-		await captureGoogleSettingsLayout("zh", fullViewports, THEMES);
+		const narrowAndWideViewports = [
+			VIEWPORTS[0],
+			{ ...VIEWPORTS[0], name: "desktop-panel-554", panelWidth: 554 },
+			VIEWPORTS[2]
+		];
 
-		// 切换到英文文案语言，校验中英文语义完全一致、无重复地区原话并留存英文设置页截图。
+		// 中文：先切回默认 gemini-transcribe-1 截全矩阵，再切 gemini-3.5-transcribe 截窄/宽屏选中态。
+		await getActivePanel(page).locator('select[data-google-model-select="true"]').selectOption("gemini-transcribe-1");
+		await page.waitForFunction((id) => window.app.plugins.plugins[id].settings.offlineTranscription.model === "gemini-transcribe-1", PLUGIN_ID);
+		await captureGoogleSettingsLayout("zh", "", fullViewports, THEMES);
+
+		await getActivePanel(page).locator('select[data-google-model-select="true"]').selectOption("gemini-3.5-transcribe");
+		await page.waitForFunction((id) => window.app.plugins.plugins[id].settings.offlineTranscription.model === "gemini-3.5-transcribe", PLUGIN_ID);
+		await captureGoogleSettingsLayout("zh", "model35", narrowAndWideViewports, ["light"]);
+
+		// 切换到英文文案语言，校验英文双模型标签、简短描述、单处地区原话及两款选中态窄/宽屏截图。
 		await setViewportMode(page, VIEWPORTS[0], "light");
 		await getActivePanel(page).getByRole("tab", { name: "输出规则", exact: true }).click();
 		await selectSettingOption(page, "文案语言", "en");
@@ -4699,6 +4787,23 @@ async function verifyGoogleTranscribeSettings(page) {
 			enProviderDesc.includes("Manually transcribes existing recordings with per-file confirmation before upload.") &&
 			!enProviderDesc.includes("mainland China") && !enProviderDesc.includes("Available in the US"),
 			`Google 英文服务商摘要不应重复地区原话：${enProviderDesc}`
+		);
+		const enModelSetting = await getActiveSetting(page, "转写模型");
+		const enModelSelect = enModelSetting.locator('select[data-google-model-select="true"]');
+		const enModelOptions = await enModelSelect.locator("option").evaluateAll((options) =>
+			options.map((opt) => ({ value: opt.value, text: opt.textContent?.trim() }))
+		);
+		assert(
+			JSON.stringify(enModelOptions) === JSON.stringify([
+				{ value: "gemini-transcribe-1", text: "[Free tier] Gemini Transcribe 1" },
+				{ value: "gemini-3.5-transcribe", text: "[Free tier] Gemini 3.5 Transcribe" }
+			]),
+			`Google 英文模型下拉枚举或价格前缀不匹配：${JSON.stringify(enModelOptions)}`
+		);
+		const enModelV35Desc = (await enModelSetting.locator(".setting-item-description").textContent()).trim();
+		assert(
+			enModelV35Desc === "gemini-3.5-transcribe · Previous file model with the same timestamps and speaker diarization.",
+			`gemini-3.5-transcribe 英文模型描述不匹配：${enModelV35Desc}`
 		);
 		const enNoticeEl = getActivePanel(page).locator('[data-google-transcribe-notice="true"]');
 		const enFirstNoticeItem = (await enNoticeEl.locator("li").first().textContent()).trim();
@@ -4710,23 +4815,30 @@ async function verifyGoogleTranscribeSettings(page) {
 		);
 		const enNoticeText = await enNoticeEl.textContent();
 		for (const expected of [
+			"Google AI Studio notice",
 			"Available in the US; not currently available in mainland China.",
 			"Free Tier",
 			"Paid Tier",
 			"dedicated Free Tier API Key is recommended",
 			"reviewed by humans",
-			"15 minutes",
-			"8 speakers"
+			"Both models support up to 8 speakers. Audio over 15 minutes or of unknown duration is split into ~5-minute segments (up to 6 minutes each), and speaker numbers reset per segment."
 		]) {
 			assert(enNoticeText.includes(expected), `Google 英文说明缺少关键文案：${expected}`);
 		}
-		await captureGoogleSettingsLayout("en", [
-			VIEWPORTS[0],
-			{ ...VIEWPORTS[0], name: "desktop-panel-554", panelWidth: 554 },
-			VIEWPORTS[2]
-		], ["light"]);
+		assert(!/guaranteed free|always free/i.test(enNoticeText), `Google 英文说明不应包含保障性免费承诺：${enNoticeText}`);
+		await captureGoogleSettingsLayout("en", "model35", narrowAndWideViewports, ["light"]);
 
-		// 验证上传预览弹窗（中文/英文 × 1280px/375px）：无通知遮挡、双语文案与零中文残留、首屏可见费用与隐私、底部按钮可核验截图与取消零外发。
+		await setViewportMode(page, VIEWPORTS[0], "light");
+		await getActivePanel(page).locator('select[data-google-model-select="true"]').selectOption("gemini-transcribe-1");
+		await page.waitForFunction((id) => window.app.plugins.plugins[id].settings.offlineTranscription.model === "gemini-transcribe-1", PLUGIN_ID);
+		const enModelV1Desc = (await (await getActiveSetting(page, "转写模型")).locator(".setting-item-description").textContent()).trim();
+		assert(
+			enModelV1Desc === "gemini-transcribe-1 · Default. Verbatim text, word timestamps, and speaker diarization.",
+			`gemini-transcribe-1 英文模型描述不匹配：${enModelV1Desc}`
+		);
+		await captureGoogleSettingsLayout("en", "", narrowAndWideViewports, ["light"]);
+
+		// 第 3 类：验证上传预览弹窗（中英文 × 1280px/375px + 双模型 + 原生 503 重试 checkbox 默认关/不持久化/零外发）。
 		await page.evaluate(async (id) => {
 			const plugin = window.app.plugins.plugins[id];
 			plugin.settings.analysisEnabled = true;
@@ -4752,28 +4864,29 @@ async function verifyGoogleTranscribeSettings(page) {
 		const expectedModalCopy = {
 			zh: {
 				title: "确认上传音频至 Google",
-				lead: "即将把录音发送给 Google：付费项目可能产生费用，免费服务提交内容可能用于产品改进和人工审阅，请勿上传个人、敏感或机密信息。确认后才会开始上传。",
+				lead: "即将把录音发送给 Google AI Studio：付费项目可能产生费用，免费服务提交内容可能用于产品改进和人工审阅，请勿上传个人、敏感或机密信息。确认后才会开始上传。",
 				warningTitle: "完整风险与限制",
 				cancelLabel: "取消",
 				confirmLabel: "确认上传",
-				requiredDetails: ["中国大陆地区暂未开放", "人工审阅", "AI 分析"]
+				requiredDetails: ["中国大陆地区暂未开放", "人工审阅", "AI 分析", "30 分钟"],
+				retryKeywords: ["仅本次文件", "HTTP 503", "最多额外 2 次", "默认关闭", "不保存到设置", "配额", "付费"]
 			},
 			en: {
 				title: "Confirm audio upload to Google",
-				lead: "Audio will be sent to Google. Paid projects may incur charges, and free/unpaid submissions may be used for product improvement and human review—do not upload personal, sensitive, or confidential info. Upload starts only after confirmation.",
+				lead: "Audio will be sent to Google AI Studio. Paid projects may incur charges, and free/unpaid submissions may be used for product improvement and human review—do not upload personal, sensitive, or confidential info. Upload starts only after confirmation.",
 				warningTitle: "Risk and limit details",
 				cancelLabel: "Cancel",
 				confirmLabel: "Confirm upload",
-				requiredDetails: ["mainland China", "human review", "AI analysis"]
+				requiredDetails: ["mainland China", "human review", "AI analysis", "30 min"],
+				retryKeywords: ["This file only", "HTTP 503", "2 extra", "Off by default", "never saved", "quota", "paid"]
 			}
 		};
 
-		const captureUploadPreview = async (langTag, viewport, cancelViaKeyboard) => {
+		const captureUploadPreview = async (langTag, modelId, viewport, cancelViaKeyboard, toggleCheckboxBeforeCancel) => {
 			const copy = expectedModalCopy[langTag];
 			await setViewportMode(page, viewport, "light");
-			// 必须等待前序测试或前一次取消产生的黑色 Notice 完全消退，避免遮挡弹窗顶部截图。
 			await waitForNoticesToClear();
-			await page.evaluate(async ({ id, lang }) => {
+			await page.evaluate(async ({ id, lang, model }) => {
 				window.__echoGoogleUploadFetchCount = 0;
 				window.__echoGoogleUploadOrigFetch = window.fetch;
 				window.fetch = (...args) => {
@@ -4782,15 +4895,17 @@ async function verifyGoogleTranscribeSettings(page) {
 				};
 				const plugin = window.app.plugins.plugins[id];
 				plugin.settings.copyLanguage = lang;
+				plugin.settings.offlineTranscription.model = model;
 				const { audio, note } = window.__echoGooglePreview;
 				window.__echoGooglePreviewResult = plugin.processAudioToTranscript(audio, note, {
 					forceTranscription: true,
 					audioLinkPath: audio.name
 				});
-			}, { id: PLUGIN_ID, lang: langTag });
+			}, { id: PLUGIN_ID, lang: langTag, model: modelId });
 			try {
 				const modal = page.locator(".modal").filter({ has: page.locator(".echo-notes-upload-confirm-modal") });
 				await modal.waitFor({ state: "visible" });
+				await clearHoverTooltips();
 				await waitForNoticesToClear();
 
 				const modalTitle = (await modal.locator(".modal-title").textContent()).trim();
@@ -4805,12 +4920,25 @@ async function verifyGoogleTranscribeSettings(page) {
 				const confirmButton = modal.getByRole("button", { name: copy.confirmLabel, exact: true });
 				assert((await cancelButton.count()) === 1 && (await confirmButton.count()) === 1, `上传预览弹窗缺少操作按钮（${langTag}）`);
 
+				// 校验原生 503 重试 checkbox：存在、默认未勾选、风险提示清晰。
+				const retryBox = modal.locator(".echo-notes-upload-confirm-retry-option");
+				await retryBox.waitFor({ state: "visible" });
+				const retryCheckbox = retryBox.locator('input[type="checkbox"][data-google-503-retry-checkbox="true"]');
+				assert((await retryCheckbox.count()) === 1, `上传预览弹窗缺少原生 503 重试 checkbox（${langTag}）`);
+				assert(!(await retryCheckbox.isChecked()), `上传预览弹窗 503 重试 checkbox 必须默认关闭（${langTag}/${viewport.name}）`);
+				const retryBoxText = await retryBox.textContent();
+				for (const kw of copy.retryKeywords) {
+					assert(retryBoxText.includes(kw), `上传预览 503 重试说明缺少关键词「${kw}」（${langTag}）：${retryBoxText}`);
+				}
+
 				const previewText = await modal.textContent();
 				assert(
-					previewText.includes("Google Gemini Transcribe 1") &&
+					previewText.includes("Google AI Studio") &&
+					!previewText.includes("Google AI Studio (Google)") &&
+					!previewText.includes("Google AI Studio（Google）") &&
 					previewText.includes("https://generativelanguage.googleapis.com") &&
-					previewText.includes("gemini-transcribe-1"),
-					`上传预览弹窗缺少 Google 目的地与模型信息（${langTag}）：${previewText}`
+					previewText.includes(modelId),
+					`上传预览弹窗缺少 Google AI Studio 目的地或模型 ${modelId}（${langTag}）：${previewText}`
 				);
 				for (const fragment of copy.requiredDetails) {
 					assert(previewText.includes(fragment), `上传预览弹窗缺少风险明细（${langTag}）：${fragment}`);
@@ -4844,21 +4972,24 @@ async function verifyGoogleTranscribeSettings(page) {
 				await modal.screenshot({ path: topAbsPath });
 				screenshots.push({ kind: `upload-preview-${langTag}-top`, viewport: viewport.name, theme: "light", fileName: topFileName, absPath: topAbsPath });
 
-				// 滚动到底部操作按钮区，验证按钮完全可见并留存底部可核验截图。
+				// 滚动到底部，校验 503 checkbox 与底部操作按钮均可见且无溢出，再截默认未勾选态截图。
 				await modal.evaluate((el) => {
 					const content = el.querySelector(".modal-content");
 					if (content) content.scrollTop = content.scrollHeight;
 				});
 				await confirmButton.scrollIntoViewIfNeeded();
+				await clearHoverTooltips();
 				await waitForNoticesToClear();
 				const bottomMetrics = await modal.evaluate((el, labels) => {
 					const modalRect = el.getBoundingClientRect();
 					const buttons = [...el.querySelectorAll("button")];
 					const cancel = buttons.find((b) => b.textContent?.trim() === labels.cancelLabel);
 					const confirm = buttons.find((b) => b.textContent?.trim() === labels.confirmLabel);
-					const inView = (btn) => {
-						if (!btn) return false;
-						const rect = btn.getBoundingClientRect();
+					const checkbox = el.querySelector('input[type="checkbox"][data-google-503-retry-checkbox="true"]');
+					const retryContainer = el.querySelector(".echo-notes-upload-confirm-retry-option");
+					const inView = (node) => {
+						if (!node) return false;
+						const rect = node.getBoundingClientRect();
 						return rect.height > 0 &&
 							rect.top >= Math.max(0, modalRect.top) - 2 &&
 							rect.bottom <= Math.min(window.innerHeight, modalRect.bottom) + 2;
@@ -4866,17 +4997,31 @@ async function verifyGoogleTranscribeSettings(page) {
 					return {
 						activeToastCount: document.querySelectorAll(".notice").length,
 						cancelVisible: inView(cancel),
-						confirmVisible: inView(confirm)
+						confirmVisible: inView(confirm),
+						checkboxVisible: inView(checkbox),
+						checkboxChecked: Boolean(checkbox?.checked),
+						retryOverflow: retryContainer ? retryContainer.scrollWidth - retryContainer.clientWidth : Number.POSITIVE_INFINITY
 					};
 				}, { cancelLabel: copy.cancelLabel, confirmLabel: copy.confirmLabel });
 				assert(
-					bottomMetrics.activeToastCount === 0 && bottomMetrics.cancelVisible && bottomMetrics.confirmVisible,
-					`上传预览弹窗底部按钮不可见或被通知遮挡 ${langTag}/${viewport.name}：${JSON.stringify(bottomMetrics)}`
+					bottomMetrics.activeToastCount === 0 &&
+					bottomMetrics.cancelVisible &&
+					bottomMetrics.confirmVisible &&
+					bottomMetrics.checkboxVisible &&
+					!bottomMetrics.checkboxChecked &&
+					bottomMetrics.retryOverflow <= 1,
+					`上传预览弹窗底部按钮或 503 重试 checkbox 校验失败 ${langTag}/${viewport.name}：${JSON.stringify(bottomMetrics)}`
 				);
 				const actionsFileName = `google-transcribe-upload-preview-${langTag}-${viewport.name}-actions-light.png`;
 				const actionsAbsPath = path.join(OUTPUT_DIR, actionsFileName);
 				await modal.screenshot({ path: actionsAbsPath });
 				screenshots.push({ kind: `upload-preview-${langTag}-actions`, viewport: viewport.name, theme: "light", fileName: actionsFileName, absPath: actionsAbsPath });
+
+				if (toggleCheckboxBeforeCancel) {
+					// 模拟本次临时勾选后取消，验证绝不持久化到设置或下一次弹窗。
+					await retryCheckbox.check();
+					assert(await retryCheckbox.isChecked(), "原生 503 重试 checkbox 应支持本次勾选");
+				}
 
 				if (cancelViaKeyboard) {
 					await page.keyboard.press("Escape");
@@ -4884,14 +5029,19 @@ async function verifyGoogleTranscribeSettings(page) {
 					await cancelButton.click();
 				}
 				await modal.waitFor({ state: "hidden" });
-				const outcome = await page.evaluate(async () => ({
-					resolved: await window.__echoGooglePreviewResult,
-					fetchCount: window.__echoGoogleUploadFetchCount,
-					transcriptCreated: Boolean(window.app.vault.getAbstractFileByPath("google-transcribe-preview-test/google-transcribe-preview-test.transcript.md"))
-				}));
+				const outcome = await page.evaluate(async (id) => {
+					const plugin = window.app.plugins.plugins[id];
+					const persisted = JSON.stringify(await plugin.loadData());
+					return {
+						resolved: await window.__echoGooglePreviewResult,
+						fetchCount: window.__echoGoogleUploadFetchCount,
+						transcriptCreated: Boolean(window.app.vault.getAbstractFileByPath("google-transcribe-preview-test/google-transcribe-preview-test.transcript.md")),
+						persistedRetryFlag: /allowGoogle503Retry|retryOn503/i.test(persisted)
+					};
+				}, PLUGIN_ID);
 				assert(
-					outcome.resolved === null && outcome.fetchCount === 0 && !outcome.transcriptCreated,
-					`取消上传预览后不得外发或生成转写稿（${langTag}/${viewport.name}）：${JSON.stringify(outcome)}`
+					outcome.resolved === null && outcome.fetchCount === 0 && !outcome.transcriptCreated && !outcome.persistedRetryFlag,
+					`取消上传预览后不得外发、生成转写稿或持久化 503 重试（${langTag}/${viewport.name}）：${JSON.stringify(outcome)}`
 				);
 			} finally {
 				await page.evaluate(() => {
@@ -4902,27 +5052,470 @@ async function verifyGoogleTranscribeSettings(page) {
 			}
 		};
 
-		await captureUploadPreview("zh", VIEWPORTS[0], true);
-		await captureUploadPreview("zh", VIEWPORTS[2], false);
-		await captureUploadPreview("en", VIEWPORTS[0], false);
-		await captureUploadPreview("en", VIEWPORTS[2], true);
+		// 首次中文 1280px 勾选后取消，随后的 375px / 英文 1280px / 375px 均断言默认恢复未勾选（证明不持久化）。
+		await captureUploadPreview("zh", "gemini-3.5-transcribe", VIEWPORTS[0], true, true);
+		await captureUploadPreview("zh", "gemini-3.5-transcribe", VIEWPORTS[2], false, false);
+		await captureUploadPreview("en", "gemini-transcribe-1", VIEWPORTS[0], false, true);
+		await captureUploadPreview("en", "gemini-transcribe-1", VIEWPORTS[2], true, false);
 
-		console.log("Google Gemini Transcribe 1 可查截图（绝对路径）：");
+		// 第 4 类：任务中心 503 失败任务卡（纯合成数据，覆盖 0.6.5 双语 503 卡 + 0.6.4 中文旧失败卡首屏直达，均使用真实终态且无 tooltip 遮挡）。
+		await page.evaluate(async (id) => {
+			const plugin = window.app.plugins.plugins[id];
+			await plugin.activateTaskCenterView();
+		}, PLUGIN_ID);
+		const taskCenter = page.locator(".echo-notes-task-center");
+		await taskCenter.waitFor({ state: "visible" });
+
+		const captureTaskCenterGoogle503 = async (langTag, viewport) => {
+			await setViewportMode(page, viewport, "light");
+			await page.evaluate(({ id, lang }) => {
+				const plugin = window.app.plugins.plugins[id];
+				plugin.settings.copyLanguage = lang;
+				plugin.settings.offlineTranscription = {
+					provider: "google-transcribe",
+					baseUrl: "https://generativelanguage.googleapis.com",
+					model: "gemini-transcribe-1",
+					language: "auto"
+				};
+				const now = Date.now();
+				const sessionId = `diag-google-503-${lang}`;
+				// 走真实 restoreTaskCenter -> markInterruptedTasks -> createTaskRecoveryRetry 恢复链路。
+				plugin.settings.taskCenterState = {
+					schemaVersion: 2,
+					tasks: [
+						{
+							id: "transcription:google-transcribe-preview-test.wav:",
+							kind: "transcription",
+							title: "google-transcribe-preview-test.wav",
+							status: "failed",
+							// 对齐 src/main.ts 真实写入终态，英文由 task-center-view.ts 渲染为 Transcription failed。
+							stage: "转写失败",
+							provider: "google-transcribe",
+							model: "gemini-transcribe-1",
+							targetPath: "google-transcribe-preview-test.wav",
+							sourcePath: "google-transcribe-preview-test.md",
+							bytes: 9_600_044,
+							currentSegment: 1,
+							totalSegments: 4,
+							completedSegments: 0,
+							diagnosticSessionId: sessionId,
+							recovery: {
+								kind: "transcription",
+								audioPath: "google-transcribe-preview-test.wav",
+								sourcePath: "google-transcribe-preview-test.md",
+								audioLinkPath: "google-transcribe-preview-test.wav"
+							},
+							googleFailure: {
+								failureKind: "http_503",
+								httpStatus: 503,
+								model: "gemini-transcribe-1",
+								audioDurationSeconds: 1213.637,
+								segmentDurationSeconds: 300,
+								segmentStartSeconds: 0,
+								segmentEndSeconds: 300,
+								segmentRangeText: "00:00-05:00",
+								segmentIndex: 1,
+								totalSegments: 4,
+								completedSegments: 0,
+								retryAttempts: 2,
+								maxRetryAttempts: 2,
+								retryConsentGranted: true,
+								retryAfterSeconds: 15,
+								suggestedWaitSeconds: 15,
+								diagnosticSessionId: sessionId
+							},
+							error: lang === "en"
+								? "Segment 1/4 (00:00-05:00) failed: Google transcription service temporarily unavailable (HTTP 503; cannot determine whether upstream busy or gateway issue from this status alone). Retried 2/2 times; retry manually after about 15 s."
+								: "分段 1/4（00:00-05:00）转写失败：Google 转写服务暂不可用（HTTP 503，无法仅凭此状态码判断具体原因），已重试 2/2 次，建议等待约 15 秒后手动重试。",
+							createdAt: now - 32_000,
+							updatedAt: now - 1_000,
+							completedAt: now - 1_000
+						}
+					]
+				};
+				plugin.restoreTaskCenter();
+			}, { id: PLUGIN_ID, lang: langTag });
+
+			const tasksTab = taskCenter.getByRole("tab", { name: "任务列表", exact: true });
+			if ((await tasksTab.getAttribute("aria-selected")) !== "true") {
+				await tasksTab.click();
+			}
+			const card = taskCenter.locator(".echo-notes-task-card").first();
+			await card.waitFor({ state: "visible" });
+			await card.locator(".echo-notes-task-error-details").evaluate((details) => {
+				details.open = true;
+			});
+
+			const fixture = viewport.panelWidth ? await page.addStyleTag({ content: `
+				.workspace-split.mod-right-split:not(.is-sidedock-collapsed):has(.echo-notes-task-center) {
+					width: ${viewport.panelWidth}px !important;
+					min-width: ${viewport.panelWidth}px !important;
+					max-width: ${viewport.panelWidth}px !important;
+				}
+			` }) : null;
+			try {
+				await clearHoverTooltips();
+				await waitForNoticesToClear();
+				const metrics = await card.evaluate((cardEl) => {
+					const stageText = cardEl.querySelector(".echo-notes-task-stage")?.textContent?.trim() ?? "";
+					const nextStepText = cardEl.querySelector(".echo-notes-task-next-step")?.textContent?.trim() ?? "";
+					const causeText = cardEl.querySelector(".echo-notes-task-error-cause")?.textContent?.trim() ?? "";
+					const guidanceText = cardEl.querySelector(".echo-notes-task-error-next")?.textContent?.trim() ?? "";
+					const detailsText = cardEl.querySelector(".echo-notes-task-error-details pre")?.textContent?.trim() ?? "";
+					const retryButton = cardEl.querySelector('button[aria-label="重试转写"]');
+					const retryRect = retryButton?.getBoundingClientRect();
+					const center = document.querySelector(".echo-notes-task-center");
+					return {
+						cardOverflow: cardEl.scrollWidth - cardEl.clientWidth,
+						centerOverflow: center ? center.scrollWidth - center.clientWidth : Number.POSITIVE_INFINITY,
+						documentOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+						activeToastCount: document.querySelectorAll(".notice").length,
+						activeTooltipCount: document.querySelectorAll(".tooltip").length,
+						retryButtonVisible: Boolean(retryRect && retryRect.width > 0 && retryRect.height > 0),
+						stageText,
+						nextStepText,
+						causeText,
+						guidanceText,
+						detailsText
+					};
+				});
+				const combined = `${metrics.stageText}\n${metrics.nextStepText}\n${metrics.causeText}\n${metrics.guidanceText}\n${metrics.detailsText}`;
+				assert(
+					metrics.cardOverflow <= 1 && metrics.centerOverflow <= 1 &&
+					metrics.documentOverflow <= 1 && metrics.activeToastCount === 0 &&
+					metrics.activeTooltipCount === 0 && metrics.retryButtonVisible,
+					`Google 503 任务卡溢出、缺真实重试按钮或被通知/悬浮提示遮挡 ${langTag}/${viewport.name}：${JSON.stringify(metrics)}`
+				);
+				// 校验顶部简短操作与红框处理建议去重且阶段为真实终态。
+				const topActionBody = metrics.nextStepText.replace(/^(?:下一步：|Next step:\s*)/, "");
+				const guidanceBody = metrics.guidanceText.replace(/^(?:处理建议：|Guidance:\s*)/, "");
+				assert(topActionBody && guidanceBody && topActionBody !== guidanceBody, `503 任务卡顶部下一步与红框处理建议不得重复：${JSON.stringify(metrics)}`);
+				if (langTag === "zh") {
+					assert(metrics.stageText === "转写失败", `中文 503 失败卡 stage 应为真实终态「转写失败」：${metrics.stageText}`);
+					assert(metrics.nextStepText.includes("约 15 秒后点击重试"), `中文 503 失败卡顶部下一步不简洁明确：${metrics.nextStepText}`);
+					assert(
+						metrics.causeText.includes("HTTP 503") &&
+						metrics.causeText.includes("暂不可用") &&
+						metrics.causeText.includes("1/4") &&
+						metrics.causeText.includes("00:00-05:00") &&
+						metrics.causeText.includes("2/2") &&
+						metrics.causeText.includes("0/4"),
+						`中文 503 失败卡首屏原因要素不全：${metrics.causeText}`
+					);
+					assert(metrics.detailsText.includes("Retry-After") && metrics.detailsText.includes("15"), `中文 503 技术详情缺少 Retry-After：${metrics.detailsText}`);
+					assert(!/保留已完成|已保留/.test(combined), `completedSegments=0 时中文 503 任务卡绝不可误报保留已完成：${combined}`);
+				} else {
+					assert(metrics.stageText === "Transcription failed", `英文 503 失败卡 stage 应为真实终态「Transcription failed」：${metrics.stageText}`);
+					assert(metrics.nextStepText.includes("Click Retry in about 15s"), `英文 503 失败卡顶部下一步不简洁明确：${metrics.nextStepText}`);
+					assert(
+						metrics.causeText.includes("HTTP 503") &&
+						/temporarily unavailable/i.test(metrics.causeText) &&
+						metrics.causeText.includes("1/4") &&
+						metrics.causeText.includes("00:00-05:00") &&
+						metrics.causeText.includes("2/2") &&
+						metrics.causeText.includes("0/4"),
+						`英文 503 失败卡首屏原因要素不全：${metrics.causeText}`
+					);
+					assert(metrics.detailsText.includes("Retry-After") && metrics.detailsText.includes("15"), `英文 503 技术详情缺少 Retry-After：${metrics.detailsText}`);
+					assert(!/completed segments?\s+(?:kept|preserved|saved)|保留已完成/i.test(combined), `completedSegments=0 时英文 503 任务卡绝不可误报保留已完成：${combined}`);
+					assert(!/[\u4e00-\u9fff]/.test(combined), `英文 503 任务卡错误与详情区不应包含中文残留：${combined}`);
+				}
+
+				const fileName = `google-transcribe-task-503-${langTag}-${viewport.name}-light.png`;
+				const absPath = path.join(OUTPUT_DIR, fileName);
+				await taskCenter.screenshot({ path: absPath });
+				screenshots.push({ kind: `task-503-${langTag}`, viewport: viewport.name, theme: "light", fileName, absPath });
+				layouts.push({ lang: langTag, modelTag: "task-503", viewport: viewport.name, theme: "light", fileName, metrics });
+			} finally {
+				if (fixture) await fixture.evaluate((element) => element.remove());
+			}
+		};
+
+		// 纯合成 0.6.4 中文旧失败卡（无 googleFailure，仅唯一同 ID diagnostic session，经真实 restoreTaskCenter 绑定「重试转写」按钮并验证真实点击取消零上传）。
+		const captureLegacy064TaskCenter503 = async (viewport, verifyRealRetryClick) => {
+			await setViewportMode(page, viewport, "light");
+			await page.evaluate((id) => {
+				const plugin = window.app.plugins.plugins[id];
+				plugin.settings.copyLanguage = "zh";
+				plugin.settings.offlineTranscription = {
+					provider: "google-transcribe",
+					baseUrl: "https://generativelanguage.googleapis.com",
+					model: "gemini-transcribe-1",
+					language: "auto"
+				};
+				const now = Date.now();
+				const sessionId = "diag-legacy-064-503-zh";
+				plugin.diagnostics.restore({
+					schemaVersion: 1,
+					enabled: true,
+					sessions: [
+						{
+							id: sessionId,
+							chainId: "chain-legacy-064-503-zh",
+							kind: "transcription",
+							status: "failed",
+							startedAt: now - 35_000,
+							updatedAt: now - 2_000,
+							completedAt: now - 2_000,
+							events: [
+								{
+									id: "evt-legacy-cfg",
+									timestamp: now - 34_000,
+									category: "configuration",
+									name: "google-transcribe-configuration",
+									data: {
+										provider: "google-transcribe",
+										model: "gemini-transcribe-1",
+										language: "auto",
+										durationSeconds: 1213.637
+									}
+								},
+								{
+									id: "evt-legacy-seg",
+									timestamp: now - 32_000,
+									category: "progress",
+									name: "google-transcribe-segment-started",
+									data: {
+										segmentIndex: 1,
+										totalSegments: 2,
+										startSeconds: 0,
+										endSeconds: 848.6
+									}
+								},
+								{
+									id: "evt-legacy-fin",
+									timestamp: now - 2_400,
+									category: "request",
+									name: "google-transcribe-request-finished",
+									data: {
+										status: 503,
+										durationMs: 29603
+									}
+								},
+								{
+									id: "evt-legacy-fail",
+									timestamp: now - 2_300,
+									category: "result",
+									name: "google-transcribe-request-failed",
+									data: {
+										code: "api_error",
+										httpStatus: 503,
+										stopBatch: false
+									}
+								}
+							]
+						}
+					]
+				});
+				plugin.settings.taskCenterState = {
+					schemaVersion: 2,
+					tasks: [
+						{
+							id: "transcription:google-transcribe-preview-test.wav:",
+							kind: "transcription",
+							title: "google-transcribe-preview-test.wav",
+							status: "failed",
+							stage: "转写失败",
+							provider: "google-transcribe",
+							model: "gemini-transcribe-1",
+							targetPath: "google-transcribe-preview-test.wav",
+							sourcePath: "google-transcribe-preview-test.md",
+							bytes: 27_155_244,
+							currentSegment: 1,
+							totalSegments: 2,
+							diagnosticSessionId: sessionId,
+							recovery: {
+								kind: "transcription",
+								audioPath: "google-transcribe-preview-test.wav",
+								sourcePath: "google-transcribe-preview-test.md",
+								audioLinkPath: "google-transcribe-preview-test.wav"
+							},
+							// 刻意不写 googleFailure，真实模拟 0.6.4 旧失败任务并经 restoreTaskCenter 走真实恢复链路。
+							error: "Google 转写服务暂时不可用或返回异常，已保留已完成分段，请稍后手动重试。",
+							createdAt: now - 35_000,
+							updatedAt: now - 2_000,
+							completedAt: now - 2_000
+						}
+					]
+				};
+				plugin.restoreTaskCenter();
+			}, PLUGIN_ID);
+
+			const tasksTab = taskCenter.getByRole("tab", { name: "任务列表", exact: true });
+			if ((await tasksTab.getAttribute("aria-selected")) !== "true") {
+				await tasksTab.click();
+			}
+			const card = taskCenter.locator(".echo-notes-task-card").first();
+			await card.waitFor({ state: "visible" });
+
+			const fixture = viewport.panelWidth ? await page.addStyleTag({ content: `
+				.workspace-split.mod-right-split:not(.is-sidedock-collapsed):has(.echo-notes-task-center) {
+					width: ${viewport.panelWidth}px !important;
+					min-width: ${viewport.panelWidth}px !important;
+					max-width: ${viewport.panelWidth}px !important;
+				}
+			` }) : null;
+			try {
+				await clearHoverTooltips();
+				await waitForNoticesToClear();
+				const metrics = await card.evaluate((cardEl) => {
+					const stageText = cardEl.querySelector(".echo-notes-task-stage")?.textContent?.trim() ?? "";
+					const nextStepText = cardEl.querySelector(".echo-notes-task-next-step")?.textContent?.trim() ?? "";
+					const causeEl = cardEl.querySelector(".echo-notes-task-error-cause");
+					const guidanceEl = cardEl.querySelector(".echo-notes-task-error-next");
+					const detailsEl = cardEl.querySelector(".echo-notes-task-error-details");
+					const retryButton = cardEl.querySelector('button[aria-label="重试转写"]');
+					const center = document.querySelector(".echo-notes-task-center");
+					const causeRect = causeEl?.getBoundingClientRect();
+					const guidanceRect = guidanceEl?.getBoundingClientRect();
+					const retryRect = retryButton?.getBoundingClientRect();
+					return {
+						cardOverflow: cardEl.scrollWidth - cardEl.clientWidth,
+						centerOverflow: center ? center.scrollWidth - center.clientWidth : Number.POSITIVE_INFINITY,
+						documentOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+						activeToastCount: document.querySelectorAll(".notice").length,
+						activeTooltipCount: document.querySelectorAll(".tooltip").length,
+						detailsClosedByDefault: detailsEl ? !detailsEl.open : false,
+						causeVisible: Boolean(causeRect && causeRect.height > 0 && causeRect.bottom <= window.innerHeight + 2),
+						guidanceVisible: Boolean(guidanceRect && guidanceRect.height > 0 && guidanceRect.bottom <= window.innerHeight + 2),
+						retryButtonVisible: Boolean(retryRect && retryRect.width > 0 && retryRect.height > 0 && retryRect.bottom <= window.innerHeight + 2),
+						stageText,
+						nextStepText,
+						causeText: causeEl?.textContent?.trim() ?? "",
+						guidanceText: guidanceEl?.textContent?.trim() ?? ""
+					};
+				});
+				const firstScreen = `${metrics.stageText}\n${metrics.nextStepText}\n${metrics.causeText}\n${metrics.guidanceText}`;
+				assert(
+					metrics.cardOverflow <= 1 && metrics.centerOverflow <= 1 &&
+					metrics.documentOverflow <= 1 && metrics.activeToastCount === 0 &&
+					metrics.activeTooltipCount === 0,
+					`0.6.4 旧失败卡溢出或存在通知/悬浮提示遮挡 ${viewport.name}：${JSON.stringify(metrics)}`
+				);
+				assert(metrics.detailsClosedByDefault, "0.6.4 旧失败卡首屏验证应保持技术详情未展开");
+				assert(metrics.causeVisible && metrics.guidanceVisible, `0.6.4 旧失败卡首屏原因或建议不可见：${JSON.stringify(metrics)}`);
+				assert(metrics.retryButtonVisible, `0.6.4 旧失败卡经真实 restoreTaskCenter 后必须清晰显示真实「重试转写」按钮：${JSON.stringify(metrics)}`);
+				assert(metrics.stageText === "转写失败", `0.6.4 旧失败卡 stage 必须为真实终态「转写失败」：${metrics.stageText}`);
+				assert(metrics.nextStepText.includes("点击重试"), `0.6.4 旧失败卡首屏缺少明确下一步操作：${metrics.nextStepText}`);
+				assert(
+					metrics.causeText.includes("HTTP 503") &&
+					metrics.causeText.includes("暂不可用") &&
+					metrics.causeText.includes("1/2") &&
+					metrics.causeText.includes("00:00-14:09") &&
+					metrics.causeText.includes("本次未启用重试") &&
+					metrics.causeText.includes("0/2"),
+					`0.6.4 旧失败卡无需展开详情即可见首屏要素不全：${metrics.causeText}`
+				);
+				assert(
+					metrics.guidanceText.includes("本次未启用重试") &&
+					metrics.guidanceText.includes("点击重试") &&
+					metrics.nextStepText.replace(/^下一步：/, "") !== metrics.guidanceText.replace(/^处理建议：/, ""),
+					`0.6.4 旧失败卡处理建议应与顶部下一步区分并客观描述未启用重试：${JSON.stringify(metrics)}`
+				);
+				assert(
+					!/未勾选|漏勾|保留已完成|已保留/.test(firstScreen),
+					`0.6.4 旧失败卡首屏不得误报“未勾选”或“保留已完成”：${firstScreen}`
+				);
+
+				const fileName = `google-transcribe-task-503-legacy064-zh-${viewport.name}-light.png`;
+				const absPath = path.join(OUTPUT_DIR, fileName);
+				await taskCenter.screenshot({ path: absPath });
+				screenshots.push({ kind: "task-503-legacy064-zh", viewport: viewport.name, theme: "light", fileName, absPath });
+				layouts.push({ lang: "zh", modelTag: "task-503-legacy064", viewport: viewport.name, theme: "light", fileName, metrics });
+
+				if (verifyRealRetryClick) {
+					// 真实点击经 restoreTaskCenter 绑定的「重试转写」按钮，验证确认弹窗显示原模型、503 checkbox 默认未勾选、取消后零上传且笔记/稿件零改动。
+					await page.evaluate(async () => {
+						window.__echoLegacyRetryFetchCount = 0;
+						window.__echoLegacyRetryOrigFetch = window.fetch;
+						window.fetch = (...args) => {
+							window.__echoLegacyRetryFetchCount += 1;
+							return window.__echoLegacyRetryOrigFetch.apply(window, args);
+						};
+						const note = window.app.vault.getAbstractFileByPath("google-transcribe-preview-test.md");
+						window.__echoLegacyRetryNoteBefore = note ? await window.app.vault.read(note) : null;
+					});
+					try {
+						const retryButton = card.locator('button[aria-label="重试转写"]');
+						await retryButton.click();
+						const modal = page.locator(".modal").filter({ has: page.locator(".echo-notes-upload-confirm-modal") });
+						await modal.waitFor({ state: "visible" });
+						const modalText = await modal.textContent();
+						assert(
+							modalText.includes("Google AI Studio") &&
+							modalText.includes("https://generativelanguage.googleapis.com") &&
+							modalText.includes("【有免费额度】Gemini Transcribe 1") &&
+							modalText.includes("gemini-transcribe-1"),
+							`点击 0.6.4 旧失败卡「重试转写」后确认弹窗未展示原模型 gemini-transcribe-1：${modalText}`
+						);
+						const retryCheckbox = modal.locator('input[type="checkbox"][data-google-503-retry-checkbox="true"]');
+						assert((await retryCheckbox.count()) === 1, "点击 0.6.4 重试按钮弹出的确认弹窗缺少 503 重试 checkbox");
+						assert(!(await retryCheckbox.isChecked()), "点击 0.6.4 重试按钮弹出的确认弹窗 503 重试 checkbox 必须默认未勾选");
+
+						await modal.getByRole("button", { name: "取消", exact: true }).click();
+						await modal.waitFor({ state: "hidden" });
+						await page.waitForTimeout(150);
+
+						const afterCancel = await page.evaluate(async () => {
+							const note = window.app.vault.getAbstractFileByPath("google-transcribe-preview-test.md");
+							const noteAfter = note ? await window.app.vault.read(note) : null;
+							return {
+								fetchCount: window.__echoLegacyRetryFetchCount,
+								transcriptCreated: Boolean(window.app.vault.getAbstractFileByPath("google-transcribe-preview-test/google-transcribe-preview-test.transcript.md")),
+								noteUnchanged: noteAfter !== null && noteAfter === window.__echoLegacyRetryNoteBefore
+							};
+						});
+						assert(
+							afterCancel.fetchCount === 0 && !afterCancel.transcriptCreated && afterCancel.noteUnchanged,
+							`0.6.4 旧失败卡点击重试后取消不得发起上传、写稿或改动原笔记：${JSON.stringify(afterCancel)}`
+						);
+					} finally {
+						await page.evaluate(() => {
+							if (window.__echoLegacyRetryOrigFetch) window.fetch = window.__echoLegacyRetryOrigFetch;
+							delete window.__echoLegacyRetryOrigFetch;
+							delete window.__echoLegacyRetryFetchCount;
+							delete window.__echoLegacyRetryNoteBefore;
+						});
+					}
+				}
+			} finally {
+				if (fixture) await fixture.evaluate((element) => element.remove());
+			}
+		};
+
+		const taskViewports = [
+			VIEWPORTS[0],
+			{ ...VIEWPORTS[0], name: "panel-554", panelWidth: 554 },
+			VIEWPORTS[2]
+		];
+		for (const viewport of taskViewports) {
+			await captureTaskCenterGoogle503("zh", viewport);
+			await captureTaskCenterGoogle503("en", viewport);
+			await captureLegacy064TaskCenter503(viewport, viewport.name === VIEWPORTS[0].name);
+		}
+
+		console.log("Google AI Studio 可查截图（绝对路径）：");
 		for (const item of screenshots) {
 			console.log(`  - [${item.kind} / ${item.viewport} / ${item.theme}] ${item.absPath}`);
 		}
 		return {
 			providerDropdownOption: true,
+			dualModelDropdownAndConciseCopyBilingual: true,
+			dualModelPersistenceAndSwitchIsolation: true,
 			regionalNoticeNonDuplicatedBilingual: true,
 			regionalAndPrivacyNoticeBilingual: true,
-			fixedReadOnlyEndpointAndModel: true,
+			fixedReadOnlyEndpoint: true,
 			languagePersistenceAndIsolation: true,
 			nonPrefixedKeyAndClearIsolation: true,
 			localDiagnosticsZeroNetwork: true,
 			automationAndConfirmationRestoredOnSwitch: true,
 			uploadPreviewVerifiedAndCancelledCleanly: true,
+			uploadPreview503RetryCheckboxDefaultOffAndTransient: true,
 			uploadPreviewNoToastOverlap: true,
 			uploadPreviewBilingualAndBottomActionsVerified: true,
+			taskCenter503CardBilingualAndZeroCompletedGuarded: true,
+			taskCenterLegacy064CardFirstScreen503Verified: true,
+			taskCenterLegacy064RealRetryClickCancelVerified: true,
 			layouts,
 			screenshots
 		};
@@ -4938,6 +5531,8 @@ async function verifyGoogleTranscribeSettings(page) {
 				window.app.secretStorage.setSecret(secretId, snapshot.secrets[index] ?? "");
 			}
 			const plugin = window.app.plugins.plugins[id];
+			plugin.diagnostics.restore(JSON.parse(snapshot.diagnostics));
+			plugin.taskCenter.restoreTasks(JSON.parse(snapshot.tasks));
 			plugin.settings = JSON.parse(snapshot.settings);
 			await plugin.saveSettings();
 			Object.assign(plugin.settingTab, snapshot.navigation);
@@ -7072,11 +7667,11 @@ try {
 		await setViewportMode(page, VIEWPORTS[0], "light");
 		await openSettings(page);
 		const googleTranscribeSettings = await verifyGoogleTranscribeSettings(page);
-		assert(pageErrors.length === 0, "Google Gemini Transcribe 1 UI 验收出现运行时错误");
+		assert(pageErrors.length === 0, "Google AI Studio UI 验收出现运行时错误");
 		await writeFile(path.join(OUTPUT_DIR, "google-transcribe-summary.json"), JSON.stringify({
 			validationScope: "google-transcribe-only", pluginVersion: manifest.version, googleTranscribeSettings, runtimeErrors: pageErrors
 		}, null, "\t"));
-		console.log("Google Gemini Transcribe 1 隔离 UI 验证通过。交付仍须运行完整 package。");
+		console.log("Google AI Studio 隔离 UI 验证通过。交付仍须运行完整 package。");
 	} else if (process.argv.includes("--local-asr-only")) {
 		await setViewportMode(page, VIEWPORTS[0], "light");
 		await openSettings(page);

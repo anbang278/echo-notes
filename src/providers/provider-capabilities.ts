@@ -1,9 +1,9 @@
 import {
 	ALIYUN_TRANSCRIPTION_MODELS,
+	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
-	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
-	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_MODELS,
 	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
 	LOCAL_OPENAI_DIARIZATION_MODEL,
 	LOCAL_OPENAI_MOSS_MODEL,
@@ -181,7 +181,7 @@ export const TRANSCRIPTION_PROVIDER_CAPABILITIES: Record<TranscriptionProviderId
 	"google-transcribe": {
 		maxAudioBytes: null,
 		maxInlineRequestBytes: GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
-		maxAudioDurationSeconds: GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
+		maxAudioDurationSeconds: GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
 		supportsChunking: true,
 		supportsLanguage: true,
 		supportsTimestamp: true,
@@ -192,7 +192,7 @@ export const TRANSCRIPTION_PROVIDER_CAPABILITIES: Record<TranscriptionProviderId
 		supportsContextEnhancement: false,
 		uploadMode: "inline-base64",
 		endpointShape: "gemini-generate-content",
-		recommendedModels: [GOOGLE_TRANSCRIBE_MODEL],
+		recommendedModels: [...GOOGLE_TRANSCRIBE_MODELS],
 		transcriptionPolicy: {
 			targetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
 			minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
@@ -200,10 +200,10 @@ export const TRANSCRIPTION_PROVIDER_CAPABILITIES: Record<TranscriptionProviderId
 			maxSplitDepth: 0
 		},
 		notes: [
-			"美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目免费，付费或已开通计费的项目可能产生费用，无法仅凭 API Key 判断项目层级或账单；建议使用专用 Free Tier API Key。",
-			"固定调用官方地址 https://generativelanguage.googleapis.com 与模型 gemini-transcribe-1（generateContent 内联 Base64 JSON，单次请求含 JSON 低于 100 MB）。",
-			"固定启用逐字转写、词级时间戳和匿名发言人分离；单段最长 15 分钟、最多 8 位发言人，长录音自动分段上传，发言人编号仅在段内有效。",
-			"支持 auto（自动识别）、zh（简体中文普通话）和 en（英语）；每次外发音频均需手动逐文件确认，不支持自动后台上传或私密笔记上传。",
+			"美国可用，中国大陆地区暂未开放。符合 Google Free Tier 条件的项目有免费额度，付费或已开通计费的项目可能产生费用，无法仅凭 API Key 判断项目层级或账单；建议使用专用 Free Tier API Key。",
+			"固定调用官方地址 https://generativelanguage.googleapis.com，仅支持 gemini-transcribe-1（默认）与 gemini-3.5-transcribe 两款文件转写模型（generateContent 内联 Base64 JSON，官方单次请求含 JSON 低于 100 MB）。",
+			"官方单次上限：gemini-transcribe-1 开启词级时间戳与分人模式为 15 分钟，gemini-3.5-transcribe 文件模式为 30 分钟；Echo Notes 对两款模型统一采用不超过 15 分钟（900 秒）的保守直传上限（单段最多 8 位发言人），超限或时长不确定时本地切为约 5 分钟（硬上限 6 分钟、单段 JSON 低于 16 MB）的 16 kHz 单声道 WAV 分段顺序上传，发言人编号仅在段内有效。",
+			"支持 auto（自动识别）、zh（简体中文普通话）和 en（英语）；每次外发音频均需手动逐文件确认，不支持自动后台上传或私密笔记上传。遇明确 HTTP 503 时仅在本次确认勾选同意后才对失败段最多额外顺序重发 2 次。",
 			"免费服务条款下，提交的音频和转写结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。"
 		]
 	},

@@ -10,37 +10,52 @@ import {
 import type { OfflineTranscriptionProviderId, TranscriptionConfig } from "../settings/settings";
 import {
 	buildGeminiGenerateContentRequest,
+	buildGoogleTranscribeEndpoint,
 	classifyGoogleTranscribeHttpError,
+	computeGemini503RetryDelay,
 	createControlledGoogleError,
 	createGoogleCancelledError,
+	createGoogleErrorDetails,
 	createGoogleNetworkError,
 	createGoogleTimeoutError,
 	enforceGeminiChunkLimits,
 	estimateGeminiRequestJsonBytes,
+	GOOGLE_TRANSCRIBE_503_MAX_RETRIES,
+	GOOGLE_TRANSCRIBE_503_MAX_RETRY_WAIT_MS,
+	GOOGLE_TRANSCRIBE_503_RETRY_BASE_DELAYS_MS,
 	GOOGLE_TRANSCRIBE_DEFAULT_REQUEST_TIMEOUT_MS,
 	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
-	GOOGLE_TRANSCRIBE_ENDPOINT,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
 	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
-	GOOGLE_TRANSCRIBE_MODEL,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
 	isGoogleTranscribeBaseUrl,
-	isGoogleTranscribeModel,
+	isRetryableGemini503Failure,
 	parseGeminiGenerateContentResponse,
+	parseRetryAfterHeader,
 	readGoogleResponseTraceId,
+	rebaseGeminiChunksAfterResumePrefix,
 	resolveGoogleDirectAudioMimeType,
 	resolveGoogleTranscribeLanguage,
+	resolveGoogleTranscribeModel,
 	sanitizeGeminiResumeSegments,
 	validateGoogleApiKey,
-	type GeminiParsedSegmentResult
+	type GeminiParsedSegmentResult,
+	type GoogleTranscribeModelId
 } from "./gemini-transcribe-protocol";
 import {
+	inferGoogleFailureKindFromCode,
 	TranscriptionError,
+	type GoogleTranscribeErrorDetails,
 	type TranscriptionInput,
+	type TranscriptionProgress,
 	type TranscriptionProvider,
-	type TranscriptionResult
+	type TranscriptionResult,
+	type TranscriptionSegment,
+	type TranscriptionSegmentRange
 } from "./transcription-provider";
 
 export interface GeminiTranscribeProviderDependencies {
@@ -51,12 +66,20 @@ export interface GeminiTranscribeProviderDependencies {
 	) => Promise<WavAudioSegment[]>;
 	requestTimeoutMs?: number;
 	maxRequestJsonBytes?: number;
+	localChunkMaxSegmentSeconds?: number;
+	localChunkMaxRequestJsonBytes?: number;
+	sleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	random?: () => number;
+	now?: () => number;
+	retry503BaseDelaysMs?: readonly number[];
+	max503RetryWaitMs?: number;
 }
 
 /**
- * Google Gemini Transcribe 1 文件转写 Provider。
- * 固定端点与模型，强制要求每段请求前后通过 assertGeminiCurrent 校验，
- * 不重试风暴、不回退付费、严格执行单段 15 分钟与 100 MB JSON 硬限。
+ * Google AI Studio 文件转写 Provider（严格双模型白名单：gemini-transcribe-1 / gemini-3.5-transcribe）。
+ * 强制要求每次请求（含每次 503 重试）发前与收响后通过 assertGeminiCurrent 校验；
+ * 默认不重试，仅在本次显式同意下对明确 HTTP 503 执行最多额外 2 次可取消退避重试；
+ * 严格执行合规短文件统一保守 15 分钟直传上限与长录音 300s/360s/<16 MB 本地切段上限。
  */
 export class GeminiTranscribeProvider implements TranscriptionProvider {
 	readonly id = GOOGLE_TRANSCRIBE_PROVIDER_ID;
@@ -76,6 +99,13 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 	) => Promise<WavAudioSegment[]>;
 	private readonly requestTimeoutMs: number;
 	private readonly maxRequestJsonBytes: number;
+	private readonly localChunkMaxSegmentSeconds: number;
+	private readonly localChunkMaxRequestJsonBytes: number;
+	private readonly customSleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	private readonly random: () => number;
+	private readonly now: () => number;
+	private readonly retry503BaseDelaysMs: readonly number[];
+	private readonly max503RetryWaitMs: number;
 
 	constructor(
 		app: App,
@@ -91,29 +121,59 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 		this.createSegments = dependencies.createSegments ?? createWavAudioSegments;
 		this.requestTimeoutMs = dependencies.requestTimeoutMs ?? GOOGLE_TRANSCRIBE_DEFAULT_REQUEST_TIMEOUT_MS;
 		this.maxRequestJsonBytes = dependencies.maxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES;
+		this.localChunkMaxSegmentSeconds = Math.min(
+			dependencies.localChunkMaxSegmentSeconds ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+			GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS
+		);
+		this.localChunkMaxRequestJsonBytes = Math.min(
+			dependencies.localChunkMaxRequestJsonBytes ?? GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+			GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES
+		);
+		this.customSleep = dependencies.sleep;
+		this.random = dependencies.random ?? Math.random;
+		this.now = dependencies.now ?? Date.now;
+		this.retry503BaseDelaysMs = dependencies.retry503BaseDelaysMs ?? GOOGLE_TRANSCRIBE_503_RETRY_BASE_DELAYS_MS;
+		this.max503RetryWaitMs = dependencies.max503RetryWaitMs ?? GOOGLE_TRANSCRIBE_503_MAX_RETRY_WAIT_MS;
 	}
 
 	async transcribe(input: TranscriptionInput): Promise<TranscriptionResult> {
-		const assertCurrent = createGeminiCurrentGate(input);
+		const retryConsentGranted = input.allowGoogle503Retry === true;
+		const runtimeDetails: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> = {
+			completedSegments: 0,
+			retryAttempts: 0,
+			maxRetryAttempts: GOOGLE_TRANSCRIBE_503_MAX_RETRIES,
+			retryConsentGranted
+		};
+		const getRuntimeDetails = (): Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> => ({
+			...runtimeDetails
+		});
+		const assertCurrent = createGeminiCurrentGate(input, getRuntimeDetails);
 		await assertCurrent();
 
 		if (this.settings.provider !== GOOGLE_TRANSCRIBE_PROVIDER_ID) {
-			throw createControlledGoogleError("api_error");
+			throw createControlledGoogleError("api_error", undefined, undefined, false, createGoogleErrorDetails("http_other", getRuntimeDetails()));
 		}
 		if (!isGoogleTranscribeBaseUrl(this.settings.baseUrl)) {
-			throw createControlledGoogleError("api_error");
+			throw createControlledGoogleError("api_error", undefined, undefined, false, createGoogleErrorDetails("http_other", getRuntimeDetails()));
 		}
-		if (!isGoogleTranscribeModel(this.settings.model)) {
-			throw createControlledGoogleError("invalid_model");
-		}
+		const selectedModel = resolveGoogleTranscribeModel(this.settings.model, getRuntimeDetails());
+		const endpoint = buildGoogleTranscribeEndpoint(selectedModel);
+		runtimeDetails.model = selectedModel;
+
 		if (input.resumeRemoteTask || input.resumeLocalTask) {
-			throw createControlledGoogleError("api_error");
+			throw createControlledGoogleError("api_error", undefined, undefined, false, createGoogleErrorDetails("http_other", getRuntimeDetails()));
 		}
 
-		const apiKey = validateGoogleApiKey(this.apiKey);
-		const language = resolveGoogleTranscribeLanguage(input.language ?? this.settings.language);
+		const apiKey = validateGoogleApiKey(this.apiKey, getRuntimeDetails());
+		const language = resolveGoogleTranscribeLanguage(input.language ?? this.settings.language, getRuntimeDetails());
 		if (!isSupportedAudioFile(input.audioFile)) {
-			throw new TranscriptionError("unsupported_format", "请选择受支持的音频格式后再转写。");
+			throw createControlledGoogleError(
+				"unsupported_format",
+				undefined,
+				undefined,
+				false,
+				createGoogleErrorDetails("unsupported_format", getRuntimeDetails())
+			);
 		}
 
 		let audioBuffer: ArrayBuffer;
@@ -121,12 +181,24 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			audioBuffer = input.preparedAudio ?? (await this.app.vault.readBinary(input.audioFile));
 		} catch {
 			// 避免原生读取错误暴露绝对路径或用户文件名。
-			throw new TranscriptionError("unsupported_audio", "无法读取录音文件，请检查文件是否存在及访问权限。");
+			throw createControlledGoogleError(
+				"unsupported_audio",
+				undefined,
+				undefined,
+				false,
+				createGoogleErrorDetails("unsupported_audio", getRuntimeDetails())
+			);
 		}
 		await assertCurrent();
 
 		if (audioBuffer.byteLength <= 0) {
-			throw createControlledGoogleError("audio_decode_error");
+			throw createControlledGoogleError(
+				"audio_decode_error",
+				undefined,
+				undefined,
+				false,
+				createGoogleErrorDetails("audio_decode_error", getRuntimeDetails())
+			);
 		}
 
 		const directMimeType = resolveGoogleDirectAudioMimeType(input.audioFile.extension);
@@ -136,15 +208,18 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			browserProbeMimeType,
 			input.audioFile.extension
 		);
+		if (durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds > 0) {
+			runtimeDetails.audioDurationSeconds = durationSeconds;
+		}
 		await assertCurrent();
 
+		const hasRawResumeSegments = Boolean(input.resumeSegments && input.resumeSegments.length > 0);
 		const sanitizedResumeSegments = sanitizeGeminiResumeSegments(input.resumeSegments);
-		const hasResumeSegments = sanitizedResumeSegments.length > 0;
 		const directEstimatedJsonBytes = directMimeType
 			? estimateGeminiRequestJsonBytes(audioBuffer.byteLength, directMimeType, language)
 			: Number.POSITIVE_INFINITY;
 		const canDirectUpload =
-			!hasResumeSegments &&
+			!hasRawResumeSegments &&
 			directMimeType !== undefined &&
 			durationSeconds !== undefined &&
 			Number.isFinite(durationSeconds) &&
@@ -155,16 +230,17 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 		input.diagnostics?.event("configuration", "google-transcribe-configuration", {
 			provider: this.id,
 			protocol: "gemini-generateContent-inline-json",
-			endpoint: GOOGLE_TRANSCRIBE_ENDPOINT,
-			model: GOOGLE_TRANSCRIBE_MODEL,
+			endpoint,
+			model: selectedModel,
 			language,
 			audioBytes: audioBuffer.byteLength,
 			durationSeconds,
 			directUpload: canDirectUpload,
-			resumedSegments: sanitizedResumeSegments.length
+			resumedSegments: sanitizedResumeSegments.length,
+			allow503Retry: retryConsentGranted
 		});
 
-		if (canDirectUpload && directMimeType) {
+		if (canDirectUpload && directMimeType && durationSeconds !== undefined) {
 			await input.onProgress?.({
 				type: "whole-audio-request-started",
 				attempt: 1,
@@ -172,20 +248,27 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 				audioBytes: audioBuffer.byteLength,
 				durationSeconds
 			});
-			const parsed = await this.sendGenerateContentRequest({
+			const parsed = await this.sendGenerateContentRequestWith503Retry({
+				selectedModel,
+				endpoint,
 				apiKey,
 				audioBuffer,
 				mimeType: directMimeType,
 				language,
 				input,
 				assertCurrent,
+				retryConsentGranted,
+				maxRequestJsonBytes: this.maxRequestJsonBytes,
+				audioDurationSeconds: durationSeconds,
 				segmentOffsetSeconds: 0,
-				segmentDurationSeconds: durationSeconds
+				segmentDurationSeconds: durationSeconds,
+				segmentRange: { index: 1, total: 1, startSeconds: 0, endSeconds: durationSeconds },
+				completedSegmentsSnapshot: []
 			});
 			return {
 				text: parsed.text,
 				provider: this.id,
-				model: GOOGLE_TRANSCRIBE_MODEL,
+				model: selectedModel,
 				traceId: parsed.traceId,
 				utterances: parsed.utterances,
 				...(parsed.qualityWarnings.length > 0 ? { qualityWarnings: parsed.qualityWarnings } : {}),
@@ -193,26 +276,88 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			};
 		}
 
-		const preparedChunks = await this.decodeAndEnforceWavChunks(audioBuffer, language);
+		const localChunkMaxJsonBytes = Math.min(this.maxRequestJsonBytes, this.localChunkMaxRequestJsonBytes);
+		const decodedChunks = await this.decodeAndEnforceWavChunks(
+			audioBuffer,
+			language,
+			localChunkMaxJsonBytes,
+			getRuntimeDetails()
+		);
+		const decodedTotalDuration = decodedChunks.at(-1)?.endSeconds;
+		if (
+			runtimeDetails.audioDurationSeconds === undefined &&
+			decodedTotalDuration !== undefined &&
+			Number.isFinite(decodedTotalDuration) &&
+			decodedTotalDuration > 0
+		) {
+			runtimeDetails.audioDurationSeconds = decodedTotalDuration;
+		}
+		try {
+			await assertCurrent();
+		} catch (error) {
+			for (const chunk of decodedChunks) {
+				chunk.audioBuffer = new ArrayBuffer(0);
+			}
+			throw error;
+		}
+		const preparedChunks = hasRawResumeSegments
+			? rebaseGeminiChunksAfterResumePrefix(decodedChunks, input.resumeSegments, {
+				language,
+				targetSegmentSeconds: GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+				minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
+				maxSegmentSeconds: this.localChunkMaxSegmentSeconds,
+				maxRequestJsonBytes: localChunkMaxJsonBytes,
+				errorDetails: getRuntimeDetails()
+			})
+			: decodedChunks;
+
+		const effectiveAudioDurationSeconds =
+			runtimeDetails.audioDurationSeconds ?? preparedChunks.at(-1)?.endSeconds;
+		if (effectiveAudioDurationSeconds !== undefined) {
+			runtimeDetails.audioDurationSeconds = effectiveAudioDurationSeconds;
+		}
+
 		return this.transcribePreparedWavChunks({
+			selectedModel,
+			endpoint,
 			apiKey,
 			preparedChunks,
 			language,
 			input,
 			assertCurrent,
+			retryConsentGranted,
+			maxRequestJsonBytes: localChunkMaxJsonBytes,
+			audioDurationSeconds: effectiveAudioDurationSeconds,
 			resumeSegments: sanitizedResumeSegments
 		});
 	}
 
 	private async transcribePreparedWavChunks(params: {
+		selectedModel: GoogleTranscribeModelId;
+		endpoint: string;
 		apiKey: string;
 		preparedChunks: WavAudioSegment[];
 		language: ReturnType<typeof resolveGoogleTranscribeLanguage>;
 		input: TranscriptionInput;
-		assertCurrent: () => Promise<void>;
+		assertCurrent: GeminiCurrentGate;
+		retryConsentGranted: boolean;
+		maxRequestJsonBytes: number;
+		audioDurationSeconds?: number;
 		resumeSegments: ReturnType<typeof sanitizeGeminiResumeSegments>;
 	}): Promise<TranscriptionResult> {
-		const { apiKey, preparedChunks, language, input, assertCurrent, resumeSegments } = params;
+		const {
+			selectedModel,
+			endpoint,
+			apiKey,
+			preparedChunks,
+			language,
+			input,
+			assertCurrent,
+			retryConsentGranted,
+			maxRequestJsonBytes,
+			audioDurationSeconds,
+			resumeSegments
+		} = params;
 		const releaseAllChunks = (): void => {
 			for (const chunk of preparedChunks) {
 				chunk.audioBuffer = new ArrayBuffer(0);
@@ -220,7 +365,10 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 		};
 
 		try {
-			await assertCurrent();
+			await assertCurrent({
+				totalSegments: preparedChunks.length,
+				completedSegments: 0
+			});
 		} catch (error) {
 			releaseAllChunks();
 			throw error;
@@ -238,20 +386,27 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 					audioBytes: singleChunk.audioBuffer.byteLength,
 					durationSeconds
 				});
-				const parsed = await this.sendGenerateContentRequest({
+				const parsed = await this.sendGenerateContentRequestWith503Retry({
+					selectedModel,
+					endpoint,
 					apiKey,
 					audioBuffer: singleChunk.audioBuffer,
 					mimeType: singleChunk.mimeType,
 					language,
 					input,
 					assertCurrent,
+					retryConsentGranted,
+					maxRequestJsonBytes,
+					audioDurationSeconds: audioDurationSeconds ?? durationSeconds,
 					segmentOffsetSeconds: 0,
-					segmentDurationSeconds: durationSeconds
+					segmentDurationSeconds: durationSeconds,
+					segmentRange: { index: 1, total: 1, startSeconds: 0, endSeconds: durationSeconds },
+					completedSegmentsSnapshot: []
 				});
 				return {
 					text: parsed.text,
 					provider: this.id,
-					model: GOOGLE_TRANSCRIBE_MODEL,
+					model: selectedModel,
 					traceId: parsed.traceId,
 					utterances: parsed.utterances,
 					...(parsed.qualityWarnings.length > 0 ? { qualityWarnings: parsed.qualityWarnings } : {}),
@@ -262,77 +417,105 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 			}
 		}
 
+		const normalizedResumeSegments: TranscriptionSegment[] = resumeSegments.map((segment, index) => ({
+			...segment,
+			index: index + 1,
+			total: preparedChunks.length
+		}));
+
 		const collectedWarnings = new Set<string>();
+		let completedSegmentsSnapshot: TranscriptionSegment[] = [];
+		const wrappedOnProgress = async (progress: TranscriptionProgress): Promise<void> => {
+			if (
+				progress.type === "long-audio-started" ||
+				progress.type === "segment-started" ||
+				progress.type === "segment-completed"
+			) {
+				completedSegmentsSnapshot = [...progress.segments];
+			}
+			await input.onProgress?.(progress);
+		};
+
 		let pipelineResult;
 		try {
 			pipelineResult = await runAudioChunkPipeline<WavAudioSegment, undefined>({
-				onProgress: input.onProgress,
-				initialSegments: resumeSegments,
+				onProgress: wrappedOnProgress,
+				initialSegments: normalizedResumeSegments,
 				releaseChunkBuffer: true,
 				createChunks: async () => preparedChunks,
 				transcribeChunk: async (chunk) => {
-					try {
-						await assertCurrent();
-						const chunkDurationSeconds = chunk.endSeconds - chunk.startSeconds;
-						input.diagnostics?.event("progress", "google-transcribe-segment-started", {
-							segmentIndex: chunk.index,
-							totalSegments: chunk.total,
+					const chunkDurationSeconds = chunk.endSeconds - chunk.startSeconds;
+					await assertCurrent({
+						segmentIndex: chunk.index,
+						totalSegments: chunk.total,
+						segmentStartSeconds: chunk.startSeconds,
+						segmentEndSeconds: chunk.endSeconds,
+						segmentDurationSeconds: chunkDurationSeconds,
+						segmentRangeText: formatSegmentTimeRange(chunk),
+						completedSegments: completedSegmentsSnapshot.length
+					});
+					input.diagnostics?.event("progress", "google-transcribe-segment-started", {
+						model: selectedModel,
+						endpoint,
+						segmentIndex: chunk.index,
+						totalSegments: chunk.total,
+						startSeconds: chunk.startSeconds,
+						endSeconds: chunk.endSeconds,
+						audioBytes: chunk.audioBuffer.byteLength
+					});
+					const parsed = await this.sendGenerateContentRequestWith503Retry({
+						selectedModel,
+						endpoint,
+						apiKey,
+						audioBuffer: chunk.audioBuffer,
+						mimeType: chunk.mimeType,
+						language,
+						input,
+						assertCurrent,
+						retryConsentGranted,
+						maxRequestJsonBytes,
+						audioDurationSeconds,
+						segmentOffsetSeconds: chunk.startSeconds,
+						segmentDurationSeconds: chunkDurationSeconds,
+						segmentRange: {
+							index: chunk.index,
+							total: chunk.total,
 							startSeconds: chunk.startSeconds,
-							endSeconds: chunk.endSeconds,
-							audioBytes: chunk.audioBuffer.byteLength
-						});
-						const parsed = await this.sendGenerateContentRequest({
-							apiKey,
-							audioBuffer: chunk.audioBuffer,
-							mimeType: chunk.mimeType,
-							language,
-							input,
-							assertCurrent,
-							segmentOffsetSeconds: chunk.startSeconds,
-							segmentDurationSeconds: chunkDurationSeconds
-						});
-						for (const warning of parsed.qualityWarnings) {
-							collectedWarnings.add(warning);
-						}
-						return {
-							text: parsed.text,
-							traceId: parsed.traceId,
-							utterances: parsed.utterances,
-							raw: undefined
-						};
-					} catch (error) {
-						if (error instanceof TranscriptionError) {
-							if (
-								error.code === "cancelled" ||
-								error.code === "source_changed" ||
-								error.code === "local_configuration_changed"
-							) {
-								throw error;
-							}
-							throw new TranscriptionError(
-								error.code,
-								`分段 ${chunk.index}/${chunk.total}（${formatSegmentTimeRange(chunk)}）转写失败：${error.message}`,
-								error.traceId,
-								error.httpStatus,
-								error.stopBatch ? { stopBatch: true } : undefined
-							);
-						}
-						throw error;
+							endSeconds: chunk.endSeconds
+						},
+						completedSegmentsSnapshot: [...completedSegmentsSnapshot]
+					});
+					for (const warning of parsed.qualityWarnings) {
+						collectedWarnings.add(warning);
 					}
+					return {
+						text: parsed.text,
+						traceId: parsed.traceId,
+						utterances: parsed.utterances,
+						raw: undefined
+					};
 				}
 			});
 		} finally {
 			releaseAllChunks();
 		}
 
-		await assertCurrent();
+		const normalizedFinalSegments: TranscriptionSegment[] = pipelineResult.segments.map((segment, index) => ({
+			...segment,
+			index: index + 1,
+			total: pipelineResult.segments.length
+		}));
+		await assertCurrent({
+			totalSegments: normalizedFinalSegments.length,
+			completedSegments: normalizedFinalSegments.length
+		});
 		// 多段结果严禁把各段 utterances 扁平化到顶层，确保按段重置匿名发言人编号。
 		return {
 			text: pipelineResult.text,
 			provider: this.id,
-			model: GOOGLE_TRANSCRIBE_MODEL,
+			model: selectedModel,
 			traceId: pipelineResult.traceId,
-			segments: pipelineResult.segments,
+			segments: normalizedFinalSegments,
 			...(collectedWarnings.size > 0 ? { qualityWarnings: Array.from(collectedWarnings) } : {}),
 			configurationFingerprint: input.configurationFingerprint
 		};
@@ -340,7 +523,9 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 
 	private async decodeAndEnforceWavChunks(
 		audioBuffer: ArrayBuffer,
-		language: ReturnType<typeof resolveGoogleTranscribeLanguage>
+		language: ReturnType<typeof resolveGoogleTranscribeLanguage>,
+		localChunkMaxJsonBytes: number,
+		errorDetails: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>
 	): Promise<WavAudioSegment[]> {
 		let rawChunks: WavAudioSegment[];
 		try {
@@ -349,175 +534,438 @@ export class GeminiTranscribeProvider implements TranscriptionProvider {
 				minSegmentSeconds: GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS
 			});
 		} catch {
-			throw createControlledGoogleError("audio_decode_error");
+			throw createControlledGoogleError(
+				"audio_decode_error",
+				undefined,
+				undefined,
+				false,
+				createGoogleErrorDetails("audio_decode_error", errorDetails)
+			);
 		}
 
 		return enforceGeminiChunkLimits(rawChunks, {
 			language,
-			maxSegmentSeconds: GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
-			maxRequestJsonBytes: this.maxRequestJsonBytes
+			maxSegmentSeconds: this.localChunkMaxSegmentSeconds,
+			maxRequestJsonBytes: localChunkMaxJsonBytes,
+			errorDetails
 		});
 	}
 
-	private async sendGenerateContentRequest(params: {
+	private async sendGenerateContentRequestWith503Retry(params: {
+		selectedModel: GoogleTranscribeModelId;
+		endpoint: string;
 		apiKey: string;
 		audioBuffer: ArrayBuffer;
 		mimeType: string;
 		language: ReturnType<typeof resolveGoogleTranscribeLanguage>;
 		input: TranscriptionInput;
-		assertCurrent: () => Promise<void>;
+		assertCurrent: GeminiCurrentGate;
+		retryConsentGranted: boolean;
+		maxRequestJsonBytes: number;
+		audioDurationSeconds?: number;
 		segmentOffsetSeconds: number;
 		segmentDurationSeconds: number;
+		segmentRange: TranscriptionSegmentRange;
+		completedSegmentsSnapshot: TranscriptionSegment[];
 	}): Promise<GeminiParsedSegmentResult> {
 		const {
+			selectedModel,
+			endpoint,
 			apiKey,
 			audioBuffer,
 			mimeType,
 			language,
 			input,
 			assertCurrent,
-			segmentOffsetSeconds,
-			segmentDurationSeconds
-		} = params;
-
-		// 请求前强制执行门禁校验。
-		await assertCurrent();
-
-		const built = buildGeminiGenerateContentRequest({
-			apiKey,
-			audioBuffer,
-			mimeType,
-			language,
-			maxRequestJsonBytes: this.maxRequestJsonBytes
-		});
-
-		const startedAt = Date.now();
-		input.diagnostics?.event("request", "google-transcribe-request-started", {
-			endpoint: GOOGLE_TRANSCRIBE_ENDPOINT,
-			model: GOOGLE_TRANSCRIBE_MODEL,
-			language,
-			mimeType,
-			audioBytes: audioBuffer.byteLength,
-			requestJsonBytes: built.bodyBytes
-		});
-
-		let response: RequestUrlResponse;
-		try {
-			response = await raceGeminiRequestWithTimeoutAndAbort(
-				() =>
-					requestUrl({
-						url: built.url,
-						method: "POST",
-						throw: false,
-						headers: built.headers,
-						body: built.body
-					}),
-				{
-					timeoutMs: this.requestTimeoutMs,
-					signal: input.signal
-				}
-			);
-		} catch (error) {
-			const failure =
-				error instanceof TranscriptionError
-					? error
-					: input.signal?.aborted
-						? createGoogleCancelledError()
-						: createGoogleNetworkError();
-			input.diagnostics?.event("result", "google-transcribe-request-failed", {
-				code: failure.code,
-				stopBatch: failure.stopBatch === true,
-				durationMs: Date.now() - startedAt
-			});
-			throw failure;
-		}
-
-		// 响应到达后、任何解析/写回/进度更新前再次强制执行门禁校验，并立即忽略已取消/失效的迟到响应。
-		await assertCurrent();
-
-		let parsedJson: unknown;
-		let jsonParseFailed = false;
-		try {
-			parsedJson = response.json;
-		} catch {
-			jsonParseFailed = true;
-		}
-
-		const traceId = readGoogleResponseTraceId(response.headers, parsedJson, apiKey);
-		input.diagnostics?.event("request", "google-transcribe-request-finished", {
-			status: response.status,
-			traceId,
-			durationMs: Date.now() - startedAt
-		});
-
-		if (response.status < 200 || response.status >= 300) {
-			const rawText = typeof response.text === "string" ? response.text : "";
-			const failure = classifyGoogleTranscribeHttpError(response.status, parsedJson, rawText, traceId);
-			input.diagnostics?.event("result", "google-transcribe-request-failed", {
-				code: failure.code,
-				httpStatus: response.status,
-				stopBatch: failure.stopBatch === true,
-				traceId
-			});
-			throw failure;
-		}
-
-		if (jsonParseFailed) {
-			throw createControlledGoogleError("invalid_response", traceId, response.status);
-		}
-
-		return parseGeminiGenerateContentResponse(parsedJson, {
+			retryConsentGranted,
+			maxRequestJsonBytes,
+			audioDurationSeconds,
 			segmentOffsetSeconds,
 			segmentDurationSeconds,
-			traceId,
-			apiKey
+			segmentRange,
+			completedSegmentsSnapshot
+		} = params;
+
+		const completedCount = completedSegmentsSnapshot.length;
+		const segmentRangeText = formatSegmentTimeRange(segmentRange);
+		const maxAllowedRetries = retryConsentGranted ? GOOGLE_TRANSCRIBE_503_MAX_RETRIES : 0;
+
+		const makeContextDetails = (
+			retryAttempts: number,
+			extra: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> = {}
+		): Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> => ({
+			model: selectedModel,
+			...(audioDurationSeconds !== undefined ? { audioDurationSeconds } : {}),
+			segmentDurationSeconds,
+			segmentStartSeconds: segmentRange.startSeconds,
+			segmentEndSeconds: segmentRange.endSeconds,
+			segmentRangeText,
+			segmentIndex: segmentRange.index,
+			totalSegments: segmentRange.total,
+			completedSegments: completedCount,
+			retryAttempts,
+			maxRetryAttempts: GOOGLE_TRANSCRIBE_503_MAX_RETRIES,
+			retryConsentGranted,
+			...extra
 		});
+
+		for (let retryAttempt = 0; retryAttempt <= maxAllowedRetries; retryAttempt += 1) {
+			const attemptDetails = makeContextDetails(retryAttempt);
+			// 每次请求（首发及每次重试）发前均强制执行门禁校验。
+			await assertCurrent(attemptDetails);
+
+			const built = buildGeminiGenerateContentRequest({
+				model: selectedModel,
+				apiKey,
+				audioBuffer,
+				mimeType,
+				language,
+				maxRequestJsonBytes,
+				errorDetails: attemptDetails
+			});
+
+			const startedAt = this.now();
+			input.diagnostics?.event("request", "google-transcribe-request-started", {
+				endpoint: built.url,
+				model: built.model,
+				language,
+				mimeType,
+				audioBytes: audioBuffer.byteLength,
+				requestJsonBytes: built.bodyBytes,
+				segmentIndex: segmentRange.index,
+				totalSegments: segmentRange.total,
+				retryAttempt
+			});
+
+			let response: RequestUrlResponse;
+			try {
+				response = await raceGeminiRequestWithTimeoutAndAbort(
+					() =>
+						requestUrl({
+							url: built.url,
+							method: "POST",
+							throw: false,
+							headers: built.headers,
+							body: built.body
+						}),
+					{
+						timeoutMs: this.requestTimeoutMs,
+						signal: input.signal,
+						errorDetails: attemptDetails
+					}
+				);
+			} catch (error) {
+				const failure =
+					error instanceof TranscriptionError
+						? error
+						: input.signal?.aborted
+							? createGoogleCancelledError(attemptDetails)
+							: createGoogleNetworkError(attemptDetails);
+				input.diagnostics?.event("result", "google-transcribe-request-failed", {
+					model: selectedModel,
+					code: failure.code,
+					failureKind: failure.googleDetails?.failureKind,
+					stopBatch: failure.stopBatch === true,
+					retryAttempt,
+					durationMs: Math.max(0, this.now() - startedAt)
+				});
+				// 非确定性超时、网络中断或取消绝不自动重试。
+				throw failure;
+			}
+
+			// 响应到达后、任何解析/重试决策/写回前再次强制执行门禁校验，并立即忽略已取消/失效的迟到响应。
+			await assertCurrent(attemptDetails);
+
+			let parsedJson: unknown;
+			let jsonParseFailed = false;
+			try {
+				parsedJson = response.json;
+			} catch {
+				jsonParseFailed = true;
+			}
+
+			const traceId = readGoogleResponseTraceId(response.headers, parsedJson, apiKey);
+			input.diagnostics?.event("request", "google-transcribe-request-finished", {
+				model: selectedModel,
+				endpoint,
+				status: response.status,
+				traceId,
+				retryAttempt,
+				durationMs: Math.max(0, this.now() - startedAt)
+			});
+
+			if (response.status < 200 || response.status >= 300) {
+				const rawText = typeof response.text === "string" ? response.text : "";
+				const retryAfter = parseRetryAfterHeader(response.headers, this.now());
+				const baseHttpDetails = makeContextDetails(retryAttempt, {
+					...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter.seconds, suggestedWaitSeconds: retryAfter.seconds } : {})
+				});
+				const failure = classifyGoogleTranscribeHttpError(
+					response.status,
+					parsedJson,
+					rawText,
+					traceId,
+					baseHttpDetails
+				);
+
+				if (retryConsentGranted && isRetryableGemini503Failure(response.status, failure)) {
+					if (retryAttempt < maxAllowedRetries) {
+						const computed = computeGemini503RetryDelay({
+							attemptIndex: retryAttempt,
+							baseDelaysMs: this.retry503BaseDelaysMs,
+							retryAfterMs: retryAfter?.delayMs,
+							maxWaitMs: this.max503RetryWaitMs,
+							random: this.random
+						});
+
+						if (computed.shouldAbortDueToLongWait) {
+							const longWaitError = createControlledGoogleError(
+								"api_error",
+								traceId,
+								503,
+								false,
+								createGoogleErrorDetails(
+									"http_503",
+									makeContextDetails(retryAttempt, {
+										httpStatus: 503,
+										retryAfterSeconds: retryAfter?.seconds ?? computed.suggestedWaitSeconds,
+										retryWaitExceeded: true,
+										suggestedWaitSeconds: computed.suggestedWaitSeconds
+									})
+								)
+							);
+							input.diagnostics?.event("result", "google-transcribe-request-failed", {
+								model: selectedModel,
+								code: longWaitError.code,
+								failureKind: "http_503",
+								httpStatus: 503,
+								retryAttempt,
+								retryWaitExceeded: true,
+								suggestedWaitSeconds: computed.suggestedWaitSeconds,
+								traceId
+							});
+							throw longWaitError;
+						}
+
+						input.diagnostics?.event("lifecycle", "google-transcribe-503-retry-scheduled", {
+							model: selectedModel,
+							segmentIndex: segmentRange.index,
+							totalSegments: segmentRange.total,
+							attempt: retryAttempt + 1,
+							maxAttempts: GOOGLE_TRANSCRIBE_503_MAX_RETRIES,
+							delayMs: computed.delayMs,
+							...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter.seconds } : {}),
+							traceId
+						});
+
+						await input.onProgress?.({
+							type: "segment-retrying",
+							segment: { ...segmentRange },
+							attempt: retryAttempt + 1,
+							maxAttempts: GOOGLE_TRANSCRIBE_503_MAX_RETRIES,
+							delayMs: computed.delayMs,
+							httpStatus: 503,
+							...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter.seconds } : {}),
+							segments: [...completedSegmentsSnapshot]
+						});
+
+						await waitForGeminiBackoff(
+							computed.delayMs,
+							input.signal,
+							this.customSleep,
+							makeContextDetails(retryAttempt)
+						);
+						continue;
+					}
+				}
+
+				input.diagnostics?.event("result", "google-transcribe-request-failed", {
+					model: selectedModel,
+					code: failure.code,
+					failureKind: failure.googleDetails?.failureKind,
+					httpStatus: response.status,
+					stopBatch: failure.stopBatch === true,
+					retryAttempt,
+					...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter.seconds } : {}),
+					traceId
+				});
+				throw failure;
+			}
+
+			if (jsonParseFailed) {
+				throw createControlledGoogleError(
+					"invalid_response",
+					traceId,
+					response.status,
+					false,
+					createGoogleErrorDetails("invalid_response", makeContextDetails(retryAttempt, { httpStatus: response.status }))
+				);
+			}
+
+			return parseGeminiGenerateContentResponse(parsedJson, {
+				segmentOffsetSeconds,
+				segmentDurationSeconds,
+				traceId,
+				apiKey,
+				errorDetails: makeContextDetails(retryAttempt)
+			});
+		}
+
+		// 理论上循环总在 return 或 throw 结束；兜底返回受控 503 错误。
+		throw createControlledGoogleError(
+			"api_error",
+			undefined,
+			503,
+			false,
+			createGoogleErrorDetails("http_503", makeContextDetails(maxAllowedRetries, { httpStatus: 503 }))
+		);
 	}
 }
 
-function createGeminiCurrentGate(input: TranscriptionInput): () => Promise<void> {
+type GeminiCurrentGate = (
+	overrides?: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>
+) => Promise<void>;
+
+function createGeminiCurrentGate(
+	input: TranscriptionInput,
+	getDetailsContext: () => Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>
+): GeminiCurrentGate {
 	if (typeof input.assertGeminiCurrent !== "function") {
-		throw createControlledGoogleError("api_error");
+		throw createControlledGoogleError(
+			"api_error",
+			undefined,
+			undefined,
+			false,
+			createGoogleErrorDetails("http_other", getDetailsContext())
+		);
 	}
 	const assertGeminiCurrent = input.assertGeminiCurrent;
-	return async () => {
+	return async (overrides?: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>) => {
+		const mergedContext = (): Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">> => ({
+			...getDetailsContext(),
+			...overrides
+		});
 		if (input.signal?.aborted) {
-			throw createGoogleCancelledError();
+			throw createGoogleCancelledError(mergedContext());
 		}
 		try {
 			await assertGeminiCurrent();
 		} catch (error) {
 			if (error instanceof TranscriptionError) {
-				throw error;
+				const context = mergedContext();
+				const failureKind =
+					error.googleDetails?.failureKind ??
+					inferGoogleFailureKindFromCode(error.code, error.httpStatus);
+				const enrichedDetails = createGoogleErrorDetails(failureKind, {
+					...context,
+					...(error.googleDetails ?? {})
+				});
+				throw createControlledGoogleError(
+					error.code,
+					error.traceId,
+					error.httpStatus,
+					error.stopBatch,
+					enrichedDetails
+				);
 			}
 			if (input.signal?.aborted) {
-				throw createGoogleCancelledError();
+				throw createGoogleCancelledError(mergedContext());
 			}
-			throw createControlledGoogleError("source_changed");
+			throw createControlledGoogleError(
+				"source_changed",
+				undefined,
+				undefined,
+				false,
+				createGoogleErrorDetails("source_changed", mergedContext())
+			);
 		}
 		if (input.signal?.aborted) {
-			throw createGoogleCancelledError();
+			throw createGoogleCancelledError(mergedContext());
 		}
 	};
 }
 
+function waitForGeminiBackoff(
+	delayMs: number,
+	signal: AbortSignal | undefined,
+	customSleep: ((delayMs: number, signal?: AbortSignal) => Promise<void>) | undefined,
+	errorDetails: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>
+): Promise<void> {
+	if (signal?.aborted) {
+		return Promise.reject(createGoogleCancelledError(errorDetails));
+	}
+	if (!Number.isFinite(delayMs) || delayMs <= 0) {
+		return Promise.resolve();
+	}
+
+	return new Promise<void>((resolve, reject) => {
+		let settled = false;
+		let timeoutId: number | undefined;
+		const onAbort = (): void => finish(() => reject(createGoogleCancelledError(errorDetails)));
+		const cleanup = (): void => {
+			if (timeoutId !== undefined) {
+				window.clearTimeout(timeoutId);
+				timeoutId = undefined;
+			}
+			signal?.removeEventListener("abort", onAbort);
+		};
+		const finish = (settle: () => void): void => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			cleanup();
+			settle();
+		};
+
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) {
+			onAbort();
+			return;
+		}
+
+		if (customSleep) {
+			let sleepPromise: Promise<void>;
+			try {
+				sleepPromise = customSleep(delayMs, signal);
+			} catch {
+				finish(() => reject(createGoogleCancelledError(errorDetails)));
+				return;
+			}
+			sleepPromise.then(
+				() => finish(() => resolve()),
+				() => finish(() => reject(createGoogleCancelledError(errorDetails)))
+			);
+			return;
+		}
+
+		timeoutId = window.setTimeout(() => {
+			finish(() => resolve());
+		}, delayMs);
+	});
+}
+
 function raceGeminiRequestWithTimeoutAndAbort<T>(
 	createRequest: () => Promise<T>,
-	options: { timeoutMs: number; signal?: AbortSignal }
+	options: {
+		timeoutMs: number;
+		signal?: AbortSignal;
+		errorDetails: Partial<Omit<GoogleTranscribeErrorDetails, "failureKind">>;
+	}
 ): Promise<T> {
 	if (options.signal?.aborted) {
-		return Promise.reject(createGoogleCancelledError());
+		return Promise.reject(createGoogleCancelledError(options.errorDetails));
 	}
 	if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
-		return Promise.reject(createGoogleTimeoutError());
+		return Promise.reject(createGoogleTimeoutError(options.errorDetails));
 	}
 
 	const toError = (error: unknown): Error =>
-		error instanceof Error ? error : createGoogleNetworkError();
+		error instanceof Error ? error : createGoogleNetworkError(options.errorDetails);
 
 	return new Promise<T>((resolve, reject) => {
 		let settled = false;
-		const onAbort = (): void => finish(() => reject(createGoogleCancelledError()));
+		const onAbort = (): void => finish(() => reject(createGoogleCancelledError(options.errorDetails)));
 		const cleanup = (): void => {
 			window.clearTimeout(timeoutId);
 			options.signal?.removeEventListener("abort", onAbort);
@@ -532,7 +980,7 @@ function raceGeminiRequestWithTimeoutAndAbort<T>(
 		};
 
 		const timeoutId = window.setTimeout(() => {
-			finish(() => reject(createGoogleTimeoutError()));
+			finish(() => reject(createGoogleTimeoutError(options.errorDetails)));
 		}, options.timeoutMs);
 
 		options.signal?.addEventListener("abort", onAbort, { once: true });

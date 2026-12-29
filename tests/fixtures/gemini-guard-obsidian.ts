@@ -24,6 +24,7 @@ export function resetGuardRuntime(): void {
 	requests.length = 0;
 	responses.length = 0;
 	notices.length = 0;
+	openedModals.length = 0;
 }
 
 export function queueResponse(response: MockRequestResponse): void {
@@ -105,28 +106,174 @@ export class ItemView {
 	constructor(public leaf: unknown) {}
 }
 
+export class MockDomElement {
+	tagName: string;
+	className = "";
+	textContent = "";
+	type = "";
+	value = "";
+	checked = false;
+	disabled = false;
+	hidden = false;
+	id = "";
+	dataset: Record<string, string> = {};
+	attributes = new Map<string, string>();
+	children: MockDomElement[] = [];
+	listeners = new Map<string, Array<(event?: unknown) => void>>();
+
+	constructor(tagName = "div") {
+		this.tagName = tagName.toLowerCase();
+	}
+
+	empty(): void {
+		this.children = [];
+		this.textContent = "";
+	}
+
+	addClass(cls: string): void {
+		for (const token of cls.split(/\s+/).filter(Boolean)) {
+			const parts = this.className.split(/\s+/).filter(Boolean);
+			if (!parts.includes(token)) {
+				parts.push(token);
+				this.className = parts.join(" ");
+			}
+		}
+	}
+
+	removeClass(cls: string): void {
+		const targets = new Set(cls.split(/\s+/).filter(Boolean));
+		this.className = this.className
+			.split(/\s+/)
+			.filter((token) => token && !targets.has(token))
+			.join(" ");
+	}
+
+	setText(text: string): void {
+		this.textContent = text;
+	}
+
+	setAttribute(name: string, value: string): void {
+		this.attributes.set(name, value);
+		if (name === "id") this.id = value;
+		if (name === "type") this.type = value;
+	}
+
+	getAttribute(name: string): string | null {
+		return this.attributes.get(name) ?? null;
+	}
+
+	removeAttribute(name: string): void {
+		this.attributes.delete(name);
+	}
+
+	appendText(text: string): void {
+		this.textContent += text;
+	}
+
+	addEventListener(event: string, listener: (event?: unknown) => void): void {
+		const list = this.listeners.get(event) ?? [];
+		list.push(listener);
+		this.listeners.set(event, list);
+	}
+
+	click(): void {
+		if (this.tagName === "input" && this.type === "checkbox") {
+			this.checked = !this.checked;
+			for (const listener of this.listeners.get("change") ?? []) {
+				listener({ target: this });
+			}
+		}
+		for (const listener of this.listeners.get("click") ?? []) {
+			listener({ target: this, preventDefault() {} });
+		}
+	}
+
+	createEl(
+		tag: string,
+		options?: string | { cls?: string; text?: string; type?: string; attr?: Record<string, string> }
+	): MockDomElement {
+		const el = new MockDomElement(tag);
+		if (typeof options === "string") {
+			el.addClass(options);
+		} else if (options) {
+			if (options.cls) el.addClass(options.cls);
+			if (options.text !== undefined) el.textContent = options.text;
+			if (options.type) el.type = options.type;
+			if (options.attr) {
+				for (const [k, v] of Object.entries(options.attr)) {
+					el.setAttribute(k, v);
+				}
+			}
+		}
+		this.children.push(el);
+		return el;
+	}
+
+	createDiv(options?: string | { cls?: string; text?: string; attr?: Record<string, string> }): MockDomElement {
+		return this.createEl("div", options);
+	}
+
+	createSpan(options?: string | { cls?: string; text?: string; attr?: Record<string, string> }): MockDomElement {
+		return this.createEl("span", options);
+	}
+
+	findAll(predicate: (el: MockDomElement) => boolean): MockDomElement[] {
+		const result: MockDomElement[] = [];
+		const walk = (node: MockDomElement) => {
+			if (predicate(node)) result.push(node);
+			for (const child of node.children) walk(child);
+		};
+		walk(this);
+		return result;
+	}
+
+	findFirst(predicate: (el: MockDomElement) => boolean): MockDomElement | undefined {
+		return this.findAll(predicate)[0];
+	}
+
+	getAllText(): string {
+		const parts: string[] = [];
+		const walk = (node: MockDomElement) => {
+			if (node.textContent) parts.push(node.textContent);
+			for (const child of node.children) walk(child);
+		};
+		walk(this);
+		return parts.join("\n");
+	}
+}
+
+export const openedModals: Modal[] = [];
+
 export class Modal {
-	contentEl = { empty() {}, addClass() {} };
-	titleEl = { setText() {}, addClass() {} };
-	modalEl = { addClass() {} };
-	onOpen?: () => void;
-	onClose?: () => void;
+	contentEl = new MockDomElement("div");
+	titleEl = new MockDomElement("div");
+	modalEl = new MockDomElement("div");
 
 	constructor(public app: unknown) {}
 
-	setTitle(_title: string): void {}
+	setTitle(title: string): void {
+		this.titleEl.setText(title);
+	}
+	onOpen(): void {}
+	onClose(): void {}
 	open(): void {
-		this.onOpen?.();
+		openedModals.push(this);
+		this.onOpen();
 	}
 	close(): void {
-		this.onClose?.();
+		this.onClose();
 	}
 }
 
 export class FuzzySuggestModal extends Modal {}
 
 export class Setting {
-	constructor(_containerEl?: unknown) {}
+	private containerEl?: MockDomElement;
+	constructor(containerEl?: unknown) {
+		if (containerEl instanceof MockDomElement) {
+			this.containerEl = containerEl;
+		}
+	}
 
 	setName(_name: string): this {
 		return this;
@@ -136,17 +283,27 @@ export class Setting {
 	}
 	addButton(
 		callback?: (button: {
-			setButtonText: () => unknown;
+			setButtonText: (text: string) => unknown;
 			setCta: () => unknown;
-			onClick: () => unknown;
-			buttonEl: { addClass: () => void };
+			onClick: (cb: () => void) => unknown;
+			buttonEl: MockDomElement;
 		}) => void
 	): this {
+		const buttonEl = this.containerEl ? this.containerEl.createEl("button") : new MockDomElement("button");
 		const button = {
-			setButtonText: () => button,
-			setCta: () => button,
-			onClick: () => button,
-			buttonEl: { addClass: () => {} }
+			setButtonText: (text: string) => {
+				buttonEl.setText(text);
+				return button;
+			},
+			setCta: () => {
+				buttonEl.addClass("mod-cta");
+				return button;
+			},
+			onClick: (cb: () => void) => {
+				buttonEl.addEventListener("click", cb);
+				return button;
+			},
+			buttonEl
 		};
 		callback?.(button);
 		return this;

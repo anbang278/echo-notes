@@ -5,6 +5,42 @@ import {
 	getOpenAIOfficialModelOption
 } from "../analysis/openai-model-catalog";
 import { SILICONFLOW_DEFAULT_TRANSCRIPTION_MODEL_ID } from "../providers/siliconflow-model-catalog";
+import {
+	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_MODEL_ID,
+	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_API_KEYS_URL,
+	GOOGLE_TRANSCRIBE_BASE_URL,
+	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL_ID,
+	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
+	GOOGLE_TRANSCRIBE_LANGUAGES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MAX_SPEAKERS,
+	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_MODEL_IDS,
+	GOOGLE_TRANSCRIBE_MODEL_OPTIONS,
+	GOOGLE_TRANSCRIBE_MODELS,
+	GOOGLE_TRANSCRIBE_PROJECTS_URL,
+	GOOGLE_TRANSCRIBE_PROVIDER_ID,
+	GOOGLE_TRANSCRIBE_RATE_LIMIT_URL,
+	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+	buildGoogleTranscribeApiPath,
+	buildGoogleTranscribeEndpoint,
+	formatGoogleTranscribeModelDisplayLabel,
+	getGoogleTranscribeModelOption,
+	isGoogleTranscribeModel,
+	isGoogleTranscribeModelId,
+	normalizeGoogleTranscribeModel,
+	type GoogleTranscribeLanguage,
+	type GoogleTranscribeModelId,
+	type GoogleTranscribeModelOption
+} from "../providers/gemini-model-catalog";
 import { normalizeSiliconFlowUpgradeNoticeDismissed } from "../providers/siliconflow-model-upgrade-policy";
 import { MEETINGSENSE_MODEL, normalizeMeetingSenseBaseUrl } from "../security/meetingsense-endpoint";
 import {
@@ -33,7 +69,7 @@ export type OfflineTranscriptionProviderId =
 	| "local-openai-compatible"
 	| "meetingsense";
 
-export type GoogleTranscribeLanguage = "auto" | "zh" | "en";
+export type { GoogleTranscribeLanguage, GoogleTranscribeModelId, GoogleTranscribeModelOption };
 
 export type AnalysisProviderId =
 	| "siliconflow"
@@ -156,20 +192,39 @@ export const MOSI_TRANSCRIPTION_MODEL = "moss-transcribe-diarize";
 export const MOSI_TRANSCRIPTION_VERSION = "moss-transcribe-diarize-20260325";
 export const MOSI_PLAIN_TRANSCRIPTION_MODEL = "moss-transcribe";
 export const MOSI_PLAIN_TRANSCRIPTION_VERSION = "moss-transcribe-v1";
-export const GOOGLE_TRANSCRIBE_PROVIDER_ID = "google-transcribe" as const;
-export const GOOGLE_TRANSCRIBE_DISPLAY_NAME = "Google Gemini Transcribe 1";
-export const GOOGLE_TRANSCRIBE_BASE_URL = "https://generativelanguage.googleapis.com";
-export const GOOGLE_TRANSCRIBE_MODEL = "gemini-transcribe-1";
-export const GOOGLE_TRANSCRIBE_LANGUAGES = ["auto", "zh", "en"] as const satisfies readonly GoogleTranscribeLanguage[];
-export const GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS = 15 * 60;
-export const GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS = 14 * 60;
-export const GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS = 30;
-/** Google 内联请求体硬限 100 MB（十进制 100,000,000 字节，含 Base64 与 JSON 包装）。 */
-export const GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES = 100_000_000;
-export const GOOGLE_TRANSCRIBE_MAX_SPEAKERS = 8;
-export const GOOGLE_TRANSCRIBE_API_KEYS_URL = "https://aistudio.google.com/api-keys";
-export const GOOGLE_TRANSCRIBE_PROJECTS_URL = "https://aistudio.google.com/projects";
-export const GOOGLE_TRANSCRIBE_RATE_LIMIT_URL = "https://aistudio.google.com/rate-limit";
+export {
+	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_MODEL_ID,
+	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_API_KEYS_URL,
+	GOOGLE_TRANSCRIBE_BASE_URL,
+	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL_ID,
+	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
+	GOOGLE_TRANSCRIBE_LANGUAGES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MAX_SPEAKERS,
+	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_MODEL_IDS,
+	GOOGLE_TRANSCRIBE_MODEL_OPTIONS,
+	GOOGLE_TRANSCRIBE_MODELS,
+	GOOGLE_TRANSCRIBE_PROJECTS_URL,
+	GOOGLE_TRANSCRIBE_PROVIDER_ID,
+	GOOGLE_TRANSCRIBE_RATE_LIMIT_URL,
+	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS,
+	buildGoogleTranscribeApiPath,
+	buildGoogleTranscribeEndpoint,
+	formatGoogleTranscribeModelDisplayLabel,
+	getGoogleTranscribeModelOption,
+	isGoogleTranscribeModel,
+	isGoogleTranscribeModelId,
+	normalizeGoogleTranscribeModel
+};
 export const ALIYUN_FILETRANS_MODEL = "qwen-audio-3.1-asr-flash-filetrans";
 export const ALIYUN_FILETRANS_V30_MODEL = "qwen-audio-3.0-asr-flash-filetrans";
 export const ALIYUN_LEGACY_ASR_MODEL = "qwen3-asr-flash";
@@ -1744,7 +1799,7 @@ function normalizeOfflineProviderConfig<Provider extends OfflineTranscriptionPro
 		return {
 			provider,
 			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
-			model: GOOGLE_TRANSCRIBE_MODEL,
+			model: normalizeGoogleTranscribeModel(raw.model),
 			language: normalizeGoogleTranscribeLanguage(typeof raw.language === "string" ? raw.language : "")
 		};
 	}

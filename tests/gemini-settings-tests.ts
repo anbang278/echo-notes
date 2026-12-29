@@ -3,15 +3,26 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
 	DEFAULT_SETTINGS,
+	GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_35_MODEL_ID,
+	GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_API_KEYS_URL,
 	GOOGLE_TRANSCRIBE_BASE_URL,
+	GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
+	GOOGLE_TRANSCRIBE_DEFAULT_MODEL_ID,
 	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
 	GOOGLE_TRANSCRIBE_LANGUAGES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES,
+	GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES,
 	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MAX_SPEAKERS,
 	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS,
 	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_MODEL_IDS,
+	GOOGLE_TRANSCRIBE_MODEL_OPTIONS,
+	GOOGLE_TRANSCRIBE_MODELS,
 	GOOGLE_TRANSCRIBE_PROJECTS_URL,
 	GOOGLE_TRANSCRIBE_PROVIDER_ID,
 	GOOGLE_TRANSCRIBE_RATE_LIMIT_URL,
@@ -21,9 +32,15 @@ import {
 	PROVIDER_DEFAULTS,
 	PROVIDER_LABELS,
 	REMOVED_ANALYSIS_PROVIDER_IDS,
+	buildGoogleTranscribeApiPath,
+	buildGoogleTranscribeEndpoint,
+	formatGoogleTranscribeModelDisplayLabel,
+	getGoogleTranscribeModelOption,
 	getOfflineTranscriptionProviderDefaults,
 	getTranscriptionProviderOption,
 	isAnalysisProviderId,
+	isGoogleTranscribeModel,
+	isGoogleTranscribeModelId,
 	isGoogleTranscribeProviderId,
 	isMemoryProviderId,
 	isOfflineTranscriptionProviderId,
@@ -31,6 +48,7 @@ import {
 	isRemovedAnalysisProviderId,
 	normalizeEchoNotesSettings,
 	normalizeGoogleTranscribeLanguage,
+	normalizeGoogleTranscribeModel,
 	normalizeTranscriptionLanguageForProvider,
 	switchOfflineTranscriptionProvider,
 	type TranscriptionConfig
@@ -39,14 +57,17 @@ import {
 	getProviderCapabilitySummary,
 	getTranscriptionProviderCapability
 } from "../src/providers/provider-capabilities";
-import {
-	GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES as PROTOCOL_MAX_REQUEST_JSON_BYTES,
-	GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS as PROTOCOL_MAX_SEGMENT_SECONDS,
-	GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS as PROTOCOL_MIN_SEGMENT_SECONDS,
-	GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS as PROTOCOL_SOFT_TARGET_SEGMENT_SECONDS
-} from "../src/providers/gemini-transcribe-protocol";
-import { resolveProviderTranscriptionPolicy } from "../src/providers/transcription-policy";
 import { diagnoseTranscriptionProviderSettings } from "../src/providers/provider-diagnostics";
+import { GoogleModelSwitchController } from "../src/settings/google-model-switch";
+import {
+	formatGoogleTranscribeControlledErrorMessage,
+	isControlledGoogleTranscribeErrorMessage,
+	sanitizeGoogleTranscribeErrorDetails
+} from "../src/providers/transcription-provider";
+import {
+	buildTranscriptionUploadPreview,
+	getTranscriptionUploadConfirmCopy
+} from "../src/security/upload-preview";
 import {
 	getAnalysisApiKeySecretId,
 	getMemoryApiKeySecretId,
@@ -59,20 +80,33 @@ import {
 const expectedDefaultConfig = {
 	provider: "google-transcribe",
 	baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
-	model: GOOGLE_TRANSCRIBE_MODEL,
+	model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
 	language: "auto"
 } as const;
 
-test("Google Gemini Transcribe 1 registers as an optional offline provider without changing defaults or analysis IDs", () => {
+test("Google AI Studio registers as a single optional offline provider with two whitelisted models and unchanged defaults", () => {
 	assert.equal(GOOGLE_TRANSCRIBE_PROVIDER_ID, "google-transcribe");
-	assert.equal(GOOGLE_TRANSCRIBE_DISPLAY_NAME, "Google Gemini Transcribe 1");
+	assert.equal(GOOGLE_TRANSCRIBE_DISPLAY_NAME, "Google AI Studio");
 	assert.equal(GOOGLE_TRANSCRIBE_BASE_URL, "https://generativelanguage.googleapis.com");
+	assert.equal(GOOGLE_TRANSCRIBE_DEFAULT_MODEL, "gemini-transcribe-1");
+	assert.equal(GOOGLE_TRANSCRIBE_DEFAULT_MODEL_ID, "gemini-transcribe-1");
 	assert.equal(GOOGLE_TRANSCRIBE_MODEL, "gemini-transcribe-1");
+	assert.equal(GOOGLE_TRANSCRIBE_35_MODEL_ID, "gemini-3.5-transcribe");
+	assert.deepEqual(GOOGLE_TRANSCRIBE_MODELS, ["gemini-transcribe-1", "gemini-3.5-transcribe"]);
+	assert.deepEqual(GOOGLE_TRANSCRIBE_MODEL_IDS, ["gemini-transcribe-1", "gemini-3.5-transcribe"]);
+	assert.equal(GOOGLE_TRANSCRIBE_MODEL_OPTIONS.length, 2);
 	assert.deepEqual(GOOGLE_TRANSCRIBE_LANGUAGES, ["auto", "zh", "en"]);
-	assert.equal(GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES, 100_000_000);
+
+	// 严格区分官方单次上限（Transcribe 1: 15 分钟 / 3.5 文件模式: 30 分钟）与插件统一保守直传及本地切段策略。
+	assert.equal(GOOGLE_TRANSCRIBE_1_OFFICIAL_MAX_SEGMENT_SECONDS, 900);
+	assert.equal(GOOGLE_TRANSCRIBE_35_OFFICIAL_MAX_SEGMENT_SECONDS, 1800);
+	assert.equal(GOOGLE_TRANSCRIBE_CONSERVATIVE_DIRECT_MAX_SEGMENT_SECONDS, 900);
 	assert.equal(GOOGLE_TRANSCRIBE_MAX_SEGMENT_SECONDS, 900);
-	assert.equal(GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS, 840);
+	assert.equal(GOOGLE_TRANSCRIBE_SOFT_TARGET_SEGMENT_SECONDS, 300);
+	assert.equal(GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_SEGMENT_SECONDS, 360);
+	assert.equal(GOOGLE_TRANSCRIBE_LOCAL_CHUNK_MAX_REQUEST_JSON_BYTES, 16_000_000);
 	assert.equal(GOOGLE_TRANSCRIBE_MIN_SEGMENT_SECONDS, 30);
+	assert.equal(GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES, 100_000_000);
 	assert.equal(GOOGLE_TRANSCRIBE_MAX_SPEAKERS, 8);
 	assert.equal(GOOGLE_TRANSCRIBE_API_KEYS_URL, "https://aistudio.google.com/api-keys");
 	assert.equal(GOOGLE_TRANSCRIBE_PROJECTS_URL, "https://aistudio.google.com/projects");
@@ -91,9 +125,9 @@ test("Google Gemini Transcribe 1 registers as an optional offline provider witho
 		"lm-studio",
 		"local-openai-compatible"
 	]);
-	assert.equal(OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS["google-transcribe"], "Google Gemini Transcribe 1");
-	assert.equal(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS["google-transcribe"], "Google Gemini Transcribe 1");
-	assert.equal(PROVIDER_LABELS["google-transcribe"], "Google Gemini Transcribe 1");
+	assert.equal(OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS["google-transcribe"], "Google AI Studio");
+	assert.equal(OFFLINE_TRANSCRIPTION_PROVIDER_LABELS["google-transcribe"], "Google AI Studio");
+	assert.equal(PROVIDER_LABELS["google-transcribe"], "Google AI Studio");
 	assert.equal(getTranscriptionProviderOption("google-transcribe"), "google-transcribe");
 	assert.equal(isProviderId("google-transcribe"), true);
 	assert.equal(isOfflineTranscriptionProviderId("google-transcribe"), true);
@@ -104,13 +138,88 @@ test("Google Gemini Transcribe 1 registers as an optional offline provider witho
 
 	assert.deepEqual(PROVIDER_DEFAULTS["google-transcribe"], {
 		baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
-		model: GOOGLE_TRANSCRIBE_MODEL,
+		model: GOOGLE_TRANSCRIBE_DEFAULT_MODEL,
 		language: "auto"
 	});
 	assert.deepEqual(
 		{ provider: "google-transcribe", ...getOfflineTranscriptionProviderDefaults("google-transcribe") },
 		expectedDefaultConfig
 	);
+});
+
+test("Google model catalog enforces exact whitelist, SiliconFlow-aligned bilingual prefixes, concise copy, and endpoints", () => {
+	assert.equal(
+		formatGoogleTranscribeModelDisplayLabel("gemini-transcribe-1", "zh"),
+		"【有免费额度】Gemini Transcribe 1"
+	);
+	assert.equal(
+		formatGoogleTranscribeModelDisplayLabel("gemini-3.5-transcribe", "zh"),
+		"【有免费额度】Gemini 3.5 Transcribe"
+	);
+	assert.equal(
+		formatGoogleTranscribeModelDisplayLabel("gemini-transcribe-1", "en"),
+		"[Free tier] Gemini Transcribe 1"
+	);
+	assert.equal(
+		formatGoogleTranscribeModelDisplayLabel("gemini-3.5-transcribe", "en"),
+		"[Free tier] Gemini 3.5 Transcribe"
+	);
+
+	const v1Option = getGoogleTranscribeModelOption("gemini-transcribe-1");
+	const v35Option = getGoogleTranscribeModelOption("gemini-3.5-transcribe");
+	assert.ok(v1Option && v35Option);
+	assert.equal(v1Option.officialMaxDurationMinutes, 15);
+	assert.equal(v1Option.officialMaxDurationSeconds, 900);
+	assert.equal(v35Option.officialMaxDurationMinutes, 30);
+	assert.equal(v35Option.officialMaxDurationSeconds, 1800);
+	assert.equal(v1Option.description.zh, "gemini-transcribe-1 · 默认，支持逐字转写、词级时间戳和说话人分离。");
+	assert.equal(v35Option.description.zh, "gemini-3.5-transcribe · 上一代文件转写模型，支持同样的时间戳和说话人分离。");
+	assert.match(v1Option.description.en, /^gemini-transcribe-1 · /);
+	assert.match(v35Option.description.en, /^gemini-3\.5-transcribe · /);
+	for (const option of GOOGLE_TRANSCRIBE_MODEL_OPTIONS) {
+		assert.ok(option.description.zh.length <= 60, `模型行中文描述应精简克制：${option.description.zh}`);
+		assert.ok(option.description.en.length <= 120, `模型行英文描述应精简克制：${option.description.en}`);
+		assert.doesNotMatch(option.description.zh + option.description.en, /保证|一定免费|永不收费|guaranteed|always free/i);
+	}
+
+	assert.equal(isGoogleTranscribeModelId("gemini-transcribe-1"), true);
+	assert.equal(isGoogleTranscribeModelId("gemini-3.5-transcribe"), true);
+	assert.equal(isGoogleTranscribeModel("gemini-transcribe-1"), true);
+	assert.equal(isGoogleTranscribeModel("gemini-3.5-transcribe"), true);
+	for (const invalidModel of [
+		"",
+		"   ",
+		" gemini-transcribe-1",
+		"gemini-transcribe-1 ",
+		"GEMINI-TRANSCRIBE-1",
+		"gemini-2.5-pro",
+		"gemini-transcribe-1?key=leak",
+		"gemini-transcribe-1#frag",
+		"../gemini-3.5-transcribe",
+		"gemini-3.5-transcribe/extra",
+		"__custom__"
+	]) {
+		assert.equal(isGoogleTranscribeModelId(invalidModel), false, `Must reject invalid model ${invalidModel}`);
+		assert.equal(getGoogleTranscribeModelOption(invalidModel), undefined);
+	}
+
+	assert.equal(normalizeGoogleTranscribeModel("gemini-transcribe-1"), "gemini-transcribe-1");
+	assert.equal(normalizeGoogleTranscribeModel(" gemini-3.5-transcribe "), "gemini-3.5-transcribe");
+	assert.equal(normalizeGoogleTranscribeModel("gemini-2.5-pro"), "gemini-transcribe-1");
+	assert.equal(normalizeGoogleTranscribeModel(""), "gemini-transcribe-1");
+	assert.equal(normalizeGoogleTranscribeModel(null), "gemini-transcribe-1");
+
+	assert.equal(buildGoogleTranscribeApiPath("gemini-transcribe-1"), "/v1beta/models/gemini-transcribe-1:generateContent");
+	assert.equal(buildGoogleTranscribeApiPath("gemini-3.5-transcribe"), "/v1beta/models/gemini-3.5-transcribe:generateContent");
+	assert.equal(
+		buildGoogleTranscribeEndpoint("gemini-transcribe-1"),
+		"https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent"
+	);
+	assert.equal(
+		buildGoogleTranscribeEndpoint("gemini-3.5-transcribe"),
+		"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent"
+	);
+	assert.throws(() => buildGoogleTranscribeApiPath("gemini-2.5-pro" as never), RangeError);
 });
 
 test("Removed google-gemini analysis ID remains isolated and never migrates into google-transcribe", () => {
@@ -159,7 +268,56 @@ test("Removed google-gemini analysis ID remains isolated and never migrates into
 	}
 });
 
-test("Active config and historical profiles converge forged baseUrl, model, language and strip foreign fields", () => {
+test("Active config and historical profiles preserve both whitelisted models, converge forged inputs, and migrate 0.6.4 archives cleanly", () => {
+	// 0.6.4 旧档案仅含 gemini-transcribe-1，升级后保持原选中不变。
+	const legacy064 = normalizeEchoNotesSettings({
+		offlineTranscription: {
+			provider: "google-transcribe",
+			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+			model: "gemini-transcribe-1",
+			language: "zh"
+		},
+		offlineTranscriptionByProvider: {
+			"google-transcribe": {
+				provider: "google-transcribe",
+				baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+				model: "gemini-transcribe-1",
+				language: "zh"
+			}
+		}
+	});
+	assert.deepEqual(legacy064.offlineTranscription, {
+		provider: "google-transcribe",
+		baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+		model: "gemini-transcribe-1",
+		language: "zh"
+	});
+
+	// 选中 gemini-3.5-transcribe 保存重载后完整保留。
+	const model35 = normalizeEchoNotesSettings({
+		offlineTranscription: {
+			provider: "google-transcribe",
+			baseUrl: "https://forged.example.test",
+			model: "gemini-3.5-transcribe",
+			language: "en"
+		},
+		offlineTranscriptionByProvider: {
+			"google-transcribe": {
+				provider: "google-transcribe",
+				baseUrl: "https://forged.example.test",
+				model: "gemini-3.5-transcribe",
+				language: "en"
+			}
+		}
+	});
+	assert.deepEqual(model35.offlineTranscription, {
+		provider: "google-transcribe",
+		baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+		model: "gemini-3.5-transcribe",
+		language: "en"
+	});
+	assert.deepEqual(model35.offlineTranscriptionByProvider["google-transcribe"], model35.offlineTranscription);
+
 	const forgedUrls = [
 		"",
 		null,
@@ -210,7 +368,7 @@ test("Active config and historical profiles converge forged baseUrl, model, lang
 			"google-transcribe": {
 				provider: "google-transcribe",
 				baseUrl: "https://proxy.example.test/google",
-				model: "wrong-model",
+				model: "gemini-3.5-transcribe",
 				language: "zh",
 				apiKey: "should-not-persist"
 			}
@@ -220,10 +378,10 @@ test("Active config and historical profiles converge forged baseUrl, model, lang
 	assert.deepEqual(inactiveWithForgedHistory.offlineTranscriptionByProvider["google-transcribe"], {
 		provider: "google-transcribe",
 		baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
-		model: GOOGLE_TRANSCRIBE_MODEL,
+		model: "gemini-3.5-transcribe",
 		language: "zh"
 	});
-	assert.doesNotMatch(JSON.stringify(inactiveWithForgedHistory), /should-not-persist|proxy\.example\.test|wrong-model/);
+	assert.doesNotMatch(JSON.stringify(inactiveWithForgedHistory), /should-not-persist|proxy\.example\.test/);
 
 	const legacyTopLevel = normalizeEchoNotesSettings({
 		provider: "google-transcribe",
@@ -234,7 +392,7 @@ test("Active config and historical profiles converge forged baseUrl, model, lang
 	assert.deepEqual(
 		legacyTopLevel.offlineTranscription,
 		expectedDefaultConfig,
-		"Legacy top-level fields must never override Google Transcribe fixed config"
+		"Legacy top-level fields must never override Google AI Studio config"
 	);
 
 	assert.equal(normalizeGoogleTranscribeLanguage("auto"), "auto");
@@ -248,7 +406,7 @@ test("Active config and historical profiles converge forged baseUrl, model, lang
 	assert.equal(normalizeTranscriptionLanguageForProvider("google-transcribe", "ko"), "auto");
 });
 
-test("Switching into and out of google-transcribe preserves languages, other profiles and confirmation/automation preferences", () => {
+test("Switching into and out of google-transcribe preserves selected model, language, other profiles, and preferences", () => {
 	const others = [
 		"aliyun-bailian",
 		"siliconflow",
@@ -274,16 +432,16 @@ test("Switching into and out of google-transcribe preserves languages, other pro
 
 		switchOfflineTranscriptionProvider(initial, "google-transcribe");
 		assert.deepEqual(initial.offlineTranscription, expectedDefaultConfig);
+		initial.offlineTranscription.model = GOOGLE_TRANSCRIBE_35_MODEL_ID;
 		initial.offlineTranscription.language = "en";
-		// Simulate forged mutation in memory before save/reload.
+		// 模拟伪造 baseUrl 写入内存后重载，验证只收敛 baseUrl 而保留合法 3.5 模型。
 		initial.offlineTranscription.baseUrl = "https://forged.example.test";
-		initial.offlineTranscription.model = "forged-model";
 
 		const reloaded = normalizeEchoNotesSettings(JSON.parse(JSON.stringify(initial)));
 		assert.deepEqual(reloaded.offlineTranscription, {
 			provider: "google-transcribe",
 			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
-			model: GOOGLE_TRANSCRIBE_MODEL,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
 			language: "en"
 		});
 		assert.equal(reloaded.confirmBeforeTranscription, false);
@@ -298,7 +456,7 @@ test("Switching into and out of google-transcribe preserves languages, other pro
 		assert.deepEqual(reloaded.offlineTranscription, {
 			provider: "google-transcribe",
 			baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
-			model: GOOGLE_TRANSCRIBE_MODEL,
+			model: GOOGLE_TRANSCRIBE_35_MODEL_ID,
 			language: "en"
 		});
 		assert.notEqual(
@@ -309,7 +467,7 @@ test("Switching into and out of google-transcribe preserves languages, other pro
 	}
 });
 
-test("Google Transcribe uses a dedicated SecretStorage slot isolated from removed google-gemini and other providers", () => {
+test("Google AI Studio keeps a dedicated SecretStorage slot isolated from removed google-gemini and other providers", () => {
 	const googleSlot = getTranscriptionApiKeySecretId("google-transcribe");
 	const removedGeminiAnalysisSlot = getRemovedAnalysisApiKeySecretId("google-gemini");
 	assert.equal(googleSlot, "echo-notes-transcription-api-key-google-transcribe");
@@ -341,55 +499,52 @@ test("Google Transcribe uses a dedicated SecretStorage slot isolated from remove
 	storage.setSecret(googleSlot, "aq.synthetic-google-key");
 	assert.equal(storage.getSecret(googleSlot), "aq.synthetic-google-key");
 	assert.equal(storage.getSecret(getTranscriptionApiKeySecretId("siliconflow")), "sf-key");
-	// Clearing Google key leaves other providers untouched.
 	storage.setSecret(googleSlot, "");
 	assert.equal(storage.getSecret(googleSlot), "");
 	assert.equal(storage.getSecret(getTranscriptionApiKeySecretId("siliconflow")), "sf-key");
 	assert.equal(storage.getSecret(removedGeminiAnalysisSlot), "legacy-google-gemini-analysis-key");
 });
 
-test("Google Transcribe capability declaration matches protocol and policy limits, formats decimal 100 MB, and preserves other providers", (t) => {
-	const capability = getTranscriptionProviderCapability("google-transcribe", "offline", GOOGLE_TRANSCRIBE_MODEL);
-	const policy = resolveProviderTranscriptionPolicy({
-		provider: "google-transcribe",
-		model: GOOGLE_TRANSCRIBE_MODEL
-	});
-	assert.equal(capability.maxAudioBytes, null);
-	assert.equal(capability.maxInlineRequestBytes, 100_000_000);
-	assert.equal(capability.maxInlineRequestBytes, GOOGLE_TRANSCRIBE_MAX_REQUEST_JSON_BYTES);
-	assert.equal(capability.maxInlineRequestBytes, PROTOCOL_MAX_REQUEST_JSON_BYTES);
-	assert.equal(capability.maxAudioDurationSeconds, 900);
-	assert.equal(capability.maxAudioDurationSeconds, PROTOCOL_MAX_SEGMENT_SECONDS);
-	assert.equal(capability.maxAudioDurationSeconds, policy.maxSourceDurationSeconds);
-	assert.equal(capability.transcriptionPolicy?.targetSegmentSeconds, 840);
-	assert.equal(capability.transcriptionPolicy?.targetSegmentSeconds, PROTOCOL_SOFT_TARGET_SEGMENT_SECONDS);
-	assert.equal(capability.transcriptionPolicy?.targetSegmentSeconds, policy.targetSegmentSeconds);
-	assert.equal(capability.transcriptionPolicy?.minSegmentSeconds, 30);
-	assert.equal(capability.transcriptionPolicy?.minSegmentSeconds, PROTOCOL_MIN_SEGMENT_SECONDS);
-	assert.equal(capability.transcriptionPolicy?.minSegmentSeconds, policy.minSegmentSeconds);
-	assert.equal(capability.supportsChunking, true);
-	assert.equal(capability.supportsLanguage, true);
-	assert.equal(capability.supportsTimestamp, true);
-	assert.equal(capability.supportsSpeakerDiarization, true);
-	assert.equal(capability.supportsStreaming, false);
-	assert.equal(capability.supportsAsyncTasks, false);
-	assert.equal(capability.supportsNativeHotwords, false);
-	assert.equal(capability.supportsContextEnhancement, false);
-	assert.equal(capability.uploadMode, "inline-base64");
-	assert.equal(capability.endpointShape, "gemini-generate-content");
-	assert.deepEqual(capability.recommendedModels, [GOOGLE_TRANSCRIBE_MODEL]);
+test("Google AI Studio capability and local diagnostics enforce dual-model whitelist, distinguish official vs conservative limits, and stay offline", (t) => {
+	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
+		const capability = getTranscriptionProviderCapability("google-transcribe", "offline", model);
+		assert.equal(capability.maxAudioBytes, null);
+		assert.equal(capability.maxInlineRequestBytes, 100_000_000);
+		assert.equal(capability.maxAudioDurationSeconds, 900);
+		assert.equal(capability.transcriptionPolicy?.targetSegmentSeconds, 300);
+		assert.equal(capability.transcriptionPolicy?.minSegmentSeconds, 30);
+		assert.deepEqual(capability.transcriptionPolicy?.retryableHttpStatuses, []);
+		assert.equal(capability.supportsChunking, true);
+		assert.equal(capability.supportsLanguage, true);
+		assert.equal(capability.supportsTimestamp, true);
+		assert.equal(capability.supportsSpeakerDiarization, true);
+		assert.equal(capability.supportsStreaming, false);
+		assert.equal(capability.supportsAsyncTasks, false);
+		assert.equal(capability.supportsNativeHotwords, false);
+		assert.equal(capability.supportsContextEnhancement, false);
+		assert.equal(capability.uploadMode, "inline-base64");
+		assert.equal(capability.endpointShape, "gemini-generate-content");
+		assert.deepEqual(capability.recommendedModels, ["gemini-transcribe-1", "gemini-3.5-transcribe"]);
 
-	const summaryLines = getProviderCapabilitySummary(capability);
-	assert.equal(summaryLines[0], "单次请求上限：100 MB（含 Base64 的单次 JSON）");
-	const summary = summaryLines.join(" | ");
-	assert.doesNotMatch(summary, /95(?:\.\d+)?\s*MB/);
-	assert.match(summary, /15 分钟/);
-	assert.match(summary, /长音频分段：支持/);
-	assert.match(summary, /语言参数：支持/);
-	assert.match(summary, /时间戳：支持/);
-	assert.match(summary, /说话人分离：支持/);
+		const notesText = capability.notes.join("\n");
+		assert.match(notesText, /gemini-transcribe-1/);
+		assert.match(notesText, /gemini-3\.5-transcribe/);
+		assert.match(notesText, /15 分钟/);
+		assert.match(notesText, /30 分钟/);
+		assert.match(notesText, /5 分钟|300/);
+		assert.match(notesText, /6 分钟|360/);
+		assert.match(notesText, /16 MB/);
+		assert.doesNotMatch(notesText, /gemini-3\.5-transcribe[^。\n]*官方[^。\n]*15 分钟/);
 
-	// Ensure other providers retain their existing binary/MiB capability units untouched.
+		const summaryLines = getProviderCapabilitySummary(capability);
+		assert.equal(summaryLines[0], "单次请求上限：100 MB（含 Base64 的单次 JSON）");
+		const summary = summaryLines.join(" | ");
+		assert.doesNotMatch(summary, /95(?:\.\d+)?\s*MB/);
+		assert.match(summary, /15 分钟/);
+		assert.match(summary, /长音频分段：支持/);
+	}
+
+	// Ensure other providers retain their existing capability units untouched.
 	assert.equal(getProviderCapabilitySummary(getTranscriptionProviderCapability("siliconflow"))[0], "单次音频上限：50 MB");
 	assert.equal(getProviderCapabilitySummary(getTranscriptionProviderCapability("ollama"))[0], "单次音频上限：25 MB");
 	assert.equal(getProviderCapabilitySummary(getTranscriptionProviderCapability("lm-studio"))[0], "单次音频上限：25 MB");
@@ -424,34 +579,44 @@ test("Google Transcribe capability declaration matches protocol and policy limit
 		options: { usage?: "offline" | "realtime"; copyLanguage?: "zh" | "en" } = {}
 	) => diagnoseTranscriptionProviderSettings({ ...expectedDefaultConfig, ...changes }, apiKey, options);
 
-	for (const validKey of ["AIzaSySyntheticTestKey123456", "aq.modern-token_v2", "short", "k-1"]) {
-		for (const language of ["auto", "zh", "en"]) {
-			const ok = diagnose({ language }, validKey);
-			assert.equal(ok.providerLabel, GOOGLE_TRANSCRIBE_DISPLAY_NAME);
-			assert.equal(ok.canAttemptTranscription, true, `Valid key ${validKey} and language ${language} must pass`);
-			assert.equal(JSON.stringify(ok).includes(validKey), false, "Diagnostics must never echo the API Key");
+	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
+		for (const validKey of ["AIzaSySyntheticTestKey123456", "aq.modern-token_v2", "short", "k-1"]) {
+			for (const language of ["auto", "zh", "en"]) {
+				const ok = diagnose({ model, language }, validKey);
+				assert.equal(ok.providerLabel, "Google AI Studio");
+				assert.equal(ok.canAttemptTranscription, true, `Valid model ${model}, key ${validKey}, language ${language} must pass`);
+				assert.equal(JSON.stringify(ok).includes(validKey), false, "Diagnostics must never echo the API Key");
+			}
 		}
 	}
 
-	const zhResult = diagnose({}, "synthetic-zh-key", { copyLanguage: "zh" });
+	const zhResult = diagnose({ model: "gemini-3.5-transcribe" }, "synthetic-zh-key", { copyLanguage: "zh" });
 	const zhText = JSON.stringify(zhResult);
 	assert.match(zhText, /美国可用，中国大陆地区暂未开放/);
 	assert.match(zhText, /Free Tier/);
-	assert.match(zhText, /建议/);
+	assert.match(zhText, /建议使用专用 Free Tier API Key/);
 	assert.match(zhText, /人工审阅/);
 	assert.match(zhText, /15 分钟/);
+	assert.match(zhText, /30 分钟/);
+	assert.match(zhText, /5 分钟|300/);
+	assert.match(zhText, /6 分钟|360/);
+	assert.match(zhText, /16 MB/);
 	assert.match(zhText, /8 位发言人/);
 	assert.match(zhText, /不联网/);
+	assert.doesNotMatch(zhText, /保证免费|一定免费|永不收费/);
 
-	const enResult = diagnose({}, "synthetic-en-key", { copyLanguage: "en" });
+	const enResult = diagnose({ model: "gemini-3.5-transcribe" }, "synthetic-en-key", { copyLanguage: "en" });
 	const enText = JSON.stringify(enResult);
 	assert.match(enText, /Available in the US; not currently available in mainland China/);
 	assert.match(enText, /Free Tier/);
 	assert.match(enText, /recommended/i);
 	assert.match(enText, /reviewed by humans/);
 	assert.match(enText, /15 minutes/);
+	assert.match(enText, /30 minutes/);
+	assert.match(enText, /16 MB/);
 	assert.match(enText, /8 speakers/);
 	assert.match(enText, /no network calls/i);
+	assert.doesNotMatch(enText, /guaranteed free|always free/i);
 
 	for (const badKey of ["", "   ", "has space", "line1\nline2", "tab\tkey"]) {
 		const res = diagnose({}, badKey);
@@ -465,18 +630,21 @@ test("Google Transcribe capability declaration matches protocol and policy limit
 		{ baseUrl: "https://proxy.example.test?key=secret-url-token" },
 		{ baseUrl: "http://generativelanguage.googleapis.com" },
 		{ model: "gemini-2.5-pro" },
+		{ model: "gemini-transcribe-1?key=secret-model-leak" },
+		{ model: " gemini-transcribe-1 " },
+		{ model: "" },
 		{ language: "ja" }
 	]) {
 		const res = diagnose(badConfig, "synthetic-key");
-		assert.equal(res.canAttemptTranscription, false);
-		assert.doesNotMatch(JSON.stringify(res), /secret-url-token|synthetic-key/);
+		assert.equal(res.canAttemptTranscription, false, `Invalid config must fail: ${JSON.stringify(badConfig)}`);
+		assert.doesNotMatch(JSON.stringify(res), /secret-url-token|secret-model-leak|synthetic-key/);
 	}
 
 	assert.equal(diagnose({}, "synthetic-key", { usage: "realtime" }).canAttemptTranscription, false);
 	assert.equal(networkCalls, 0);
 });
 
-test("Settings tab and bilingual README disclose regional availability, billing, privacy, portals and limits", () => {
+test("Settings tab and bilingual README keep concise non-duplicated notices, dual-model dropdown, and official vs conservative limits", () => {
 	const settingsTabSource = readFileSync("src/settings/settings-tab.ts", "utf8");
 	assert.equal(
 		settingsTabSource.match(/美国可用，中国大陆地区暂未开放。/g)?.length ?? 0,
@@ -488,35 +656,282 @@ test("Settings tab and bilingual README disclose regional availability, billing,
 		1,
 		"English settings page must show the regional notice once in the notice box without adjacent duplication"
 	);
+	assert.match(settingsTabSource, /data-google-model-select|googleModelSelect/);
+	assert.match(settingsTabSource, /GOOGLE_TRANSCRIBE_MODEL_OPTIONS/);
+	assert.match(settingsTabSource, /formatGoogleTranscribeModelDisplayLabel/);
 	assert.match(settingsTabSource, /建议使用专用 Free Tier API Key/);
-	assert.match(settingsTabSource, /Using a dedicated Free Tier API Key is recommended/);
+	assert.match(settingsTabSource, /dedicated Free Tier API Key is recommended/i);
 	assert.doesNotMatch(settingsTabSource, /仅符合条件的专用 Free Tier 项目免费|Free only on an eligible dedicated Free Tier project/);
+	assert.doesNotMatch(settingsTabSource, /保证免费|一定免费|guaranteed free|always free/i);
 	assert.match(settingsTabSource, /GOOGLE_TRANSCRIBE_API_KEYS_URL/);
 	assert.match(settingsTabSource, /GOOGLE_TRANSCRIBE_PROJECTS_URL/);
 	assert.match(settingsTabSource, /GOOGLE_TRANSCRIBE_RATE_LIMIT_URL/);
 	assert.match(settingsTabSource, /人工审阅/);
 	assert.match(settingsTabSource, /reviewed by humans/);
+	// 设置页分段说明保持精简，不堆砌 30 分钟/16 MB 等协议细节（细节留在双语 README 与诊断）。
+	assert.match(settingsTabSource, /两款模型均支持最多 8 位说话人。超过 15 分钟或时长未知时，按约 5 分钟分段上传，每段最长 6 分钟，编号仅在段内有效。/);
+	assert.match(settingsTabSource, /Both models support up to 8 speakers\. Audio over 15 minutes or of unknown duration is split into ~5-minute segments \(up to 6 minutes each\), and speaker numbers reset per segment\./);
+	assert.doesNotMatch(settingsTabSource, /gemini-3\.5-transcribe[^"\n]*官方[^"\n]*15 分钟/);
 	assert.doesNotMatch(settingsTabSource, /API key/);
 
 	const readmeZh = readFileSync("README.zh-CN.md", "utf8");
 	const readmeEn = readFileSync("README.md", "utf8");
 	for (const doc of [readmeZh, readmeEn]) {
-		assert.match(doc, /Google Gemini Transcribe 1/);
+		assert.match(doc, /Google AI Studio/);
 		assert.match(doc, /gemini-transcribe-1/);
+		assert.match(doc, /gemini-3\.5-transcribe/);
 		assert.match(doc, /https:\/\/generativelanguage\.googleapis\.com/);
 		assert.match(doc, /美国可用，中国大陆地区暂未开放/);
 		assert.match(doc, /https:\/\/aistudio\.google\.com\/api-keys/);
 		assert.match(doc, /https:\/\/aistudio\.google\.com\/projects/);
 		assert.match(doc, /https:\/\/aistudio\.google\.com\/rate-limit/);
 		assert.match(doc, /Free Tier/);
+		assert.match(doc, /16 MB/);
+		assert.match(doc, /503/);
 		assert.doesNotMatch(doc, /300\s*[×x*]\s*15/);
 		assert.doesNotMatch(doc, /仅符合条件的专用 Free Tier 项目免费|eligible dedicated Free Tier project/);
+		assert.doesNotMatch(doc, /保证免费|一定免费|guaranteed free|always free/i);
 	}
 	assert.match(readmeZh, /人工审阅/);
 	assert.match(readmeZh, /15 分钟/);
+	assert.match(readmeZh, /30 分钟/);
 	assert.match(readmeZh, /8 位/);
 	assert.match(readmeEn, /Available in the US; not currently available in mainland China/);
 	assert.match(readmeEn, /reviewed by humans/);
 	assert.match(readmeEn, /15 minutes/);
+	assert.match(readmeEn, /30 minutes/);
 	assert.match(readmeEn, /8 (?:anonymous )?speakers/);
+});
+
+test("GoogleModelSwitchController serializes rapid switches so a stale failing save never overwrites the latest selection", async () => {
+	// 场景 1：第 1 次保存进入挂起状态期间用户快速连续切换，第 1 次较晚失败时绝不覆写最新 UI 与生效模型，过期中间写入被跳过。
+	{
+		const controller = new GoogleModelSwitchController();
+		controller.syncCommittedModel("gemini-transcribe-1");
+		let currentModel = "gemini-transcribe-1";
+		let uiModel = "gemini-transcribe-1";
+		const uiTransitions: string[] = [];
+		const savedModels: string[] = [];
+		const errors: unknown[] = [];
+		let markFirstSaveStarted!: () => void;
+		const firstSaveStarted = new Promise<void>((resolve) => {
+			markFirstSaveStarted = resolve;
+		});
+		let releaseFirstSave!: () => void;
+		let saveCallCount = 0;
+
+		const target = {
+			getCurrentProvider: () => "google-transcribe",
+			getCurrentModel: () => currentModel,
+			setCurrentModel: (model: string) => { currentModel = model; },
+			saveSettings: () => {
+				saveCallCount += 1;
+				const callIndex = saveCallCount;
+				const snapshot = currentModel;
+				if (callIndex === 1) {
+					return new Promise<void>((_, reject) => {
+						releaseFirstSave = () => reject(new Error("stale disk failure"));
+						markFirstSaveStarted();
+					});
+				}
+				savedModels.push(snapshot);
+				return Promise.resolve();
+			},
+			syncUi: (model: string) => {
+				uiModel = model;
+				uiTransitions.push(model);
+			},
+			onSaveError: (error: unknown) => { errors.push(error); }
+		};
+
+		const p1 = controller.select("gemini-3.5-transcribe", target);
+		assert.equal(uiModel, "gemini-3.5-transcribe");
+		await firstSaveStarted;
+
+		// 第 1 次保存挂起中，用户快速连续切换：v35 -> v1 -> v35。
+		const p2 = controller.select("gemini-transcribe-1", target);
+		assert.equal(uiModel, "gemini-transcribe-1");
+		const p3 = controller.select("gemini-3.5-transcribe", target);
+		assert.equal(uiModel, "gemini-3.5-transcribe");
+
+		// 第 1 次较早保存延迟失败：generation 已推进至 3，绝不回滚至 v1，第 2 次过期写入被跳过，仅第 3 次写入成功。
+		releaseFirstSave();
+		await Promise.all([p1, p2, p3]);
+		await controller.waitForIdle();
+
+		assert.equal(uiModel, "gemini-3.5-transcribe");
+		assert.equal(currentModel, "gemini-3.5-transcribe");
+		assert.deepEqual(savedModels, ["gemini-3.5-transcribe"]);
+		assert.equal(saveCallCount, 2, "Expired intermediate switch p2 must be skipped while p1 and p3 execute serially");
+		assert.deepEqual(uiTransitions, [
+			"gemini-3.5-transcribe",
+			"gemini-transcribe-1",
+			"gemini-3.5-transcribe",
+			"gemini-3.5-transcribe"
+		]);
+		assert.equal(errors.length, 0, "Stale save failure must not emit error or roll back newer selection");
+	}
+
+	// 场景 2：仅当最新一次保存失败且仍处于 google-transcribe 时，才安全回滚到最近一次已提交模型。
+	{
+		const controller = new GoogleModelSwitchController();
+		controller.syncCommittedModel("gemini-transcribe-1");
+		let currentModel = "gemini-transcribe-1";
+		let uiModel = "gemini-transcribe-1";
+		const errors: unknown[] = [];
+
+		await controller.select("gemini-3.5-transcribe", {
+			getCurrentProvider: () => "google-transcribe",
+			getCurrentModel: () => currentModel,
+			setCurrentModel: (model: string) => { currentModel = model; },
+			saveSettings: () => Promise.reject(new Error("latest save failed")),
+			syncUi: (model: string) => { uiModel = model; },
+			onSaveError: (error: unknown) => { errors.push(error); }
+		});
+
+		assert.equal(currentModel, "gemini-transcribe-1");
+		assert.equal(uiModel, "gemini-transcribe-1");
+		assert.equal(errors.length, 1);
+	}
+
+	// 场景 3：切走服务商后，之前挂起的 Google 保存延迟失败不得污染新服务商或旧 UI。
+	{
+		const controller = new GoogleModelSwitchController();
+		controller.syncCommittedModel("gemini-transcribe-1");
+		let currentProvider = "google-transcribe";
+		let currentModel = "gemini-transcribe-1";
+		let uiModel = "gemini-transcribe-1";
+		const errors: unknown[] = [];
+		let markSaveStarted!: () => void;
+		const saveStarted = new Promise<void>((resolve) => {
+			markSaveStarted = resolve;
+		});
+		let failSave!: () => void;
+
+		const pending = controller.select("gemini-3.5-transcribe", {
+			getCurrentProvider: () => currentProvider,
+			getCurrentModel: () => currentModel,
+			setCurrentModel: (model: string) => { currentModel = model; },
+			saveSettings: () => new Promise<void>((_, reject) => {
+				failSave = () => reject(new Error("late failure after provider switch"));
+				markSaveStarted();
+			}),
+			syncUi: (model: string) => { uiModel = model; },
+			onSaveError: (error: unknown) => { errors.push(error); }
+		});
+
+		await saveStarted;
+		currentProvider = "lm-studio";
+		currentModel = "whisper-1";
+		failSave();
+		await pending;
+
+		assert.equal(currentProvider, "lm-studio");
+		assert.equal(currentModel, "whisper-1");
+		assert.equal(uiModel, "gemini-3.5-transcribe");
+		assert.equal(errors.length, 0);
+	}
+});
+
+test("Google controlled 415/503 failure enums align with dual-model whitelist and never misreport completed=0", () => {
+	const details503 = sanitizeGoogleTranscribeErrorDetails({
+		failureKind: "http_503",
+		httpStatus: 503,
+		model: "gemini-3.5-transcribe",
+		segmentIndex: 1,
+		totalSegments: 4,
+		segmentRangeText: "00:00-05:00",
+		completedSegments: 0,
+		retryAttempts: 2,
+		maxRetryAttempts: 2,
+		retryConsentGranted: true,
+		retryAfterSeconds: 15,
+		suggestedWaitSeconds: 15
+	});
+	assert.ok(details503);
+	assert.equal(details503.model, "gemini-3.5-transcribe");
+	const zh503 = formatGoogleTranscribeControlledErrorMessage("api_error", details503, "zh");
+	const en503 = formatGoogleTranscribeControlledErrorMessage("api_error", details503, "en");
+	assert.match(zh503, /503/);
+	assert.match(zh503, /1\/4/);
+	assert.doesNotMatch(zh503, /保留已完成|已保留/);
+	assert.equal(isControlledGoogleTranscribeErrorMessage(zh503), true);
+	assert.match(en503, /503/);
+	assert.match(en503, /1\/4/);
+	assert.doesNotMatch(en503, /completed segments?\s+(?:kept|preserved)/i);
+	assert.equal(isControlledGoogleTranscribeErrorMessage(en503), true);
+
+	const details415 = sanitizeGoogleTranscribeErrorDetails({
+		failureKind: "http_415",
+		httpStatus: 415,
+		model: "gemini-transcribe-1",
+		completedSegments: 0,
+		retryAttempts: 0,
+		maxRetryAttempts: 2,
+		retryConsentGranted: false
+	});
+	assert.ok(details415);
+	const zh415 = formatGoogleTranscribeControlledErrorMessage("unsupported_format", details415, "zh");
+	const en415 = formatGoogleTranscribeControlledErrorMessage("unsupported_format", details415, "en");
+	assert.match(zh415, /415/);
+	assert.match(en415, /415/);
+	assert.equal(isControlledGoogleTranscribeErrorMessage(zh415), true);
+	assert.equal(isControlledGoogleTranscribeErrorMessage(en415), true);
+
+	// 非法模型与恶意拼接正文不得通过受控结构化校验。
+	const sanitizedUnknownModel = sanitizeGoogleTranscribeErrorDetails({
+		failureKind: "http_503",
+		httpStatus: 503,
+		model: "gemini-2.5-pro?key=AIzaLeak",
+		completedSegments: 0,
+		retryAttempts: 0,
+		maxRetryAttempts: 2,
+		retryConsentGranted: false
+	});
+	assert.equal(sanitizedUnknownModel?.model, undefined);
+	assert.equal(isControlledGoogleTranscribeErrorMessage(`${zh503} raw-upstream-leak`), false);
+});
+
+test("Upload confirmation preview aligns with Google AI Studio dual models, 503 retry option copy, and leaves other providers unchanged", () => {
+	const audio = { name: "sample.wav", path: "Recordings/sample.wav", stat: { size: 1024 * 1024 } };
+	for (const model of GOOGLE_TRANSCRIBE_MODELS) {
+		for (const copyLanguage of ["zh", "en"] as const) {
+			const dialogCopy = getTranscriptionUploadConfirmCopy("google-transcribe", copyLanguage);
+			assert.ok(dialogCopy.retryOn503Option, `Google ${copyLanguage} upload dialog must provide retryOn503Option`);
+			assert.match(dialogCopy.retryOn503Option.label, /503/);
+			assert.match(dialogCopy.retryOn503Option.description, /2/);
+
+			const preview = buildTranscriptionUploadPreview(
+				{
+					provider: "google-transcribe",
+					baseUrl: GOOGLE_TRANSCRIBE_BASE_URL,
+					model,
+					language: "auto",
+					copyLanguage,
+					analysisEnabled: false,
+					analysisProvider: "aliyun-bailian",
+					analysisBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+					analysisModel: "deepseek-v4-pro"
+				},
+				audio
+			);
+			const text = JSON.stringify(preview);
+			assert.match(text, /Google AI Studio/);
+			assert.doesNotMatch(text, /Google AI Studio\s*[（(]Google[）)]/);
+			assert.ok(text.includes(model));
+			assert.ok(text.includes(formatGoogleTranscribeModelDisplayLabel(model, copyLanguage)));
+			if (copyLanguage === "zh") {
+				assert.match(text, /15 分钟/);
+				assert.match(text, /30 分钟/);
+			} else {
+				assert.match(text, /15 min/);
+				assert.match(text, /30 min/);
+				assert.doesNotMatch(text, /[\u4e00-\u9fff]/);
+			}
+		}
+	}
+
+	// 非 Google 厂商上传确认文案不受影响，不附带 Google 503 重试勾选框。
+	const sfCopy = getTranscriptionUploadConfirmCopy("siliconflow", "zh");
+	assert.equal(sfCopy.retryOn503Option, undefined);
 });

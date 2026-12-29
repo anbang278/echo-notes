@@ -12,12 +12,14 @@ import {
 } from "./task-center-store";
 import {
 	filterTaskCenterTasks,
+	formatGoogleTaskTechnicalDetails,
 	formatTranscriptBacklink,
 	formatTaskDetailsForClipboard,
 	getDefaultTaskCenterSection,
 	getTaskFailureGuidance,
 	getTaskNextStep,
 	getTaskPathDisplayName,
+	resolveGoogleTaskFailureDetails,
 	type TaskCenterSection
 } from "./task-center-copy";
 
@@ -267,6 +269,19 @@ export class EchoNotesTaskCenterView extends ItemView {
 	}
 
 	private renderTask(containerEl: HTMLElement, task: EchoNotesTask): void {
+		const copyLanguage = this.plugin.settings.copyLanguage ?? "zh";
+		const englishGoogle = task.provider === "google-transcribe" && copyLanguage === "en";
+		const boundSession =
+			task.provider === "google-transcribe" &&
+			task.status === "failed" &&
+			!task.googleFailure &&
+			Boolean(task.diagnosticSessionId)
+				? this.plugin.getDiagnosticSessionById(task.diagnosticSessionId)
+				: undefined;
+		const resolvedGoogleFailure = task.provider === "google-transcribe"
+			? resolveGoogleTaskFailureDetails(task, boundSession)
+			: undefined;
+
 		const taskEl = containerEl.createDiv({ cls: `echo-notes-task-card is-${task.status}` });
 		const mainEl = taskEl.createDiv({ cls: "echo-notes-task-card-main" });
 		const headerEl = mainEl.createDiv({ cls: "echo-notes-task-card-header" });
@@ -277,9 +292,19 @@ export class EchoNotesTaskCenterView extends ItemView {
 		}, setIcon);
 		headerEl.createDiv({ cls: "echo-notes-task-kind", text: getTaskKindLabel(task.kind) });
 
+		const stageText =
+			englishGoogle && task.stage === "转写失败"
+				? "Transcription failed"
+				: englishGoogle && task.stage === "已取消 Google 转写"
+					? "Google transcription cancelled"
+					: task.stage;
 		mainEl.createDiv({ cls: "echo-notes-task-title", text: task.title });
-		mainEl.createDiv({ cls: "echo-notes-task-stage", text: task.stage });
-		mainEl.createDiv({ cls: "echo-notes-task-next-step", text: `下一步：${getTaskNextStep(task)}` });
+		mainEl.createDiv({ cls: "echo-notes-task-stage", text: stageText });
+		const nextStepPrefix = englishGoogle ? "Next step: " : "下一步：";
+		mainEl.createDiv({
+			cls: "echo-notes-task-next-step",
+			text: `${nextStepPrefix}${getTaskNextStep(task, { boundDiagnosticSession: boundSession, copyLanguage })}`
+		});
 
 		const detailsEl = mainEl.createEl("details", { cls: "echo-notes-task-details" });
 		detailsEl.createEl("summary", { text: "任务详情" });
@@ -291,10 +316,17 @@ export class EchoNotesTaskCenterView extends ItemView {
 		}
 		this.renderMeta(metaEl, "耗时", formatTaskElapsedTime(task));
 		if (task.totalSegments) {
+			const completedSegments = resolvedGoogleFailure?.completedSegments ?? task.completedSegments;
+			const segmentValue =
+				task.provider === "google-transcribe" && completedSegments !== undefined && task.status !== "success"
+					? englishGoogle
+						? `${task.currentSegment ?? 0}/${task.totalSegments} (${completedSegments} completed)`
+						: `${task.currentSegment ?? 0}/${task.totalSegments}（已完成 ${completedSegments}）`
+					: `${task.currentSegment ?? 0}/${task.totalSegments}`;
 			this.renderMeta(
 				metaEl,
 				task.kind === "transcription" ? "分段" : "分块",
-				`${task.currentSegment ?? 0}/${task.totalSegments}`
+				segmentValue
 			);
 		}
 		if (task.sourcePath) {
@@ -311,14 +343,28 @@ export class EchoNotesTaskCenterView extends ItemView {
 			this.renderMeta(metaEl, "百炼任务", `${task.remoteTask.status} · ${task.remoteTask.taskId}`, true);
 		}
 
-		if (task.error) {
-			const guidance = getTaskFailureGuidance(task.kind, task.error);
+		if (task.error || resolvedGoogleFailure) {
+			const guidance = getTaskFailureGuidance(task.kind, task.error ?? "", {
+				task,
+				boundDiagnosticSession: boundSession,
+				copyLanguage
+			});
 			const errorEl = mainEl.createDiv({ cls: "echo-notes-task-error" });
-			errorEl.createDiv({ cls: "echo-notes-task-error-cause", text: `发生原因：${guidance.causedBy}` });
-			errorEl.createDiv({ cls: "echo-notes-task-error-next", text: `处理建议：${guidance.nextStep}` });
+			errorEl.createDiv({
+				cls: "echo-notes-task-error-cause",
+				text: englishGoogle ? `Cause: ${guidance.causedBy}` : `发生原因：${guidance.causedBy}`
+			});
+			errorEl.createDiv({
+				cls: "echo-notes-task-error-next",
+				text: englishGoogle ? `Guidance: ${guidance.nextStep}` : `处理建议：${guidance.nextStep}`
+			});
 			const details = errorEl.createEl("details", { cls: "echo-notes-task-error-details" });
-			details.createEl("summary", { text: "技术详情" });
-			details.createEl("pre", { text: task.error });
+			details.createEl("summary", { text: englishGoogle ? "Technical details" : "技术详情" });
+			details.createEl("pre", {
+				text: task.provider === "google-transcribe"
+					? formatGoogleTaskTechnicalDetails(task, boundSession, copyLanguage)
+					: (task.error ?? "")
+			});
 		}
 
 		const actionsEl = taskEl.createDiv({ cls: "echo-notes-task-card-actions" });
@@ -327,7 +373,9 @@ export class EchoNotesTaskCenterView extends ItemView {
 		});
 		this.createIconButton(actionsEl, "copy", "复制任务详情", async () => {
 			try {
-				await navigator.clipboard.writeText(formatTaskDetailsForClipboard(task));
+				await navigator.clipboard.writeText(
+					formatTaskDetailsForClipboard(task, { boundDiagnosticSession: boundSession, copyLanguage })
+				);
 				new Notice("任务详情已复制。");
 			} catch {
 				new Notice("任务详情复制失败。");

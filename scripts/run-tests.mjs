@@ -38,6 +38,7 @@ for (const [name, fixture] of [
 	["meetingsense-result-tests", "transcript-obsidian"],
 	["siliconflow-pricing-tests", "openai-official-obsidian"],
 	["gemini-provider-tests", "openai-official-obsidian"],
+	["gemini-long-audio-verification", "openai-official-obsidian"],
 	["gemini-settings-tests", "transcript-obsidian"],
 	["gemini-guard-tests", "gemini-guard-obsidian"]
 ]) {

@@ -61,11 +61,16 @@ export function savedProgress(task: EchoNotesTask) {
 	const stats: string[] = [];
 	const total = task.totalSeconds ?? task.localTask?.totalSeconds;
 	const seconds = task.processedSeconds ?? task.localTask?.processedSeconds;
-	const completed = task.localTask?.completedSegments ?? task.currentSegment;
-	const segments = task.localTask?.totalSegments ?? task.totalSegments;
+	const completed = task.googleFailure?.completedSegments
+		?? task.completedSegments
+		?? task.localTask?.completedSegments
+		?? (task.provider === "google-transcribe" && task.status !== "success" ? undefined : task.currentSegment);
+	const segments = task.googleFailure?.totalSegments ?? task.localTask?.totalSegments ?? task.totalSegments;
 	if (total && seconds != null) stats.push(Math.min(task.status === "success" ? 100 : 99, Math.round(seconds * 100 / total)) + "%");
 	if (total) stats.push("录音 " + clockTime(total));
-	if (segments && completed != null) stats.push("已完成 " + completed + "/" + segments + " 段");
+	if (segments && completed != null && (completed > 0 || task.status === "success")) {
+		stats.push("已完成 " + completed + "/" + segments + " 段");
+	}
 	if (seconds != null) stats.push("已保存 " + clockTime(seconds));
 	return stats.join(" · ");
 }

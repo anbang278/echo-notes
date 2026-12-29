@@ -57,6 +57,7 @@ import {
 	type StatusIndicatorTone
 } from "../ui/status-indicator";
 import { SettingsSpotlight, type SettingsSpotlightStep } from "./settings-spotlight";
+import { GoogleModelSwitchController } from "./google-model-switch";
 import type { MemoryInboxContext } from "../memory/memory-service";
 import { ALIYUN_ASR_MODELS } from "../providers/aliyun-model-upgrade";
 import {
@@ -77,7 +78,8 @@ import {
 	DEFAULT_ANALYSIS_SYSTEM_PROMPT,
 	GOOGLE_TRANSCRIBE_API_KEYS_URL,
 	GOOGLE_TRANSCRIBE_BASE_URL,
-	GOOGLE_TRANSCRIBE_MODEL,
+	GOOGLE_TRANSCRIBE_DISPLAY_NAME,
+	GOOGLE_TRANSCRIBE_MODEL_OPTIONS,
 	GOOGLE_TRANSCRIBE_PROJECTS_URL,
 	GOOGLE_TRANSCRIBE_RATE_LIMIT_URL,
 	OFFLINE_TRANSCRIPTION_PROVIDER_OPTIONS,
@@ -85,8 +87,10 @@ import {
 	PROVIDER_LABELS,
 	TRANSCRIPTION_LANGUAGE_LABELS,
 	createCustomAnalysisTemplate,
+	formatGoogleTranscribeModelDisplayLabel,
 	formatHotkey,
 	getAnalysisTemplateCategoryDefinition,
+	getGoogleTranscribeModelOption,
 	groupAnalysisTemplatesByCategory,
 	getLocalModelOption,
 	getOfflineTranscriptionProviderDefaults,
@@ -96,6 +100,7 @@ import {
 	isMemoryProviderId,
 	isOfflineTranscriptionProviderId,
 	normalizeGoogleTranscribeLanguage,
+	normalizeGoogleTranscribeModel,
 	normalizeTranscriptionLanguageForProvider,
 	switchOfflineTranscriptionProvider,
 	validateLocalOpenAIBaseUrl,
@@ -214,6 +219,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 	private localAsrDiscoveryDrafts = new Map<string, AsrDiscoveryDraft>();
 	private localAsrDiscoveryHandle?: AsrDiscoveryHandle;
 	private siliconFlowModelWriteGeneration = 0;
+	private readonly googleModelSwitch = new GoogleModelSwitchController();
 	private priceTimer?: number;
 	private localProbe?: AbortController;
 	private refreshModelInfo?: () => void;
@@ -912,8 +918,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				? "MeetingSense requires manual confirmation for each upload. Your other providers keep their settings."
 				: "MeetingSense 需要手动确认上传，后台任务会跳过。其他服务商仍沿用原有设置。")
 			: (en
-				? "Google Gemini Transcribe 1 requires manual confirmation for each file before upload. Background automation is skipped. Switching to another provider restores your previous setting."
-				: "Google Gemini Transcribe 1 每次外发前必须逐文件手动确认，后台自动任务会跳过。切换到其他服务商后会恢复你原有的设置。");
+				? `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} requires manual confirmation for each file before upload. Background automation is skipped. Switching to another provider restores your previous setting.`
+				: `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 每次外发前必须逐文件手动确认，后台自动任务会跳过。切换到其他服务商后会恢复你原有的设置。`);
 		new Setting(containerEl)
 			.setName("手动转写前确认上传")
 			.setDesc(manualUploadOnly ? manualOnly : "开启后，手动转写会先显示服务商、Base URL、模型和文件大小；自动化转写会跳过需要确认的上传，避免后台发送音频。")
@@ -947,8 +953,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					? (en ? "Select the link and transcribe it manually." : "请选中音频链接，手动发起转写。")
 					: googleTranscribe
 						? (en
-							? "Google Gemini Transcribe 1 does not run background uploads. Select the audio link and transcribe it manually. Switching away restores your previous setting."
-							: "Google Gemini Transcribe 1 不支持后台自动上传；请选中音频链接后手动发起转写。切换到其他服务商后会恢复原有设置。")
+							? `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} does not run background uploads. Select the audio link and transcribe it manually. Switching away restores your previous setting.`
+							: `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 不支持后台自动上传；请选中音频链接后手动发起转写。切换到其他服务商后会恢复原有设置。`)
 						: "监听笔记变更，发现新增音频链接后将音频后台上传到当前转写服务商，并自动生成转写稿和补充链接。带有 Echo Notes 隐私标记的笔记会跳过自动化。"
 			)
 			.addToggle((toggle) =>
@@ -969,8 +975,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					? (en ? "New recordings are not uploaded automatically." : "新增录音不会自动上传。")
 					: googleTranscribe
 						? (en
-							? "New recordings are not uploaded automatically to Google. Transcribe each file manually after confirmation. Switching away restores your previous setting."
-							: "新增录音不会自动上传到 Google；请在确认后手动逐文件发起转写。切换到其他服务商后会恢复原有设置。")
+							? `New recordings are not uploaded automatically to ${GOOGLE_TRANSCRIBE_DISPLAY_NAME}. Transcribe each file manually after confirmation. Switching away restores your previous setting.`
+							: `新增录音不会自动上传到 ${GOOGLE_TRANSCRIBE_DISPLAY_NAME}；请在确认后手动逐文件发起转写。切换到其他服务商后会恢复原有设置。`)
 						: "监听 Vault 新增音频文件，并在后台上传到当前转写服务商以自动生成转写稿；该模式没有来源笔记隐私标记，也不会回写来源笔记。"
 			)
 			.addToggle((toggle) =>
@@ -1179,6 +1185,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		providerSetting.settingEl.dataset.echoNotesGuideTarget = "transcription-provider";
 
 		if (isGoogleTranscribe) {
+			this.renderGoogleTranscribeModelSetting(containerEl, config, en);
 			this.renderGoogleTranscribeNotice(containerEl, en);
 		}
 
@@ -1189,8 +1196,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 				: "请先在下方「高级配置」填写公司核准的 Base URL。个人密钥由 SecretStorage 保存，更换地址后需重新填写。")
 			: isGoogleTranscribe
 				? (en
-					? "Stored exclusively for Google Gemini Transcribe 1 in Obsidian SecretStorage. Never written to plugin settings or shared with other providers."
-					: "仅用于 Google Gemini Transcribe 1，独立保存到 Obsidian SecretStorage，不会写入插件设置文件，也不会复用其他服务商或旧分析密钥。")
+					? `Stored exclusively for ${GOOGLE_TRANSCRIBE_DISPLAY_NAME} in Obsidian SecretStorage. Never written to plugin settings or shared with other providers.`
+					: `仅用于 ${GOOGLE_TRANSCRIBE_DISPLAY_NAME}，独立保存到 Obsidian SecretStorage，不会写入插件设置文件，也不会复用其他服务商或旧分析密钥。`)
 				: isLocalOpenAI
 					? "本机服务无需认证时可留空。填写后仅保存到当前服务商的 Obsidian SecretStorage，不会复用其他服务商密钥。"
 					: "按服务商隔离保存到 Obsidian SecretStorage，不会写入插件设置文件。");
@@ -1361,7 +1368,7 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 					return text;
 				});
 			}
-		} else {
+		} else if (!isGoogleTranscribe) {
 			const modelSetting = new Setting(containerEl)
 				.setName("转写模型")
 				.setDesc(
@@ -1371,17 +1378,13 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 							? this.plugin.settings.mosiSpeakerDiarizationEnabled
 								? "已开启说话人分离，固定使用 moss-transcribe-diarize。"
 								: "已关闭说话人分离，固定使用普通转写模型 moss-transcribe。"
-							: isGoogleTranscribe
-								? (en
-									? `Fixed to ${GOOGLE_TRANSCRIBE_MODEL} (verbatim text, word timestamps, and anonymous speaker diarization; up to 15 minutes and 8 speakers per segment).`
-									: `固定使用 ${GOOGLE_TRANSCRIBE_MODEL}（逐字转写、词级时间戳与匿名发言人分离，单段最长 15 分钟、最多 8 位发言人）。`)
-								: "离线转写模型名称。"
+							: "离线转写模型名称。"
 				);
 			modelSetting.addText((text) => {
-				const fixedModel = isRealtime || isMosi || isAgentPlan || isGoogleTranscribe;
+				const fixedModel = isRealtime || isMosi || isAgentPlan;
 				text
 					.setPlaceholder(this.getProviderDefaults().model)
-					.setValue(isGoogleTranscribe ? GOOGLE_TRANSCRIBE_MODEL : config.model)
+					.setValue(config.model)
 					.setDisabled(fixedModel);
 				if (!fixedModel) {
 					this.bindDeferredTextSave(
@@ -1531,6 +1534,58 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 
 	}
 
+	private renderGoogleTranscribeModelSetting(
+		containerEl: HTMLElement,
+		config: TranscriptionConfig,
+		en: boolean
+	): void {
+		const lang: CopyLanguage = en ? "en" : "zh";
+		const selectedModel = normalizeGoogleTranscribeModel(config.model);
+		this.googleModelSwitch.syncCommittedModel(selectedModel);
+		const currentOption = getGoogleTranscribeModelOption(selectedModel) ?? GOOGLE_TRANSCRIBE_MODEL_OPTIONS[0];
+		const modelSetting = new Setting(containerEl)
+			.setName("转写模型")
+			.setDesc(currentOption.description[lang]);
+		modelSetting.addDropdown((dropdown) => {
+			for (const option of GOOGLE_TRANSCRIBE_MODEL_OPTIONS) {
+				dropdown.addOption(option.id, formatGoogleTranscribeModelDisplayLabel(option, lang));
+			}
+			dropdown.selectEl.dataset.googleModelSelect = "true";
+			return dropdown
+				.setValue(selectedModel)
+				.onChange(async (value) => {
+					const saveKey = "transcription-google-model";
+					const pending = this.googleModelSwitch.select(value, {
+						getCurrentProvider: () => this.plugin.settings.offlineTranscription.provider,
+						getCurrentModel: () => this.plugin.settings.offlineTranscription.model,
+						setCurrentModel: (model) => {
+							this.plugin.settings.offlineTranscription.model = model;
+						},
+						saveSettings: () => this.plugin.saveSettings(),
+						syncUi: (model) => {
+							if (!dropdown.selectEl.isConnected) {
+								return;
+							}
+							dropdown.setValue(model);
+							const option = getGoogleTranscribeModelOption(model) ?? GOOGLE_TRANSCRIBE_MODEL_OPTIONS[0];
+							modelSetting.setDesc(option.description[lang]);
+						},
+						onSaveError: (error) => {
+							new Notice(`模型保存失败：${getSanitizedErrorMessage(error)}`);
+						}
+					}).then(() => true);
+					this.pendingTranscriptionSaves.set(saveKey, pending);
+					try {
+						await pending;
+					} finally {
+						if (this.pendingTranscriptionSaves.get(saveKey) === pending) {
+							this.pendingTranscriptionSaves.delete(saveKey);
+						}
+					}
+				});
+		});
+	}
+
 	private renderGoogleTranscribeNotice(containerEl: HTMLElement, en: boolean): void {
 		const calloutEl = containerEl.createDiv({
 			cls: "echo-notes-settings-fusion-callout",
@@ -1538,22 +1593,22 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 		});
 		calloutEl.createEl("strong", {
 			text: en
-				? "Google Gemini Transcribe 1 notice"
-				: "Google Gemini Transcribe 1 使用说明"
+				? `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} notice`
+				: `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 使用说明`
 		});
 		const listEl = calloutEl.createEl("ul");
 		const points = en
 			? [
 				"Available in the US; not currently available in mainland China.",
-				"Free on projects eligible for Google's Free Tier; Paid Tier or billing-enabled projects may incur charges. Tier, quota, and billing cannot be determined from an API Key alone. Using a dedicated Free Tier API Key is recommended.",
+				"Projects eligible for Google's Free Tier have a free quota; Paid Tier or billing-enabled projects may incur charges. Tier, quota, and billing cannot be determined from an API Key alone. Using a dedicated Free Tier API Key is recommended.",
 				"Under Google's unpaid service terms, submitted audio and outputs may be used to improve products and may be reviewed by humans. Do not upload personal, sensitive, or confidential content.",
-				"Always uses verbatim transcription, word timestamps, and anonymous speaker diarization (up to 15 minutes and 8 speakers per segment). Longer recordings are split into segments, and speaker numbers reset per segment."
+				"Both models support up to 8 speakers. Audio over 15 minutes or of unknown duration is split into ~5-minute segments (up to 6 minutes each), and speaker numbers reset per segment."
 			]
 			: [
 				"美国可用，中国大陆地区暂未开放。",
-				"符合 Google Free Tier 条件的项目免费，付费或已开通计费的项目可能产生费用；无法仅凭 API Key 判断层级、额度或账单。建议使用专用 Free Tier API Key。",
+				"符合 Google Free Tier 条件的项目有免费额度，付费或已开通计费的项目可能产生费用；无法仅凭 API Key 判断层级、额度或账单。建议使用专用 Free Tier API Key。",
 				"免费服务条款下，提交的音频和转写结果可能用于产品改进及人工审阅，请勿上传个人、敏感或机密内容。",
-				"固定逐字转写、词级时间戳和匿名发言人分离；单段最长 15 分钟、最多 8 位发言人，长录音自动分段上传，发言人编号仅在段内有效。"
+				"两款模型均支持最多 8 位说话人。超过 15 分钟或时长未知时，按约 5 分钟分段上传，每段最长 6 分钟，编号仅在段内有效。"
 			];
 		for (const point of points) {
 			listEl.createEl("li", { text: point });
@@ -2212,8 +2267,8 @@ export class EchoNotesSettingTab extends PluginSettingTab {
 						? "Only the company service receives this recording. A second model and external proofreading are disabled."
 						: "录音只发送到公司内网服务，不调用第二个模型或外部校对。")
 					: (this.plugin.settings.copyLanguage === "en"
-						? "Dual-model fusion transcription is not supported for Google Gemini Transcribe 1."
-						: "Google Gemini Transcribe 1 不支持双模型融合转写。")
+						? `Dual-model fusion transcription is not supported for ${GOOGLE_TRANSCRIBE_DISPLAY_NAME}.`
+						: `${GOOGLE_TRANSCRIBE_DISPLAY_NAME} 不支持双模型融合转写。`)
 			);
 			this.renderTranscriptionCapabilityStatus(heading, { state: "unsupported", stateLabel: "当前模型不支持" });
 			return;
@@ -4397,7 +4452,7 @@ function getEndpointShapeLabel(endpointShape: string): string {
 		case "mosi-transcription":
 			return "MOSI /v1/audio/transcriptions";
 		case "gemini-generate-content":
-			return "Gemini /v1beta/models/gemini-transcribe-1:generateContent";
+			return "Gemini /v1beta/models/{model}:generateContent";
 		case "meetingsense-transcription":
 			return "MeetingSense /v1/audio/transcriptions";
 		case "custom":
